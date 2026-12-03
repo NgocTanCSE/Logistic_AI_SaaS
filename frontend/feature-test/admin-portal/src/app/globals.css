@@ -4,26 +4,26 @@
 
 @layer base {
   :root {
-    --background: #f6f3ee;
-    --surface: #fbf9f5;
-    --surface-alt: #efeae2;
-    --border: #ded7cb;
-    --ink: #20241f;
-    --ink-soft: #6a6e64;
-    --primary: #2f4a3c;
-    --primary-hover: #263d31;
+    --background: #f6f9f6;
+    --surface: #fbfdfb;
+    --surface-alt: #ecefec;
+    --border: #dfe3df;
+    --ink: #0c0f0e;
+    --ink-soft: #6b6f6a;
+    --primary: #3f6f63;
+    --primary-hover: #355c52;
     --radius: 0.5rem;
   }
 
   .dark {
     --background: #151814;
-    --surface: #20241f;
+    --surface: #0c0f0e;
     --surface-alt: #2a2e28;
     --border: #3b4039;
-    --ink: #f4f0e8;
+    --ink: #f6f9f6;
     --ink-soft: #b8b2a6;
-    --primary: #93b09c;
-    --primary-hover: #bccfc1;
+    --primary: #98bdb2;
+    --primary-hover: #c0d6cf;
   }
 
   body {
@@ -43,8 +43,8 @@
   }
 
   ::selection {
-    background: rgba(47, 74, 60, 0.16);
-    color: #20241f;
+    background: rgba(63, 111, 99, 0.16);
+    color: #0c0f0e;
   }
 
   /* Custom scrollbar */

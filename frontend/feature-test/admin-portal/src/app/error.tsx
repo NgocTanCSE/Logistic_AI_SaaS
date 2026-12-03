@@ -23,7 +23,7 @@ export default function Error({
         onClick={() => reset()}
         style={{
           padding: '0.75rem 1.5rem',
-          backgroundColor: '#0070f3',
+          backgroundColor: '#3f6f63',
           color: 'white',
           border: 'none',
           borderRadius: '0.5rem',

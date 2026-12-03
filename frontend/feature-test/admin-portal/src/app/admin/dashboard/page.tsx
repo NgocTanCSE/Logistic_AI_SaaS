@@ -394,13 +394,13 @@ export default function AdminDashboardPage() {
               <div className="h-64">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={predicted} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="1 1" vertical={false} stroke="#ded7cb" />
-                    <XAxis dataKey="day" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#62665c' }} />
-                    <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#62665c' }} />
-                    <Tooltip contentStyle={{ backgroundColor: '#fbf9f5', borderRadius: '6px', border: '1px solid #ded7cb', color: '#20241f', fontSize: '12px' }} />
-                    <Legend wrapperStyle={{ fontSize: 11, color: '#62665c' }} />
-                    <Bar dataKey="predicted" name="Predicted" fill="#2f4a3c" radius={[2, 2, 0, 0]} />
-                    <Bar dataKey="actual" name="Actual" fill="#c9c0b2" radius={[2, 2, 0, 0]} />
+                    <CartesianGrid strokeDasharray="1 1" vertical={false} stroke="#dfe3df" />
+                    <XAxis dataKey="day" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#7a7e79' }} />
+                    <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#7a7e79' }} />
+                    <Tooltip contentStyle={{ backgroundColor: '#fbfdfb', borderRadius: '6px', border: '1px solid #dfe3df', color: '#0c0f0e', fontSize: '12px' }} />
+                    <Legend wrapperStyle={{ fontSize: 11, color: '#7a7e79' }} />
+                    <Bar dataKey="predicted" name="Predicted" fill="#3f6f63" radius={[2, 2, 0, 0]} />
+                    <Bar dataKey="actual" name="Actual" fill="#b6bab5" radius={[2, 2, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>

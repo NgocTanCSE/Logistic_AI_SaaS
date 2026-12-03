@@ -65,9 +65,9 @@ const NODE_STATUS_TONE: Record<NetworkNode['status'], 'success' | 'warning' | 'd
 };
 
 const NODE_COLOR: Record<NetworkNode['status'], string> = {
-  UP: '#3f6b4f',
-  DEGRADED: '#8a5d28',
-  DOWN: '#a3483f',
+  UP: '#355c52',
+  DEGRADED: '#c1786a',
+  DOWN: '#a6483a',
 };
 
 /** Toạ độ vẽ mạng lưới Bắc – Trung – Nam trên khung SVG. */
@@ -242,7 +242,7 @@ export default function ControlTowerPage() {
               >
                 <defs>
                   <pattern id="ct-grid" width="20" height="20" patternUnits="userSpaceOnUse">
-                    <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#ece6da" strokeWidth="1" />
+                    <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#ecefec" strokeWidth="1" />
                   </pattern>
                 </defs>
                 <rect width="420" height="340" fill="#f7f3ea" />
@@ -262,7 +262,7 @@ export default function ControlTowerPage() {
                       y1={a.y}
                       x2={b.x}
                       y2={b.y}
-                      stroke={degraded ? '#a3483f' : '#b9b1a1'}
+                      stroke={degraded ? '#a6483a' : '#b9b1a1'}
                       strokeWidth={degraded ? 2 : 1.4}
                       strokeDasharray={degraded ? '5 4' : undefined}
                     />
@@ -279,18 +279,18 @@ export default function ControlTowerPage() {
                         x={position.x + 12}
                         y={position.y - 2}
                         fontSize="10"
-                        fill="#20241f"
+                        fill="#0c0f0e"
                         fontWeight={600}
                       >
                         {node.name}
                       </text>
-                      <text x={position.x + 12} y={position.y + 10} fontSize="9" fill="#6a6e64">
+                      <text x={position.x + 12} y={position.y + 10} fontSize="9" fill="#6b6f6a">
                         {node.type} · {node.load}% load
                       </text>
                     </g>
                   );
                 })}
-                <text x="16" y="326" fontSize="9" fill="#8a8578">
+                <text x="16" y="326" fontSize="9" fill="#8d918c">
                   Nét liền: tuyến bình thường · nét đứt: có node suy giảm
                 </text>
               </svg>
@@ -360,7 +360,7 @@ export default function ControlTowerPage() {
                           style={{
                             width: `${Math.min(100, node.load)}%`,
                             background:
-                              node.load > 90 ? '#a3483f' : node.load > 75 ? '#8a5d28' : '#3f6b4f',
+                              node.load > 90 ? '#a6483a' : node.load > 75 ? '#c1786a' : '#355c52',
                           }}
                         />
                       </div>

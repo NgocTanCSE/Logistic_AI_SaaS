@@ -5,11 +5,17 @@ Tài liệu ràng buộc cho mọi agent làm việc trong repo này. Đọc h�
 ## 1. Môi trường làm việc
 
 - **Local chỉ để viết code.** Không chạy `npm`, `pnpm`, `npx`, `docker`, `docker compose`,
-  `next dev`, `next build`, `prisma`, `go`, `cargo` trên máy local.
+  `next dev`, `next build`, `prisma`, `go` trên máy local.
+- **Ngoại lệ cho Rust** (bổ sung khi chuyển sang Rust): `cargo`, `cargo fmt`, `cargo clippy`,
+  `cargo test`, `cargo check`, `trunk build` được phép chạy — chỉ trong `backend/rust-api/**`
+  và `frontend/rust-web/**`. Lý do lệnh cấm cũ ("không có toolchain, không kiểm chứng được")
+  không còn đúng: `cargo 1.100` và `trunk 0.22.2` đã cài và build thật thành công. Rust là
+  ngôn ngữ biên dịch; viết 287 route mà không được `cargo check` là bảo đảm thất bại.
 - **Ứng dụng chỉ chạy trên host free plan** (Vercel Hobby cho frontend). Mọi thay đổi phải
   build được ở đó, không được giả định có server riêng, cron, worker nền hay database local.
-- Vì không chạy được build, mọi thay đổi phải **kiểm tra tĩnh**: đọc lại import/export, kiểu
-  dữ liệu, đường dẫn route, props component, cú pháp JSX. Không dùng thư viện mới.
+- Với phần chưa có toolchain (Next/Go), mọi thay đổi phải **kiểm tra tĩnh**: đọc lại
+  import/export, kiểu dữ liệu, đường dẫn route, props component, cú pháp JSX. Không dùng
+  thư viện mới.
 - Không commit `.env`, token, khoá Google, chuỗi kết nối thật.
 - Không xoá file của người khác khi chưa đọc. Không `git checkout`/`reset`/`clean` để dọn
   working tree.
@@ -66,11 +72,17 @@ packages/wms-engine                     FIFO / LIFO / FEFO, putaway, wave
 
 ## 5. Ngôn ngữ thị giác (bắt buộc)
 
-Nguồn chuẩn: `docs/plans/design-refresh-no-icons.md` và `docs/plans/ui-consistency.md`.
+Nguồn chuẩn: `tasks/design-language.md` (màu lấy mẫu pixel từ ảnh tham chiếu), kèm
+`docs/plans/ui-consistency.md`.
 
-- Nền giấy ấm, accent sage, hairline, bảng dày, chữ rõ. Không gradient, không shadow lớn,
-  không card KPI, không pill CTA, không hero/bento.
-- Không icon trang trí (kể cả emoji trong UI). Trạng thái = chấm + nhãn chữ.
+- Tỉ lệ **60/30/10**: paper `#f6f9f6` (60%, nền + card) · ink `#0c0f0e` (30%, chữ + CTA +
+  nav active) · teal `#3f6f63` (10%, chỉ link/progress/chart/chip). Hairline `#dfe3df`.
+- **Top nav ngang ~56px**, không sidebar dọc. Menu giữa; mục đang chọn là **pill đen đặc,
+  chữ trắng** — không dùng teal cho active state.
+- Một hàng KPI liền mạch (không phải 4 card rời), số 24–28px + nhãn 10px uppercase + sparkline.
+- Card phẳng: chỉ hairline, radius 10–12px, **không shadow**. Không gradient, không glass, không
+  blur, không parallax, không scroll-reveal, không pill CTA, không icon trang trí, không emoji.
+- Trạng thái = chấm + nhãn chữ, hoặc chip nền tint nhạt radius 6px.
 - `Cormorant Garamond` chỉ cho page title/wordmark; body `Plus Jakarta Sans`.
 - Ưu tiên `EditorialPageHeader`, `MetricBand`, `EditorialSection`, `StatusLabel`, `EmptyNote`
   từ `ui-kit`. Form/bảng dùng `ui-components` (`Table`, `Modal`, `Input`, `Select`, `Button`,

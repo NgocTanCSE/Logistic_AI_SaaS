@@ -47,11 +47,11 @@ const TRIP_STATUS_ORDER: Record<TripStatus, number> = {
 };
 
 const TRIP_LINE_TONE: Record<TripStatus, string> = {
-  PLANNED: '#62665c',
-  DISPATCHED: '#4c6570',
-  IN_PROGRESS: '#3f6b4f',
-  COMPLETED: '#3f6b4f',
-  CANCELLED: '#62665c',
+  PLANNED: '#7a7e79',
+  DISPATCHED: '#6b6f6a',
+  IN_PROGRESS: '#355c52',
+  COMPLETED: '#355c52',
+  CANCELLED: '#7a7e79',
 };
 
 /** Trạng thái sắp xếp: role DRIVER thấy toàn bộ chưa assign, not self-filter. */

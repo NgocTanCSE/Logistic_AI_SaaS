@@ -182,10 +182,10 @@ export default function GeofencesPage() {
           label: fence.name,
           color:
             fence.id === selectedId
-              ? '#2f4a3c'
+              ? '#3f6f63'
               : fence.kind === 'RESTRICTED'
-                ? '#a3483f'
-                : '#4c6570',
+                ? '#a6483a'
+                : '#6b6f6a',
         })),
     [geofences, selectedId],
   );
@@ -222,7 +222,7 @@ export default function GeofencesPage() {
 
   const polylines = useMemo<MapPolyline[]>(() => {
     if (!simulation) return [];
-    return [{ id: 'sim', points: simulation, color: '#4c6570', width: 3, dashed: true }];
+    return [{ id: 'sim', points: simulation, color: '#6b6f6a', width: 3, dashed: true }];
   }, [simulation]);
 
   const vehicles = useMemo<MapVehicle[]>(() => {
@@ -414,7 +414,7 @@ export default function GeofencesPage() {
               />
               <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-ink-faint">
                 <span>▢ Vùng an toàn</span>
-                <span style={{ color: '#a3483f' }}>▢ Vùng hạn chế</span>
+                <span style={{ color: '#a6483a' }}>▢ Vùng hạn chế</span>
                 <span>— Lộ trình mô phỏng</span>
               </div>
             </div>

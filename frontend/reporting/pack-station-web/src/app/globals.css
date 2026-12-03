@@ -13,22 +13,22 @@ body {
 
 /* Paper-like elevation: hairline first, shadow only as a whisper. */
 .shadow-card {
-  box-shadow: 0 1px 2px 0 rgb(32 36 31 / 0.04);
+  box-shadow: 0 1px 2px 0 rgb(12 15 14 / 0.04);
 }
 .shadow-cardHover {
-  box-shadow: 0 2px 6px -2px rgb(32 36 31 / 0.06);
+  box-shadow: 0 2px 6px -2px rgb(12 15 14 / 0.06);
 }
 
 ::-webkit-scrollbar {
   width: 8px;
 }
 ::-webkit-scrollbar-track {
-  background: #efeae2;
+  background: #ecefec;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d2c7b8;
+  background: #dfe3df;
   border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #2f4a3c;
+  background: #3f6f63;
 }

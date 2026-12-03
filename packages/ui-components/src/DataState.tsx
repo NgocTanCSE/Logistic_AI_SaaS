@@ -70,18 +70,18 @@ export function DataState({
         className="flex flex-col items-start gap-2 rounded-xl border px-4 py-4 text-sm"
         style={{
           background: 'var(--surface, #fff)',
-          borderColor: 'var(--danger, #b3261e)',
+          borderColor: 'var(--danger, #a6483a)',
           color: 'var(--ink, #1f2937)',
         }}
       >
-        <strong style={{ color: 'var(--danger, #b3261e)' }}>Không tải được dữ liệu</strong>
+        <strong style={{ color: 'var(--danger, #a6483a)' }}>Không tải được dữ liệu</strong>
         <span>{String(message)}</span>
         {onRetry ? (
           <button
             type="button"
             onClick={onRetry}
             className="rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
-            style={{ borderColor: 'var(--border, #e2e2e2)' }}
+            style={{ borderColor: 'var(--border, #dfe3df)' }}
           >
             {retryLabel}
           </button>
@@ -97,7 +97,7 @@ export function DataState({
     return (
       <div
         className="flex flex-col items-center gap-1 rounded-xl border border-dashed px-6 py-10 text-center"
-        style={{ borderColor: 'var(--border, #e2e2e2)' }}
+        style={{ borderColor: 'var(--border, #dfe3df)' }}
       >
         <strong className="text-sm">{emptyTitle}</strong>
         <span className="text-xs opacity-70">{emptyDescription}</span>
@@ -172,14 +172,14 @@ export function TableState({
             role="alert"
             className="mx-auto flex max-w-md flex-col items-center gap-2 text-sm"
           >
-            <strong style={{ color: 'var(--danger, #b3261e)' }}>Không tải được dữ liệu</strong>
+            <strong style={{ color: 'var(--danger, #a6483a)' }}>Không tải được dữ liệu</strong>
             <span className="opacity-80">{String(message)}</span>
             {onRetry ? (
               <button
                 type="button"
                 onClick={onRetry}
                 className="rounded-lg border px-3 py-1.5 text-xs font-medium"
-                style={{ borderColor: 'var(--border, #e2e2e2)' }}
+                style={{ borderColor: 'var(--border, #dfe3df)' }}
               >
                 {retryLabel}
               </button>

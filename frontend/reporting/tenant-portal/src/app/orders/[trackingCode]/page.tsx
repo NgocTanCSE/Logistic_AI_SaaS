@@ -149,7 +149,7 @@ export default function OrderDetailPage() {
       {
         id: 'trip',
         points: trip.stops.map((stop) => [stop.lat, stop.lng] as LatLng),
-        color: '#2f4a3c',
+        color: '#3f6f63',
         width: 3,
       },
     ];

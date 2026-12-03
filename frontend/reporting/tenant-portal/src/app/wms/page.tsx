@@ -334,7 +334,7 @@ export default function WmsOverviewPage() {
                                 style={{
                                   width: `${Math.min(100, ratio * 100)}%`,
                                   background:
-                                    ratio > 0.9 ? '#a3483f' : ratio > 0.75 ? '#8a5d28' : '#3f6b4f',
+                                    ratio > 0.9 ? '#a6483a' : ratio > 0.75 ? '#c1786a' : '#355c52',
                                 }}
                               />
                             </div>

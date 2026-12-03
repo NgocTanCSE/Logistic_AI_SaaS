@@ -261,10 +261,10 @@ export default function PricingPage() {
                         y1={y}
                         x2={width - padding.right}
                         y2={y}
-                        stroke="#ece6da"
+                        stroke="#ecefec"
                         strokeWidth={1}
                       />
-                      <text x={8} y={y + 3} fontSize="9" fill="#8a8578">
+                      <text x={8} y={y + 3} fontSize="9" fill="#8d918c">
                         {Math.round(maxDemand * ratio)}
                       </text>
                     </g>
@@ -282,7 +282,7 @@ export default function PricingPage() {
                         y={y}
                         width={barWidth}
                         height={barHeight}
-                        fill={selected ? '#2f4a3c' : '#c9c2b2'}
+                        fill={selected ? '#3f6f63' : '#c9c2b2'}
                         onClick={() => setSelectedMonth(row.month)}
                         style={{ cursor: 'pointer' }}
                       />
@@ -290,7 +290,7 @@ export default function PricingPage() {
                         x={padding.left + step * index + step / 2}
                         y={height - 14}
                         fontSize="10"
-                        fill="#6a6e64"
+                        fill="#6b6f6a"
                         textAnchor="middle"
                       >
                         {row.month}
@@ -298,13 +298,13 @@ export default function PricingPage() {
                     </g>
                   );
                 })}
-                <polyline points={pricePoints} fill="none" stroke="#a3483f" strokeWidth={2} />
+                <polyline points={pricePoints} fill="none" stroke="#a6483a" strokeWidth={2} />
                 {forecast.map((row, index) => {
                   const x = padding.left + step * index + step / 2;
                   const y = padding.top + innerH - (row.price / maxPrice) * innerH;
-                  return <circle key={row.month} cx={x} cy={y} r={3} fill="#a3483f" />;
+                  return <circle key={row.month} cx={x} cy={y} r={3} fill="#a6483a" />;
                 })}
-                <text x={16} y={14} fontSize="9" fill="#6a6e64">
+                <text x={16} y={14} fontSize="9" fill="#6b6f6a">
                   Cột: nhu cầu (đơn) · Đường: giá (₫)
                 </text>
               </svg>

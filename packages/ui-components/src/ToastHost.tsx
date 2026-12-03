@@ -17,9 +17,9 @@ interface ToastItem extends Omit<ToastDetail, 'type'> {
 
 const ACCENT: Record<ToastType, string> = {
   success: 'var(--success, #2f7d4f)',
-  error: 'var(--danger, #b3261e)',
+  error: 'var(--danger, #a6483a)',
   warning: 'var(--warning, #b26a00)',
-  info: 'var(--primary, #2f4a3c)',
+  info: 'var(--primary, #3f6f63)',
 };
 
 /**
@@ -82,7 +82,7 @@ export function ToastHost() {
           className="pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm shadow-lg"
           style={{
             background: 'var(--surface, #fff)',
-            borderColor: 'var(--border, #e2e2e2)',
+            borderColor: 'var(--border, #dfe3df)',
             color: 'var(--ink, #1f2937)',
             borderLeft: `3px solid ${ACCENT[toast.type]}`,
           }}

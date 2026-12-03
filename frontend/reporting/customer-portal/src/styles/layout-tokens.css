@@ -127,8 +127,8 @@
   p { max-width: 65ch; }
 
   ::selection {
-    background-color: rgba(47, 74, 60, 0.16);
-    color: #20241f;
+    background-color: rgba(63, 111, 99, 0.16);
+    color: #0c0f0e;
   }
 
   .no-scrollbar::-webkit-scrollbar { display: none; }
@@ -138,8 +138,8 @@
   }
 
   ::-webkit-scrollbar { width: 6px; height: 6px; }
-  ::-webkit-scrollbar-track { background: #efeae2; }
-  ::-webkit-scrollbar-thumb { background: #d2c7b8; border-radius: 9999px; }
+  ::-webkit-scrollbar-track { background: #ecefec; }
+  ::-webkit-scrollbar-thumb { background: #dfe3df; border-radius: 9999px; }
   ::-webkit-scrollbar-thumb:hover { background: var(--c-primary); }
 }
 

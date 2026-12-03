@@ -26,30 +26,30 @@ export function GrowthChart({ data }: GrowthChartProps) {
     <div className="h-full min-h-[260px] w-full">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={safeData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="1 1" vertical={false} stroke="#ded7cb" />
+          <CartesianGrid strokeDasharray="1 1" vertical={false} stroke="#dfe3df" />
           <XAxis
             dataKey="month"
             axisLine={false}
             tickLine={false}
-            tick={{ fontSize: 11, fill: '#62665c' }}
+            tick={{ fontSize: 11, fill: '#7a7e79' }}
             dy={10}
           />
           <YAxis
             axisLine={false}
             tickLine={false}
-            tick={{ fontSize: 11, fill: '#62665c' }}
+            tick={{ fontSize: 11, fill: '#7a7e79' }}
           />
           <Tooltip
             contentStyle={{
-              backgroundColor: '#fbf9f5',
+              backgroundColor: '#fbfdfb',
               borderRadius: '6px',
-              border: '1px solid #ded7cb',
-              color: '#20241f',
+              border: '1px solid #dfe3df',
+              color: '#0c0f0e',
               fontSize: '12px',
             }}
             formatter={(value: any) => [Number(value), 'Tenants']}
           />
-          <Bar dataKey="tenants" radius={[2, 2, 0, 0]} fill="#2f4a3c" />
+          <Bar dataKey="tenants" radius={[2, 2, 0, 0]} fill="#3f6f63" />
         </BarChart>
       </ResponsiveContainer>
     </div>

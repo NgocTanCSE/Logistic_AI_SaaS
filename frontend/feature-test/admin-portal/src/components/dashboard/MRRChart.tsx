@@ -38,30 +38,30 @@ export function MRRChart({ data }: MRRChartProps) {
         <AreaChart data={safeData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
           <defs>
             <linearGradient id="colorMrr" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#2f4a3c" stopOpacity={0.16} />
-              <stop offset="95%" stopColor="#2f4a3c" stopOpacity={0} />
+              <stop offset="5%" stopColor="#3f6f63" stopOpacity={0.16} />
+              <stop offset="95%" stopColor="#3f6f63" stopOpacity={0} />
             </linearGradient>
           </defs>
-          <CartesianGrid strokeDasharray="1 1" vertical={false} stroke="#ded7cb" />
+          <CartesianGrid strokeDasharray="1 1" vertical={false} stroke="#dfe3df" />
           <XAxis
             dataKey="month"
             axisLine={false}
             tickLine={false}
-            tick={{ fontSize: 11, fill: '#62665c' }}
+            tick={{ fontSize: 11, fill: '#7a7e79' }}
             dy={10}
           />
           <YAxis
             axisLine={false}
             tickLine={false}
-            tick={{ fontSize: 11, fill: '#62665c' }}
+            tick={{ fontSize: 11, fill: '#7a7e79' }}
             tickFormatter={(value) => `$${Number(value) > 0 ? (Number(value) / 1000).toFixed(1) : 0}k`}
           />
           <Tooltip
             contentStyle={{
-              backgroundColor: '#fbf9f5',
+              backgroundColor: '#fbfdfb',
               borderRadius: '6px',
-              border: '1px solid #ded7cb',
-              color: '#20241f',
+              border: '1px solid #dfe3df',
+              color: '#0c0f0e',
               fontSize: '12px',
             }}
             formatter={(value: any) => [`$${Number(value).toLocaleString()}`, 'MRR']}
@@ -69,11 +69,11 @@ export function MRRChart({ data }: MRRChartProps) {
           <Area
             type="monotone"
             dataKey="amount"
-            stroke="#2f4a3c"
+            stroke="#3f6f63"
             strokeWidth={1.5}
             fillOpacity={1}
             fill="url(#colorMrr)"
-            activeDot={{ r: 3, strokeWidth: 0, fill: '#2f4a3c' }}
+            activeDot={{ r: 3, strokeWidth: 0, fill: '#3f6f63' }}
           />
         </AreaChart>
       </ResponsiveContainer>

@@ -17,13 +17,13 @@ export type SeriesPoint = {
 };
 
 const COLOR: Record<string, string> = {
-  default: '#6a6e64',
-  accent: '#2f4a3c',
-  warning: '#8a5d28',
-  danger: '#a3483f',
-  success: '#3f6b4f',
-  ink: '#20241f',
-  line: '#ded7cb',
+  default: '#6b6f6a',
+  accent: '#3f6f63',
+  warning: '#c1786a',
+  danger: '#a6483a',
+  success: '#355c52',
+  ink: '#0c0f0e',
+  line: '#dfe3df',
 };
 
 /** Cột thực tế + đường dự báo (demand forecast). */
@@ -78,7 +78,7 @@ export function BarSeries({
               strokeWidth={1}
               strokeDasharray={ratio === 0 ? undefined : '4 4'}
             />
-            <text x={padding.left - 8} y={y + 4} textAnchor="end" fontSize="12" fill="#8a8174">
+            <text x={padding.left - 8} y={y + 4} textAnchor="end" fontSize="12" fill="#b6bab5">
               {formatter(value)}
             </text>
           </g>
@@ -101,7 +101,7 @@ export function BarSeries({
               opacity={isForecast ? 0.35 : 0.85}
               rx={2}
             />
-            <text x={x} y={height - 12} textAnchor="middle" fontSize="12" fill="#62665c">
+            <text x={x} y={height - 12} textAnchor="middle" fontSize="12" fill="#7a7e79">
               {point.label}
             </text>
           </g>
@@ -116,7 +116,7 @@ export function BarSeries({
         return <circle key={`dot-${point.label}`} cx={x} cy={y} r={3.4} fill={COLOR.warning} />;
       })}
 
-      <text x={padding.left} y={16} fontSize="12" fill="#62665c">
+      <text x={padding.left} y={16} fontSize="12" fill="#7a7e79">
         {unit ? `Đơn vị: ${unit}` : ''}
       </text>
     </svg>
@@ -162,13 +162,13 @@ export function LineSeries({
         return (
           <g key={point.label}>
             <circle cx={x} cy={y} r={3} fill={color} />
-            <text x={x} y={height - 8} textAnchor="middle" fontSize="11" fill="#62665c">
+            <text x={x} y={height - 8} textAnchor="middle" fontSize="11" fill="#7a7e79">
               {point.label}
             </text>
           </g>
         );
       })}
-      <text x={padding.left - 8} y={padding.top + 4} textAnchor="end" fontSize="11" fill="#8a8174">
+      <text x={padding.left - 8} y={padding.top + 4} textAnchor="end" fontSize="11" fill="#b6bab5">
         {formatter(max)}
       </text>
       <line
@@ -253,7 +253,7 @@ export function ScatterPlot({
           </g>
         );
       })}
-      <text x={width / 2} y={height - 8} textAnchor="middle" fontSize="12" fill="#62665c">
+      <text x={width / 2} y={height - 8} textAnchor="middle" fontSize="12" fill="#7a7e79">
         {xLabel}
       </text>
       <text
@@ -261,12 +261,12 @@ export function ScatterPlot({
         y={padding.top + innerH / 2}
         textAnchor="middle"
         fontSize="12"
-        fill="#62665c"
+        fill="#7a7e79"
         transform={`rotate(-90 14 ${padding.top + innerH / 2})`}
       >
         {yLabel}
       </text>
-      <text x={padding.left} y={padding.top - 6} fontSize="11" fill="#8a8174">
+      <text x={padding.left} y={padding.top - 6} fontSize="11" fill="#b6bab5">
         {formatter(maxY)}
       </text>
     </svg>

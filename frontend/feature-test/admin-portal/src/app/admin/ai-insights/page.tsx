@@ -172,10 +172,10 @@ export default function AIInsightsPage() {
                         y1={y}
                         x2={chartWidth - padding.right}
                         y2={y}
-                        stroke="#ece6da"
+                        stroke="#ecefec"
                         strokeWidth={1}
                       />
-                      <text x={8} y={y + 3} fontSize="9" fill="#8a8578">
+                      <text x={8} y={y + 3} fontSize="9" fill="#8d918c">
                         {Math.round(maxForecast * ratio)}
                       </text>
                     </g>
@@ -192,7 +192,7 @@ export default function AIInsightsPage() {
                         y={padding.top + innerH - predictedHeight}
                         width={barWidth}
                         height={predictedHeight}
-                        fill="#2f4a3c"
+                        fill="#3f6f63"
                       />
                       <rect
                         x={center + 2}
@@ -205,7 +205,7 @@ export default function AIInsightsPage() {
                         x={center}
                         y={chartHeight - 12}
                         fontSize="10"
-                        fill="#6a6e64"
+                        fill="#6b6f6a"
                         textAnchor="middle"
                       >
                         {row.day}
@@ -255,7 +255,7 @@ export default function AIInsightsPage() {
                           style={{
                             width: `${Math.min(100, accuracy)}%`,
                             background:
-                              accuracy < 80 ? '#a3483f' : accuracy < 90 ? '#8a5d28' : '#3f6b4f',
+                              accuracy < 80 ? '#a6483a' : accuracy < 90 ? '#c1786a' : '#355c52',
                           }}
                         />
                       </div>

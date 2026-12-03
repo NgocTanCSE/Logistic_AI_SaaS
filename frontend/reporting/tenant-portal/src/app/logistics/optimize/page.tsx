@@ -173,7 +173,7 @@ export default function RouteOptimizePage() {
       {
         id: 'original',
         points: selectedTrip.stops.map((stop) => [stop.lat, stop.lng] as LatLng),
-        color: '#8a8174',
+        color: '#b6bab5',
         dashed: true,
         width: 2,
       },
@@ -182,7 +182,7 @@ export default function RouteOptimizePage() {
         points: (plan?.order ?? selectedTrip.stops).map(
           (stop) => [stop.lat, stop.lng] as LatLng,
         ),
-        color: '#2f4a3c',
+        color: '#3f6f63',
         width: 3.5,
       },
     ];
@@ -278,7 +278,7 @@ export default function RouteOptimizePage() {
                 <div className="flex items-center gap-2 text-[11px] text-ink-faint">
                   <span
                     className="inline-block h-0.5 w-6"
-                    style={{ background: '#8a8174', borderTop: '2px dashed #8a8174' }}
+                    style={{ background: '#b6bab5', borderTop: '2px dashed #b6bab5' }}
                   />
                   Gốc
                   <span className="ml-2 inline-block h-0.5 w-6 bg-accent" />
@@ -334,7 +334,7 @@ export default function RouteOptimizePage() {
                         className="h-full rounded-full"
                         style={{
                           width: `${Math.min(100, plan.capacityKg ? (plan.totalWeightKg / plan.capacityKg) * 100 : 0)}%`,
-                          background: plan.overloaded ? '#a3483f' : '#3f6b4f',
+                          background: plan.overloaded ? '#a6483a' : '#355c52',
                         }}
                       />
                     </div>

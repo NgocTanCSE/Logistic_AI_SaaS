@@ -65,12 +65,12 @@ export type MapCanvasProps = {
 const DEFAULT_BOUNDS = { minLat: 10.45, maxLat: 11.1, minLng: 106.35, maxLng: 107.25 };
 
 const TONE_COLOR: Record<string, string> = {
-  success: '#3f6b4f',
-  warning: '#8a5d28',
-  danger: '#a3483f',
-  info: '#4c6570',
-  accent: '#2f4a3c',
-  neutral: '#6a6e64',
+  success: '#355c52',
+  warning: '#c1786a',
+  danger: '#a6483a',
+  info: '#6b6f6a',
+  accent: '#3f6f63',
+  neutral: '#6b6f6a',
 };
 
 /** Vài trục đường lớn quanh TP.HCM – Đồng Nai để bản đồ có ngữ cảnh. */
@@ -221,14 +221,14 @@ export function MapCanvas({
       >
         <defs>
           <pattern id="map-grid" width="50" height="50" patternUnits="userSpaceOnUse">
-            <path d="M 50 0 L 0 0 0 50" fill="none" stroke="#e8e1d6" strokeWidth="1" />
+            <path d="M 50 0 L 0 0 0 50" fill="none" stroke="#ecefec" strokeWidth="1" />
           </pattern>
           <pattern id="map-hatch" width="8" height="8" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
-            <line x1="0" y1="0" x2="0" y2="8" stroke="#a3483f" strokeWidth="1.4" opacity="0.35" />
+            <line x1="0" y1="0" x2="0" y2="8" stroke="#a6483a" strokeWidth="1.4" opacity="0.35" />
           </pattern>
         </defs>
 
-        <rect width={width} height={viewHeight} fill="#f6f3ee" />
+        <rect width={width} height={viewHeight} fill="#f6f9f6" />
         <rect width={width} height={viewHeight} fill="url(#map-grid)" />
 
         {/* Trục đường ngữ cảnh */}
@@ -237,7 +237,7 @@ export function MapCanvas({
             key={`road-${index}`}
             points={road.points.map((p) => projectPoint(p).join(',')).join(' ')}
             fill="none"
-            stroke="#ded7cb"
+            stroke="#dfe3df"
             strokeWidth={10}
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -249,7 +249,7 @@ export function MapCanvas({
             key={`road-core-${index}`}
             points={road.points.map((p) => projectPoint(p).join(',')).join(' ')}
             fill="none"
-            stroke="#c9c0b2"
+            stroke="#b6bab5"
             strokeWidth={1.4}
             strokeDasharray="6 6"
             opacity={0.9}
@@ -260,7 +260,7 @@ export function MapCanvas({
         {polygons.map((polygon, index) => {
           const pts = polygon.points.map((p) => projectPoint(p));
           const d = pts.map((p) => p.join(',')).join(' ');
-          const color = polygon.color || '#a3483f';
+          const color = polygon.color || '#a6483a';
           return (
             <g key={polygon.id || `poly-${index}`}>
               <polygon
@@ -294,7 +294,7 @@ export function MapCanvas({
               key={line.id || `line-${index}`}
               points={d}
               fill="none"
-              stroke={line.color || '#2f4a3c'}
+              stroke={line.color || '#3f6f63'}
               strokeWidth={line.width || 3}
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -307,7 +307,7 @@ export function MapCanvas({
         {/* Điểm dừng / kho */}
         {markers.map((marker) => {
           const [x, y] = project(marker.lat, marker.lng);
-          const color = marker.tone ? TONE_COLOR[marker.tone] || marker.tone : '#2f4a3c';
+          const color = marker.tone ? TONE_COLOR[marker.tone] || marker.tone : '#3f6f63';
           const isSelected = marker.id === selectedMarkerId;
           const kind = marker.kind || 'dropoff';
           const radius = kind === 'warehouse' ? 9 : kind === 'sos' ? 9 : 6;
@@ -328,14 +328,14 @@ export function MapCanvas({
                   width={radius * 2}
                   height={radius * 2}
                   fill={color}
-                  stroke="#fbf9f5"
+                  stroke="#fbfdfb"
                   strokeWidth={2}
                   rx={2}
                 />
               ) : (
                 <circle
                   r={radius}
-                  fill={kind === 'dropoff' ? '#fbf9f5' : color}
+                  fill={kind === 'dropoff' ? '#fbfdfb' : color}
                   stroke={color}
                   strokeWidth={kind === 'dropoff' ? 2.5 : 2}
                 />
@@ -348,7 +348,7 @@ export function MapCanvas({
                   x={radius + 6}
                   y={4}
                   fontSize="14"
-                  fill="#30332e"
+                  fill="#2f332f"
                   fontWeight={isSelected ? 700 : 500}
                 >
                   {marker.label}
@@ -369,13 +369,13 @@ export function MapCanvas({
             : normalizeProgress(vehicle.progress, route.length);
           const position = pointAtProgress(route, progress);
           const [x, y] = project(position[0], position[1]);
-          const color = vehicle.tone ? TONE_COLOR[vehicle.tone] || vehicle.tone : '#4c6570';
+          const color = vehicle.tone ? TONE_COLOR[vehicle.tone] || vehicle.tone : '#6b6f6a';
           return (
             <g key={vehicle.id} transform={`translate(${x},${y})`}>
               <circle r={16} fill={color} opacity={0.14} />
-              <circle r={7} fill={color} stroke="#fbf9f5" strokeWidth={2} />
+              <circle r={7} fill={color} stroke="#fbfdfb" strokeWidth={2} />
               {vehicle.label ? (
-                <text x={12} y={4} fontSize="14" fill="#20241f" fontWeight={600}>
+                <text x={12} y={4} fontSize="14" fill="#0c0f0e" fontWeight={600}>
                   {vehicle.label}
                 </text>
               ) : null}

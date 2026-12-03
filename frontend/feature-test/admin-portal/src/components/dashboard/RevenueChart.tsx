@@ -57,8 +57,8 @@ export function RevenueChart({ data }: RevenueChartProps) {
               </linearGradient>
             </defs>
             <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" vertical={false} />
-            <XAxis dataKey="name" stroke="#94a3b8" tick={{fill: '#94a3b8', fontSize: 12}} tickLine={false} axisLine={false} />
-            <YAxis stroke="#94a3b8" tick={{fill: '#94a3b8', fontSize: 12}} tickLine={false} axisLine={false} />
+            <XAxis dataKey="name" stroke="#b6bab5" tick={{fill: '#b6bab5', fontSize: 12}} tickLine={false} axisLine={false} />
+            <YAxis stroke="#b6bab5" tick={{fill: '#b6bab5', fontSize: 12}} tickLine={false} axisLine={false} />
             <Tooltip 
               contentStyle={{ backgroundColor: 'rgba(10,10,10,0.9)', borderColor: 'rgba(255,255,255,0.1)', borderRadius: '12px', boxShadow: '0 8px 32px rgba(0,0,0,0.5)' }}
               itemStyle={{ color: '#f8fafc' }}

@@ -250,7 +250,7 @@ export default function LogisticsReportsPage() {
                         className="h-full rounded-full"
                         style={{
                           width: `${v.utilizableDays === 0 ? 0 : (v.utilizableDays / Math.max(1, v.utilizableDays + v.downtimeDays)) * 100}%`,
-                          backgroundColor: (v.utilizableDays / Math.max(1, v.utilizableDays + v.downtimeDays)) >= 0.8 ? '#3F6B4F' : '#8A5D28',
+                          backgroundColor: (v.utilizableDays / Math.max(1, v.utilizableDays + v.downtimeDays)) >= 0.8 ? '#355c52' : '#c1786a',
                         }}
                       />
                     </div>

@@ -27,11 +27,11 @@ import MapCanvas from '@/components/demo/MapCanvas';
 import type { LatLng, MapMarker, MapPolygon, MapVehicle } from '@/components/demo/MapCanvas';
 
 const LINE_TONE: Record<string, string> = {
-  PLANNED: '#8a8174',
-  DISPATCHED: '#4c6570',
-  IN_PROGRESS: '#3f6b4f',
-  COMPLETED: '#2f4a3c',
-  CANCELLED: '#a3483f',
+  PLANNED: '#b6bab5',
+  DISPATCHED: '#6b6f6a',
+  IN_PROGRESS: '#355c52',
+  COMPLETED: '#3f6f63',
+  CANCELLED: '#a6483a',
 };
 
 /** Biến geofence tròn thành đa giác để vẽ trên SVG. */
@@ -126,7 +126,7 @@ export default function ControlTowerPage() {
         .map((trip) => ({
           id: trip.id,
           points: trip.stops.map((stop) => [stop.lat, stop.lng] as LatLng),
-          color: LINE_TONE[trip.status] || '#2f4a3c',
+          color: LINE_TONE[trip.status] || '#3f6f63',
           dashed: trip.status !== 'IN_PROGRESS',
           width: trip.status === 'IN_PROGRESS' ? 3.5 : 2,
         })),
@@ -139,7 +139,7 @@ export default function ControlTowerPage() {
         id: fence.id,
         points: circleToPolygon(fence.centerLat, fence.centerLng, fence.radiusM),
         label: fence.kind === 'RESTRICTED' ? `Cấm · ${fence.name}` : fence.name,
-        color: fence.kind === 'RESTRICTED' ? '#a3483f' : '#4c6570',
+        color: fence.kind === 'RESTRICTED' ? '#a6483a' : '#6b6f6a',
       })),
     [geofences],
   );
