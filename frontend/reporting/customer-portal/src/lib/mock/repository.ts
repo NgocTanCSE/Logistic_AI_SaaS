@@ -1,4 +1,4 @@
-import type { MockRepository } from './store';
+import type { MockRepository, NewReturnInput } from './store';
 import type {
   CustomerDashboardSummary,
   CustomerOrder,

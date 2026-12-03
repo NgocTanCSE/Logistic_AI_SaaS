@@ -159,19 +159,29 @@ const toPackSession = (row: any): PackSession => {
   };
 };
 
-/** Tổng hợp hàng chờ đóng gói từ danh sách đơn thật. */
+/**
+ * Tổng hợp trạm đóng gói từ dữ liệu thật.
+ *
+ * Phải khớp `StationSummary` (sessionsToday, packsToday, matchRate,
+ * correctionCount, averageSecondsPerPack, activeStations) — không có
+ * totalOrders/totalPacked như bản nháp trước.
+ */
 const computeSummary = async (request: RequestFn): Promise<StationSummary> => {
   const rows = pageOf(await request('GET', '/orders', undefined, listQuery)).map(toPackOrder);
   const packed = rows.filter((row) => row.status === 'PACKED').length;
-  const pending = rows.filter((row) => row.status === 'PENDING').length;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const packedToday = rows.filter(
+    (row) => row.status === 'PACKED' && new Date(row.updatedAt).getTime() >= today.getTime(),
+  ).length;
+
   return {
-    totalOrders: rows.length,
-    totalPacked: packed,
-    totalPending: pending,
-    totalMismatched: 0,
-    totalCorrected: 0,
-    averageSeconds: 0,
+    sessionsToday: 0,
+    packsToday: packedToday,
     matchRate: rows.length === 0 ? 0 : Number(((packed / rows.length) * 100).toFixed(1)),
+    correctionCount: 0,
+    averageSecondsPerPack: 0,
+    activeStations: [],
   };
 };
 
@@ -329,18 +339,19 @@ export function createRestRepository(request: RequestFn): MockRepository {
         notExposed('Duyệt đính chính', 'core-api không có bảng correction log'),
     },
     stations: {
-      // Station không có trong core-api; chỉ có thiết bị (equipment checkout).
+      // Core-api chỉ có equipment checkout, không có bảng station. Map đúng
+      // `PackStation = { id, code, name, status }`; không thêm field không có.
       list: async (filter?: (row: any) => boolean) => {
         const rows = pageOf(await request('GET', `${equipment}/logs`, undefined, listQuery)).map(
-          (row: any): PackStation => ({
-            id: row.equipmentCode ?? row.id,
-            name: row.equipmentCode ?? 'Thiết bị',
-            warehouseCode: row.warehouse?.code ?? '',
-            status: row.returnedAt ? 'OFFLINE' : 'AVAILABLE',
-            currentStaffId: row.staffId ?? undefined,
-            currentSessionId: undefined,
-            note: 'Core-api chỉ lưu thiết bị checkout, không có bảng station.',
-          }),
+          (row: any): PackStation => {
+            const code = row.equipmentCode ?? row.id;
+            return {
+              id: code,
+              code,
+              name: code,
+              status: row.returnedAt ? 'OFFLINE' : 'AVAILABLE',
+            };
+          },
         );
         return filter ? rows.filter(filter) : rows;
       },
@@ -348,14 +359,13 @@ export function createRestRepository(request: RequestFn): MockRepository {
         const rows = pageOf(await request('GET', `${equipment}/logs`, undefined, listQuery));
         const found = rows.find((row: any) => (row.equipmentCode ?? row.id) === id);
         if (!found) return null;
+        const code = found.equipmentCode ?? found.id;
         return {
-          id: found.equipmentCode ?? found.id,
-          name: found.equipmentCode ?? 'Thiết bị',
-          warehouseCode: found.warehouse?.code ?? '',
+          id: code,
+          code,
+          name: code,
           status: found.returnedAt ? 'OFFLINE' : 'AVAILABLE',
-          currentStaffId: found.staffId,
-          currentSessionId: undefined,
-        } as PackStation;
+        };
       },
       create: async () => notExposed('Tạo trạm', 'core-api không có bảng station'),
       update: async () => notExposed('Sửa trạm', 'core-api không có bảng station'),
