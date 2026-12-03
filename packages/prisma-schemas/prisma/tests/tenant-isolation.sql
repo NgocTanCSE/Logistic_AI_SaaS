@@ -152,6 +152,11 @@ BEGIN
       'Role smartlogi_app does not exist - run the database bootstrap first';
   END IF;
 
+  -- Block đọc phía trên để `app.bypass_rls = 'on'` (transaction-local) mà không
+  -- reset. Nếu không tắt ở đây, mọi câu dưới sẽ bypass RLS và test ghi sẽ pass
+  -- một cách vô nghĩa.
+  EXECUTE 'SELECT set_config(''app.bypass_rls'', ''off'', true)';
+
   SELECT id INTO tenant_a
   FROM public."Tenant" WHERE db_schema_name = 'public' ORDER BY created_at LIMIT 1;
   IF tenant_a IS NULL THEN

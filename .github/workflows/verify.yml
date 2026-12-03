@@ -1,9 +1,12 @@
 name: verify
 
-# CI bắt buộc cho mọi thay đổi: kiểm tra tĩnh hợp đồng route/quyền (không cần
-# DB), typecheck, và test RLS thật trên PostgreSQL + PostGIS.
+# CI là cổng bắt buộc: AGENTS.md cấm chạy npm/pnpm/docker/prisma trên máy dev,
+# nên đây là nơi duy nhất chứng minh code biên dịch và RLS đúng.
 #
-# AGENTS.md cấm chạy npm/pnpm/docker/prisma trên máy dev; CI là nơi được phép.
+# Ba job độc lập để biết ngay cái nào hỏng:
+#   static-tests -> hợp đồng route + phân quyền (không cần cài gì)
+#   typecheck    -> build thật các package (đúng lệnh Dockerfile dùng)
+#   rls          -> PostgreSQL + PostGIS, chạy migration, seed, test đọc/ghi
 
 on:
   pull_request:
@@ -25,7 +28,7 @@ jobs:
         run: node --test backend/core-api/test/*.cjs
 
   typecheck:
-    name: TypeScript typecheck
+    name: Build + typecheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,18 +39,26 @@ jobs:
         with:
           node-version: "20"
           cache: pnpm
+
       - name: Cài dependency
         run: pnpm install --no-frozen-lockfile
+
+      # Thứ tự bắt buộc: package nội bộ phải có dist trước khi app import.
       - name: Build package nội bộ
         run: |
           pnpm --filter shared-types build
           pnpm --filter wms-engine build
+
       - name: Generate Prisma client
         run: pnpm --filter prisma-schemas exec prisma generate
-      - name: Typecheck core-api
-        run: pnpm --filter core-api exec tsc --noEmit
-      - name: Typecheck api-gateway
-        run: pnpm --filter api-gateway exec tsc --noEmit
+
+      # Dùng chính lệnh `build` mà Dockerfile dùng. `tsc --noEmit` sẽ xung đột
+      # với `declaration: true` + `incremental: true` trong tsconfig của repo.
+      - name: Build core-api
+        run: pnpm --filter core-api build
+
+      - name: Build api-gateway
+        run: pnpm --filter api-gateway build
 
   rls:
     name: RLS đọc/ghi theo tenant
@@ -65,7 +76,7 @@ jobs:
           --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 10
     env:
       DATABASE_URL: postgresql://root:postgres@localhost:5432/smartlogi
       POSTGRES_PASSWORD: postgres
@@ -79,10 +90,16 @@ jobs:
         with:
           node-version: "20"
           cache: pnpm
+
       - name: Cài dependency
         run: pnpm install --no-frozen-lockfile
+
       - name: Generate Prisma client
         run: pnpm --filter prisma-schemas exec prisma generate
+
+      # Role ứng dụng phải tồn tại trước khi migration tạo policy/grant, và nó
+      # phải KHÔNG phải superuser — nếu là superuser thì RLS bị bypass và test
+      # sẽ pass một cách vô nghĩa.
       - name: Tạo application role (NOSUPERUSER, NOBYPASSRLS)
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
@@ -91,13 +108,15 @@ jobs:
           WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'smartlogi_app')
           \gexec
           SQL
+
       - name: Áp migration
         run: pnpm --filter prisma-schemas exec prisma migrate deploy --schema prisma/schema.prisma
-      - name: Seed dữ liệu tối thiểu
+
+      - name: Seed dữ liệu
         env:
-          SEED_ON_START: "true"
           SEED_SUPER_ADMIN_PASSWORD: ci-only-not-a-real-secret
           SEED_TENANT_PASSWORD: ci-only-not-a-real-secret
         run: pnpm --filter prisma-schemas exec prisma db seed --schema prisma/schema.prisma
+
       - name: Test RLS đọc + ghi
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/prisma-schemas/prisma/tests/tenant-isolation.sql
