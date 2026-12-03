@@ -1,12 +1,11 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import api from '@/lib/api';
 import {
   EditorialPageHeader,
-  EditorialSection,
   StatusLabel,
 } from 'ui-kit';
 import { Input, Button } from 'ui-components';
@@ -52,8 +51,7 @@ function ResetPasswordForm() {
   };
 
   return (
-    <EditorialSection>
-      <div className="space-y-4">
+    <div className="space-y-4">
         {success ? (
           <EditorialPageHeader
             title="Đã đặt lại mật khẩu"
@@ -113,7 +111,6 @@ function ResetPasswordForm() {
           </Link>
         </div>
       </div>
-    </EditorialSection>
   );
 }
 
@@ -124,18 +121,20 @@ export default function ClientResetPassword() {
 
   if (!token || !email) {
     return (
-      <EditorialSection>
-        <div className="space-y-4">
+      <div className="space-y-4">
           <EditorialPageHeader title="Liên kết không hợp lệ" description="Liên kết đặt lại mật khẩu này đã hết hạn hoặc không hợp lệ." />
           <div>
             <Link href="/client/forgot-password" className="text-[12px] font-medium text-accent underline decoration-accent/30 underline-offset-2 hover:decoration-accent">
               Yêu cầu liên kết đặt lại mật khẩu mới
             </Link>
           </div>
-        </div>
-      </EditorialSection>
+      </div>
     );
   }
 
-  return <ResetPasswordForm />;
+  return (
+    <Suspense fallback={<div className="py-8 text-center text-ink-soft">Đang tải…</div>}>
+      <ResetPasswordForm />
+    </Suspense>
+  );
 }

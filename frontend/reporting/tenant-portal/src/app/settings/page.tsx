@@ -226,7 +226,9 @@ export default function SettingsPage() {
               <Select
                 id="settings-strategy"
                 value={form.autoAllocateStrategy ?? 'FIFO'}
-                onChange={(e) => handleChange({ autoAllocateStrategy: e.target.value })}
+                onChange={(e) =>
+                  handleChange({ autoAllocateStrategy: e.target.value as TenantSettings['autoAllocateStrategy'] })
+                }
                 options={[
                   { value: 'FIFO', label: 'FIFO — Vào trước ra trước' },
                   { value: 'LIFO', label: 'LIFO — Vào sau ra trước' },

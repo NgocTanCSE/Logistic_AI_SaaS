@@ -3,12 +3,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { data } from '@/lib/data';
+import type { NewOrderInput } from '@/lib/mock';
 import {
   EditorialPageHeader,
   EditorialSection,
   EmptyNote,
   StatusLabel,
-  type StatusTone,
 } from 'ui-kit';
 import { TableState, Modal, Input as UiInput, Button, Select } from 'ui-components';
 import { formatCurrency, formatDateTimeVN, orderStatusLabel, orderStatusTone, serviceLabel } from '@/lib/labels';
@@ -71,7 +71,7 @@ export default function ClientOrdersPage() {
       weightKg: Number((form['weightKg'] as HTMLInputElement).value) || 0,
       codAmount: Number((form['codAmount'] as HTMLInputElement).value) || 0,
       shippingFee: Number((form['shippingFee'] as HTMLInputElement).value) || 15000,
-      service: (form['service'] as HTMLInputElement).value,
+      service: (form['service'] as HTMLInputElement).value as NewOrderInput['service'],
       scheduledDeliverAt: (form['scheduledDeliverAt'] as HTMLInputElement).value,
     };
     try {
@@ -215,7 +215,7 @@ export default function ClientOrdersPage() {
                   <td className="px-3 text-[12px] text-ink-soft">{row.recipientName}</td>
                   <td className="px-3 text-[12px] text-ink-soft">{serviceLabel(row.service)}</td>
                   <td className="px-3">
-                    <StatusLabel tone={orderStatusTone(row.status as StatusTone)}>
+                    <StatusLabel tone={orderStatusTone(row.status)}>
                       {orderStatusLabel(row.status)}
                     </StatusLabel>
                   </td>

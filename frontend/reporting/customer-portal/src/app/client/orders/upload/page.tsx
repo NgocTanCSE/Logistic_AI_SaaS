@@ -2,6 +2,7 @@
 
 import { useCallback, useState } from 'react';
 import { data } from '@/lib/data';
+import type { NewOrderInput } from '@/lib/mock';
 import {
   EditorialPageHeader,
   EditorialSection,
@@ -124,7 +125,7 @@ export default function ClientOrdersUpload() {
       for (const row of valid) {
         await data.orders.createOrder({
           clientOrderRef: row.clientOrderRef,
-          service: row.service || 'STANDARD',
+          service: (row.service || 'STANDARD') as NewOrderInput['service'],
           recipientName: row.recipientName,
           recipientPhone: row.recipientPhone,
           recipientAddress: row.recipientAddress,

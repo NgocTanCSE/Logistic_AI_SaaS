@@ -60,6 +60,56 @@ jobs:
       - name: Build api-gateway
         run: pnpm --filter api-gateway build
 
+      # Portal import ui-kit/ui-components qua dist, nên phải build trước khi
+      # typecheck. Bốn portal chạy cùng bước để một lỗi JSX/kiểu chặn merge.
+      - name: Build UI packages
+        run: |
+          pnpm --filter ui-kit build
+          pnpm --filter ui-components build
+
+      - name: Typecheck portals
+        run: |
+          pnpm exec tsc -p frontend/reporting/tenant-portal/tsconfig.json --noEmit
+          pnpm exec tsc -p frontend/reporting/customer-portal/tsconfig.json --noEmit
+          pnpm exec tsc -p frontend/reporting/pack-station-web/tsconfig.json --noEmit
+          pnpm exec tsc -p frontend/feature-test/admin-portal/tsconfig.json --noEmit
+
+  # Typecheck không bắt được lỗi static export/Suspense của Next. Build thật
+  # cả bốn portal — đây là lệnh Vercel/Dockerfile dùng khi deploy.
+  portals:
+    name: Build 4 portal
+    runs-on: ubuntu-latest
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+
+      - name: Cài dependency
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build package nội bộ
+        run: |
+          pnpm --filter shared-types build
+          pnpm --filter ui-kit build
+          pnpm --filter ui-components build
+
+      - name: Build tenant-portal
+        run: pnpm --filter tenant-portal build
+
+      - name: Build customer-portal
+        run: pnpm --filter customer-portal build
+
+      - name: Build pack-station-web
+        run: pnpm --filter pack-station-web build
+
+      - name: Build admin-portal
+        run: pnpm --filter admin-portal build
+
   rls:
     name: RLS đọc/ghi theo tenant
     runs-on: ubuntu-latest

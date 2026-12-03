@@ -5,7 +5,6 @@ import Link from 'next/link';
 import api from '@/lib/api';
 import {
   EditorialPageHeader,
-  EditorialSection,
   EmptyNote,
   StatusLabel,
 } from 'ui-kit';
@@ -39,8 +38,7 @@ export default function ClientForgotPassword() {
 
   if (sent) {
     return (
-      <EditorialSection>
-        <div className="space-y-4">
+      <div className="space-y-4">
           <EditorialPageHeader
             title="Đã gửi email"
             description={
@@ -62,13 +60,11 @@ export default function ClientForgotPassword() {
             </Link>
           </div>
         </div>
-      </EditorialSection>
     );
   }
 
   return (
-    <EditorialSection>
-      <div className="space-y-4">
+    <div className="space-y-4">
         <EditorialPageHeader
           title="Đặt lại mật khẩu"
           description="Nhập địa chỉ email doanh nghiệp, chúng tôi sẽ gửi liên kết đặt lại mật khẩu."
@@ -107,6 +103,5 @@ export default function ClientForgotPassword() {
           </Link>
         </div>
       </div>
-    </EditorialSection>
   );
 }

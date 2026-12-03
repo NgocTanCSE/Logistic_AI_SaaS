@@ -10,7 +10,6 @@ import {
   EmptyNote,
   MetricBand,
   StatusLabel,
-  type StatusTone,
 } from 'ui-kit';
 
 import { TableState } from 'ui-components';
@@ -144,7 +143,7 @@ export default function ClientDashboard() {
                   <td className="px-3 text-[12px] text-ink-soft">{row.recipientName}</td>
                   <td className="px-3 text-[12px] text-ink-soft">{formatCurrency(row.shippingFee)}</td>
                   <td className="pl-3">
-                    <StatusLabel tone={orderStatusTone(row.status as StatusTone)}>
+                    <StatusLabel tone={orderStatusTone(row.status)}>
                       {row.status}
                     </StatusLabel>
                   </td>

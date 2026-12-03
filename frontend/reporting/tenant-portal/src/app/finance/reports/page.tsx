@@ -20,7 +20,7 @@ function yearRange() {
 function monthItems(year: number) {
   return Array.from({ length: 12 }, (_, i) => ({
     month: i + 1,
-    label: `${FULL_MONTHS[i']} fallbackHref="/dashboard"> ${year}`,
+    label: `${FULL_MONTHS[i]} ${year}`,
   }));
 }
 
@@ -71,6 +71,7 @@ export default function ReportsPage() {
   const sortedYears = yearRange().sort((a, b) => b - a);
 
   return (
+    <RoleGuard allowedRoles={['SUPER_ADMIN', 'TENANT_ADMIN', 'WAREHOUSE_MANAGER', 'LOGISTICS_MANAGER']} fallbackHref="/dashboard">
     <div className="space-y-6">
       <EditorialPageHeader
         eyebrow="Báo cáo doanh nghiệp"
@@ -263,9 +264,8 @@ export default function ReportsPage() {
                   >
                     {costs?.byCategory.map((item) => {
                       const share = costs.total === 0 ? 0 : (item.amount / costs.total) * 100;
-  return (
-    <RoleGuard allowedRoles={['SUPER_ADMIN', 'TENANT_ADMIN', 'WAREHOUSE_MANAGER', 'LOGISTICS_MANAGER']} fallbackHref="/dashboard">
-                          <tr key={item.category} className="border-b border-line last:border-b-0 transition-colors hover:bg-surface-alt">
+                      return (
+                        <tr key={item.category} className="border-b border-line last:border-b-0 transition-colors hover:bg-surface-alt">
                             <td className="px-4 py-2">
                               <span className="text-[12px] font-medium text-ink">{item.category}</span>
                             </td>

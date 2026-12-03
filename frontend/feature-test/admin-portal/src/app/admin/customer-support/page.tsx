@@ -101,7 +101,6 @@ export default function CustomerSupportPage() {
             label: 'Decided',
             value: formatNumber(decided),
             meta: 'Noted for review',
-            tone: decided > 0 ? 'info' : 'default',
           },
           {
             label: 'Resolved',

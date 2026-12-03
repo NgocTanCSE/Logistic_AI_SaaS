@@ -26,6 +26,7 @@ import type {
   PackProduct,
   PackScanLog,
   PackSession,
+  PackSessionStatus,
   PackStation,
   PackStaff,
   ScanInput,
@@ -487,10 +488,10 @@ export function createMockRepository(): MockRepository {
       if (!order) throw new MockApiError('Không tìm thấy đơn hàng.', 404);
 
       const product = findProductBySku(input.scannedSku);
-      const result = product
-        ? input.scannedSku === order.expectedSku
-          ? 'MATCH'
-          : 'MISMATCH'
+      // Literal union: nếu để TS suy rộng, giá trị thành string và không khớp
+      // MatchResult ở contract.
+      const result: MatchResult = product && input.scannedSku === order.expectedSku
+        ? 'MATCH'
         : 'MISMATCH';
 
       const scanLog: ScanLog = {
@@ -543,7 +544,11 @@ export function createMockRepository(): MockRepository {
           });
         }
       }
-      return ordersRepo.get(order.id) ?? null;
+      // Contract khai báo Promise<PackOrder>; đơn vừa update chắc chắn tồn tại,
+      // nhưng vẫn ném lỗi rõ nếu không đọc lại được thay vì trả null sai kiểu.
+      const sealed = await ordersRepo.get(order.id);
+      if (!sealed) throw new MockApiError('Không đọc lại được đơn sau khi đóng gói.', 500);
+      return sealed;
     },
     async summary() {
       await settle();

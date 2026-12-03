@@ -117,6 +117,7 @@ export default function RolesPage() {
   const simAllowRoute = canAccessRoute(simRole, simPath.trim());
 
   return (
+    <RoleGuard allowedRoles={['SUPER_ADMIN', 'TENANT_ADMIN']} fallbackHref="/dashboard">
     <div className="space-y-6">
       <EditorialPageHeader
         eyebrow="Quản trị · RBAC"
@@ -178,7 +179,7 @@ export default function RolesPage() {
                       className="px-2 py-2 text-center text-[10px] font-bold uppercase tracking-[0.08em] text-ink-faint"
                       title={action}
                     >
-                      {ACTION_LABELS[action']} fallbackHref="/dashboard">
+                      {ACTION_LABELS[action]}
                     </th>
                   ))}
                   <th className="px-2 py-2 text-center text-[10px] font-bold uppercase tracking-[0.08em] text-ink-faint">
@@ -243,8 +244,7 @@ export default function RolesPage() {
         <div className="divide-y divide-line border-y border-line">
           {APP_ROLES.map((role) => {
             const routes = ROLE_ROUTE_ACCESS[role];
-  return (
-    <RoleGuard allowedRoles={['SUPER_ADMIN', 'TENANT_ADMIN']} fallbackHref="/dashboard">
+            return (
                 <div key={role} className="grid gap-2 py-2.5 md:grid-cols-[220px_1fr]">
                   <div>
                     <div className="text-[12px] font-semibold text-ink">{roleLabel(role)}</div>

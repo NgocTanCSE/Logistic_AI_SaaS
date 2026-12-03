@@ -1,5 +1,5 @@
 import type { MockRepository } from './store';
-import type { ApiKey, OrderStatus, PackSession, ReportParams, WebhookEndpoint } from './types';
+import type { ApiKey, Geofence, OrderRoute, OrderStatus, PackSession, ReportParams, WebhookEndpoint } from './types';
 import {
   toOrder,
   toProduct,
@@ -21,6 +21,7 @@ import {
   toExpense,
   toInvoice,
   toDashboard,
+  toNotification,
   toUserAccount,
 } from './mappers';
 
@@ -32,6 +33,17 @@ export type RequestFn = (
 ) => Promise<any>;
 
 const pageOf = (payload: any) => (Array.isArray(payload) ? payload : payload?.data ?? []);
+
+const num = (value: unknown, fallback = 0): number => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+const iso = (value: unknown, fallback = ''): string => {
+  if (!value) return fallback;
+  const date = new Date(value as string);
+  return Number.isNaN(date.getTime()) ? fallback : date.toISOString();
+};
 
 /**
  * Portal phân trang ở client (12–15 dòng/trang). Adapter phải lấy đủ dữ liệu,
@@ -295,7 +307,7 @@ export function createRestRepository(request: RequestFn): MockRepository {
         const local = openSessions.get(id);
         if (local) return local;
         const rows = pageOf(await request('GET', '/inventory/ops/pack-log')).map(toPackSession);
-        return rows.find((row) => row.id === id) ?? null;
+        return rows.find((row: any) => row.id === id) ?? null;
       },
       create: async (input: any): Promise<PackSession> => {
         const session: PackSession = {
@@ -658,7 +670,7 @@ export function createRestRepository(request: RequestFn): MockRepository {
       },
       get: async (id: string) => {
         const rows = pageOf(await request('GET', '/tenant/billing/invoices')).map(toInvoice);
-        return rows.find((row) => row.id === id) ?? null;
+        return rows.find((row: any) => row.id === id) ?? null;
       },
       create: async () => notExposed('Tạo hoá đơn', 'tenant chỉ đọc hoá đơn của mình'),
       update: async () => notExposed('Sửa hoá đơn', 'tenant chỉ đọc hoá đơn của mình'),
@@ -878,7 +890,7 @@ export function createRestRepository(request: RequestFn): MockRepository {
       },
       get: async (id: string) => {
         const rows = pageOf(await request('GET', '/notifications', undefined, listQuery)).map(toNotification);
-        return rows.find((row) => row.id === id) ?? null;
+        return rows.find((row: any) => row.id === id) ?? null;
       },
       create: (input: unknown) => request('POST', '/notifications/send', input),
       update: async () => notExposed('Sửa thông báo', 'chỉ có đánh dấu đã đọc'),

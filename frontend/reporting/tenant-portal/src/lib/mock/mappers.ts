@@ -37,6 +37,8 @@ import type {
  * 0 / '' / null — UI đã coi đó là "chưa có dữ liệu".
  */
 
+const pageOf = (payload: any) => (Array.isArray(payload) ? payload : payload?.data ?? []);
+
 const num = (value: unknown, fallback = 0): number => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;

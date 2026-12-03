@@ -95,7 +95,6 @@ export default function DriverAssistantPage() {
             label: 'In transit',
             value: formatNumber(inTransit),
             meta: `${loading ? '…' : 'En route to destination'}`,
-            tone: inTransit > 0 ? 'info' : 'default',
           },
           {
             label: 'On-time',

@@ -116,6 +116,8 @@ export interface TableStateProps {
   colSpan: number;
   emptyTitle?: string;
   emptyDescription?: string;
+  /** nhãn nút thử lại, khớp DataState/ErrorBanner */
+  retryLabel?: string;
   /** UI empty tuỳ chỉnh (giữ nguyên thiết kế của trang nếu đã có) */
   emptyContent?: ReactNode;
   onRetry?: (...args: any[]) => void;
@@ -136,6 +138,7 @@ export function TableState({
   emptyTitle = 'Chưa có dữ liệu',
   emptyDescription = 'Dữ liệu sẽ hiển thị ở đây khi có.',
   emptyContent,
+  retryLabel = 'Thử lại',
   onRetry,
   loadingRows = 4,
   children,
@@ -178,7 +181,7 @@ export function TableState({
                 className="rounded-lg border px-3 py-1.5 text-xs font-medium"
                 style={{ borderColor: 'var(--border, #e2e2e2)' }}
               >
-                Thử lại
+                {retryLabel}
               </button>
             ) : null}
           </div>

@@ -402,6 +402,7 @@ export default function CodRemittancePage() {
   };
 
   return (
+    <RoleGuard allowedRoles={['SUPER_ADMIN', 'TENANT_ADMIN', 'LOGISTICS_MANAGER']} fallbackHref="/dashboard">
     <div className="space-y-6">
       <EditorialPageHeader
         eyebrow="Tài chính · COD"
@@ -618,8 +619,7 @@ export default function CodRemittancePage() {
                 <tbody className="divide-y divide-line text-[12px]">
                   {unmatchedBank.map((txn) => {
                     const candidate = suggestionFor(txn);
-  return (
-    <RoleGuard allowedRoles={['SUPER_ADMIN', 'TENANT_ADMIN', 'LOGISTICS_MANAGER']} fallbackHref="/dashboard">
+                    return (
                         <tr key={txn.id} className="hover:bg-surface-alt">
                           <td className="px-3 py-2 tabular-nums text-ink-soft">
                             {formatDateVN(txn.txnDate)}

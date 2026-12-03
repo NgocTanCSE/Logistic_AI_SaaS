@@ -32,6 +32,7 @@ import type {
   LiveTracking,
   OrderStatus,
   ReturnReason,
+  ReturnStatus,
   StockItem,
   TrackingSummary,
   WebhookEndpoint,
@@ -223,7 +224,9 @@ function etaSteps(order: CustomerOrder): AiETAStep[] {
   ];
 }
 
-function etaDeliveryCourse(order: CustomerOrder) {
+function etaDeliveryCourse(
+  order: CustomerOrder,
+): Omit<AiETAPrediction, 'trackingCode' | 'status' | 'steps'> {
   const deliveryAt = order.updatedAt;
   const scheduled = new Date(order.scheduledDeliverAt);
   const estimated = new Date(order.estimatedAt ?? order.scheduledDeliverAt);
@@ -289,6 +292,7 @@ function etaDeliveryCourse(order: CustomerOrder) {
 
   return {
     predictedAt: order.estimatedAt ?? order.scheduledDeliverAt,
+    normalAt: order.estimatedAt ?? order.scheduledDeliverAt,
     earliestAt: datePlus(order.scheduledDeliverAt, -hoursFromNow),
     latestAt: datePlus(order.scheduledDeliverAt, +hoursFromNow + 8),
     confidence,
@@ -545,10 +549,13 @@ export type MockRepository = {
     summary: () => Promise<CustomerDashboardSummary>;
   };
   invoices: Collection<CustomerInvoice> & {
-    recordPayment: (id: string) => Promise<CustomerInvoice>;
+    recordPayment: (id: string, amount?: number) => Promise<CustomerInvoice>;
   };
   returns: Collection<CustomerReturn> & { requestReturn: (input: NewReturnInput) => Promise<CustomerReturn> };
-  webhooks: Collection<WebhookEndpoint> & { toggleWebhook: (id: string) => Promise<WebhookEndpoint> };
+  webhooks: Omit<Collection<WebhookEndpoint>, 'create'> & {
+    create: (input: { url: string; events: string[] }) => Promise<WebhookEndpoint>;
+    toggleWebhook: (id: string) => Promise<WebhookEndpoint>;
+  };
   stock: Collection<StockItem>;
   profiles: Collection<CustomerProfile> & { saveProfile: (input: Partial<CustomerProfile>) => Promise<CustomerProfile> };
   aiFeature: {
@@ -706,14 +713,26 @@ export function createMockRepository(): MockRepository {
     orders,
     invoices: {
       ...invoicesRepo,
-      async recordPayment(id: string) {
+      async recordPayment(id: string, amount?: number) {
         await settle();
         const invoice = await invoicesRepo.get(id);
         if (!invoice) throw new MockApiError('Không tìm thấy hóa đơn.', 404);
         if (invoice.status === 'PAID' || invoice.status === 'VOID') {
           throw new MockApiError('Hóa đơn đã thanh toán.', 409);
         }
-        await invoicesRepo.update(id, { status: 'PAID', paidAmount: invoice.totalAmount });
+        const remaining = invoice.totalAmount - invoice.paidAmount;
+        const requested = amount && amount > 0 ? amount : remaining;
+        if (requested <= 0) {
+          throw new MockApiError('Số tiền thanh toán phải lớn hơn 0.', 400);
+        }
+        if (requested > remaining) {
+          throw new MockApiError('Số tiền vượt quá số còn lại của hóa đơn.', 400);
+        }
+        const paidAmount = invoice.paidAmount + requested;
+        await invoicesRepo.update(id, {
+          paidAmount,
+          status: paidAmount >= invoice.totalAmount ? 'PAID' : invoice.status,
+        });
         return invoicesRepo.get(id) ?? null;
       },
     },
@@ -745,6 +764,19 @@ export function createMockRepository(): MockRepository {
     },
     webhooks: {
       ...webhooksRepo,
+      async create(input: { url: string; events: string[] }) {
+        await settle();
+        // API yêu cầu events không rỗng; mặc định ALL_EVENTS như form.
+        const events = input.events.length > 0 ? input.events : ['ALL_EVENTS'];
+        return webhooksRepo.create({
+          url: input.url,
+          events,
+          status: 'ACTIVE',
+          secretPrefix: `whsec_${shortCode('WHK').slice(-8)}`,
+          successRate: 100,
+          lastDeliveryAt: null,
+        });
+      },
       async toggleWebhook(id: string) {
         await settle();
         const row = await webhooksRepo.get(id);

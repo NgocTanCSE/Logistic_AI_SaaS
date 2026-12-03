@@ -40,6 +40,7 @@ import {
 import type {
   AiInsight,
   ApiKey,
+  IsoDate,
   AuditLog,
   BankTransaction,
   Bin,
@@ -70,8 +71,10 @@ import type {
   PODRecord,
   Product,
   ReturnRequest,
+  ReportCostCategory,
   ReportCosts,
   ReportFleet,
+  ReportFleetVehicle,
   ReportOnTime,
   ReportParams,
   ReportSummary,
@@ -1389,7 +1392,7 @@ export function createMockRepository() {
               rate: groupOrders.length === 0 ? 100 : Number((groupOrders.filter((o) => !isLate(o)).length / groupOrders.length * 100).toFixed(1)),
             };
           });
-        return { period, groupBy: params.groupBy, groups: grouped };
+        return { period, groups: grouped };
       },
       async costs(params: ReportParams): Promise<ReportCosts> {
         await settle();

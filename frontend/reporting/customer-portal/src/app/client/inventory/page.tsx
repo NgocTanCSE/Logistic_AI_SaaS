@@ -9,10 +9,11 @@ import {
   MetricBand,
   StatusLabel,
 } from 'ui-kit';
-import { TableState, Select, Input } from 'ui-components';
+import { TableState, Select, Input, type SelectOption } from 'ui-components';
 import {
   formatCurrency,
   formatDateVN,
+  formatNumber,
   listSummary,
 } from '@/lib/labels';
 
@@ -63,7 +64,7 @@ export default function ClientInventory() {
     .filter((row) => !searchQuery || `${row.sku} ${row.name}`.toLowerCase().includes(searchQuery.toLowerCase()));
 
   /** Danh sách kho duy nhất lấy từ dữ liệu tồn, tránh hardcoded. */
-  const warehouses: WarehouseOption[] = [
+  const warehouses: SelectOption[] = [
     { value: '', label: 'Tất cả kho' },
     ...Array.from(new Set(stock.map((row: any) => row.warehouseCode))).map((code) => ({
       value: code,

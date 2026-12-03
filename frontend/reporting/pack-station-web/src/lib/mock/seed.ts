@@ -13,6 +13,7 @@ import type {
   PackSession,
   PackStation,
   PackStaff,
+  ScanLog,
 } from './types';
 
 export type { PackOrder, PackProduct, PackSession, PackStation, PackStaff, CorrectionLog };
@@ -71,7 +72,7 @@ const recipientOf = (i: number) => {
     '22 Nguyễn Công Trứ, Quận 1, TP Hồ Chí Minh',
   ];
   const name = names[i];
-  return { name, address, phone: `0900${(1000 + i * 111).toString().padStart(6, '0')}` };
+  return { name, address: addresses[i] ?? addresses[0], phone: `0900${(1000 + i * 111).toString().padStart(6, '0')}` };
 };
 
 /** Đơn chờ đóng gói tại trạm — 20 đơn, sắp xếp mới nhất trước. */

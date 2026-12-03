@@ -79,7 +79,7 @@ export default function OrderDetailPage() {
       const found = await data.orders.byTrackingCode(trackingCode);
       if (!found) {
         setOrder(null);
-        setError(new Error('Không tìm thấy đơn hàng với mã vận đơn này.'));
+        setError('Không tìm thấy đơn hàng với mã vận đơn này.');
         return;
       }
       setOrder(found);
@@ -95,7 +95,7 @@ export default function OrderDetailPage() {
       setWarehouses(warehouseRows);
       setNewDate(found.promisedAt.slice(0, 16));
     } catch (err) {
-      setError(new Error(err instanceof Error ? err.message : 'Không tải được đơn hàng.'));
+      setError(err instanceof Error ? err.message : 'Không tải được đơn hàng.');
       setOrder(null);
     } finally {
       setLoading(false);
