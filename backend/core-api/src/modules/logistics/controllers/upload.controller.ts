@@ -58,10 +58,16 @@ export class UploadController {
     }
 
     // 3. Upload to S3/MinIO
+    // Kiểm tra file có thực sự đi kèm request; thiếu file sẽ khiến
+    // s3Service.uploadFile(undefined, ...) ném lỗi mơ hồ bên trong transaction.
+    if (!file) {
+      throw new BadRequestException('file is required');
+    }
     const folder = type === 'SIGNATURE' ? 'signatures' : 'pod';
+    // Lưu ý: S3 upload nằm trong transaction của TenantSchemaInterceptor; nếu P99 tăng, tách route này sang platform path.
     const result = await this.s3Service.uploadFile(file, folder);
 
-    // 4. Cáº­p nháº­t thĂ´ng tin Delivery
+    // 4. Cập nhật thông tin Delivery (viết trong transaction của TenantSchemaInterceptor);
     const updateData: any = {};
     if (type === 'SIGNATURE') {
       updateData.podSignatureUrl = result.url;
@@ -70,11 +76,16 @@ export class UploadController {
     }
 
     if (codCollected) {
-      updateData.codAmountCollected = parseFloat(codCollected);
+      const cod = parseFloat(codCollected);
+      // parseFloat không validate; NaN hoặc giá trị âm là dữ liệu sai nghiệp vụ.
+      if (isNaN(cod) || cod < 0) {
+        throw new BadRequestException('codCollected không hợp lệ');
+      }
+      updateData.codAmountCollected = cod;
     }
 
-    // Náº¿u Ä‘Ă£ cĂ³ cáº£ áº£nh vĂ  chá»¯ kĂ½ (hoáº·c chá»‰ cáº§n 1 tĂ¹y nghiá»‡p vá»¥), Ä‘Ă¡nh dáº¥u thĂ nh cĂ´ng
-    // á»ž Ä‘Ă¢y ta giáº£ Ä‘á»‹nh nháº­n Ä‘Æ°á»£c áº£nh lĂ  coi nhÆ° thĂ nh cĂ´ng bÆ°á»›c Ä‘áº§u
+    // Nếu đã có cả ảnh và chữ ký (hoặc chỉ cần 1 trong 2) thì đánh dấu thành công;
+    // ảnh POD đủ coi như thành công bước đầu.
     updateData.status = 'DELIVERED';
 
     await this.prisma.getTenantDb().delivery.update({

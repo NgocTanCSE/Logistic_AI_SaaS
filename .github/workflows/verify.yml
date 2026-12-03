@@ -1,0 +1,103 @@
+name: verify
+
+# CI bắt buộc cho mọi thay đổi: kiểm tra tĩnh hợp đồng route/quyền (không cần
+# DB), typecheck, và test RLS thật trên PostgreSQL + PostGIS.
+#
+# AGENTS.md cấm chạy npm/pnpm/docker/prisma trên máy dev; CI là nơi được phép.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  static-tests:
+    name: Hợp đồng route + phân quyền
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      # Không cần cài dependency: test chỉ đọc file nguồn bằng node:fs.
+      - name: Chạy test tĩnh
+        run: node --test backend/core-api/test/*.cjs
+
+  typecheck:
+    name: TypeScript typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+      - name: Cài dependency
+        run: pnpm install --no-frozen-lockfile
+      - name: Build package nội bộ
+        run: |
+          pnpm --filter shared-types build
+          pnpm --filter wms-engine build
+      - name: Generate Prisma client
+        run: pnpm --filter prisma-schemas exec prisma generate
+      - name: Typecheck core-api
+        run: pnpm --filter core-api exec tsc --noEmit
+      - name: Typecheck api-gateway
+        run: pnpm --filter api-gateway exec tsc --noEmit
+
+  rls:
+    name: RLS đọc/ghi theo tenant
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: root
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: smartlogi
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://root:postgres@localhost:5432/smartlogi
+      POSTGRES_PASSWORD: postgres
+      APP_DB_USER: smartlogi_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+      - name: Cài dependency
+        run: pnpm install --no-frozen-lockfile
+      - name: Generate Prisma client
+        run: pnpm --filter prisma-schemas exec prisma generate
+      - name: Tạo application role (NOSUPERUSER, NOBYPASSRLS)
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          SELECT format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
+                        'smartlogi_app', 'postgres')
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'smartlogi_app')
+          \gexec
+          SQL
+      - name: Áp migration
+        run: pnpm --filter prisma-schemas exec prisma migrate deploy --schema prisma/schema.prisma
+      - name: Seed dữ liệu tối thiểu
+        env:
+          SEED_ON_START: "true"
+          SEED_SUPER_ADMIN_PASSWORD: ci-only-not-a-real-secret
+          SEED_TENANT_PASSWORD: ci-only-not-a-real-secret
+        run: pnpm --filter prisma-schemas exec prisma db seed --schema prisma/schema.prisma
+      - name: Test RLS đọc + ghi
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/prisma-schemas/prisma/tests/tenant-isolation.sql

@@ -1,3 +1,15 @@
+/**
+ * Admin portal — demo tĩnh.
+ *
+ * File này đọc/ghi dữ liệu qua `./api` (localStorage) và KHÔNG đọc
+ * `NEXT_PUBLIC_DATA_SOURCE`. Nghĩa là đặt cờ `api` cho admin portal hiện
+ * không có tác dụng: portal vẫn chạy trên dữ liệu cục bộ.
+ *
+ * Muốn nối core-api thật thì phải viết adapter REST riêng cho portal này
+ * (tương tự `frontend/reporting/tenant-portal/src/lib/mock/repository.ts`),
+ * không chỉ đổi biến môi trường.
+ */
+
 'use client';
 
 import api from './api';

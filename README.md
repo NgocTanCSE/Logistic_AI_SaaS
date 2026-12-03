@@ -65,11 +65,14 @@ Seed **không** chạy mặc định (`SEED_ON_START=false`). Muốn có dữ li
 
 ## Chế độ dữ liệu của portal
 
-`NEXT_PUBLIC_DATA_SOURCE=mock|api`, mặc định `mock`.
+`NEXT_PUBLIC_DATA_SOURCE=mock|api`.
 
-- `mock`: dùng `src/lib/mock/` của portal, lưu localStorage, có reset và giả lập lỗi.
-  Không gọi mạng, chạy được khi backend không có.
-- `api`: dùng adapter REST trỏ `/api/v1` qua gateway.
+Hai chế độ:
+
+- `api` (mặc định của `docker compose`, vì compose có core-api thật): adapter REST trỏ
+  `/api/v1` qua gateway.
+- `mock` (mặc định của deploy tĩnh như Vercel Hobby, không có backend thường trú): dùng
+  `src/lib/mock/` của portal, lưu localStorage, có reset và giả lập lỗi. Không gọi mạng.
 
 Biến này được Next.js nhúng vào bundle **lúc build**: nó là `ARG`/`ENV` trong từng
 `Dockerfile` và được truyền qua `build.args` của `docker-compose.yml`. Đổi chế độ phải
@@ -78,6 +81,7 @@ build lại image (`docker compose build --no-cache tenant-portal`); thêm biế
 
 Riêng admin portal đọc dữ liệu từ `src/lib/local-store.ts` (mock localStorage) và chỉ gọi
 gateway ở vài màn AI; cờ `NEXT_PUBLIC_DATA_SOURCE` đã truyền vào build nhưng mã chưa dùng.
+Admin portal hiện là demo tĩnh — nối core-api thật cần viết adapter REST riêng (chưa có).
 
 ## Thật / Mock / Chưa có
 
@@ -97,14 +101,27 @@ trạng thái mã nguồn, không phải số liệu đo.
 | Kafka | Một phần | Producer tuỳ chọn trong core-api (`KAFKA_BROKERS`); không đặt thì outbox giữ event và retry, không có consumer/event mesh đầy đủ |
 | Email / SMS / push | Một phần | Provider `console` (chỉ log) nếu không cấu hình SendGrid/Twilio/FCM |
 | Định tuyến / bản đồ | Một phần | Leaflet với toạ độ thật; khoảng cách VRP là haversine × 1.41, không có OSRM hay ma trận đường thật |
-| Đóng gói (pack station) | Mock | Core-api chỉ có `GET/POST /api/v1/inventory/ops/pack-log` (bảng `PackStationLog`), không đối chiếu trọng lượng và không có bảng phiên đóng gói. Adapter map luồng đơn/scan sang `inventory/ops/*`, nhưng `/wms/packing-sessions*` (rewrite thành `/api/v1/packing-sessions*`) chưa tồn tại nên phần phiên chỉ chạy ở mock |
+| Đóng gói (pack station) | Mock | Core-api chỉ có `GET/POST /api/v1/inventory/ops/pack-log`; không có bảng phiên đóng gói, không đối chiếu trọng lượng. Phần phiên chỉ chạy ở mock |
 | Geocoding | Một phần | Nominatim (OpenStreetMap) trước, Google Geocoding nếu có `GOOGLE_GEOCODING_API_KEY`; không có service nội bộ |
 | rust-api | Chưa có | Phần lớn route trả `501 not_implemented` |
 | Webhook ra ngoài | Chưa kiểm chứng | Service Go có mã nguồn nhưng chưa có test đầu-cuối với hệ thống thật |
 
 ## Kiểm thử
 
-Số test hiện rất ít: `packages/wms-engine/src/index.spec.ts`,
-`api/api-gateway/src/**/*.spec.ts`, `workers/ai-worker/tests/*.test.ts`. Không có
-số liệu coverage và không có e2e. Phần lớn thay đổi được kiểm tra bằng đọc mã tĩnh
-(import, kiểu, đường dẫn route) trước khi build.
+Trước đây gần như không có lưới an toàn: chỉ `packages/wms-engine/src/index.spec.ts`,
+`api/api-gateway/src/**/*.spec.ts`, `workers/ai-worker/tests/*.test.ts`.
+
+Nay có thêm test tĩnh chạy được bằng Node 20 thuần (không cần `node_modules`, không cần DB):
+
+```bash
+node --test backend/core-api/test/*.cjs
+```
+
+Nó kiểm ba thứ từng hỏng trong im lặng: mọi path adapter frontend phải khớp
+`@Controller` thật, ba nguồn phân quyền phải khớp nhau, và mọi `Permissions.X` phải tồn
+tại trong enum. Xem `backend/core-api/test/README.md`.
+
+`.github/workflows/verify.yml` chạy test tĩnh này, `tsc --noEmit` cho `core-api` và
+`api-gateway`, và test RLS thật trên PostGIS
+(`packages/prisma-schemas/prisma/tests/tenant-isolation.sql`, gồm cả đọc và ghi chéo
+tenant). Không có số liệu coverage và không có e2e.

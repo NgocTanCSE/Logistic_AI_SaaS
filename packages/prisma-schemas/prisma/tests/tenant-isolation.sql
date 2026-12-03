@@ -124,6 +124,118 @@ BEGIN
   END IF;
 END $$;
 
+-- ---------------------------------------------------------------------------
+-- Write-side isolation.
+--
+-- The read-side block above proves SELECT is scoped. It says nothing about
+-- INSERT/UPDATE/DELETE, which is where a missing WITH CHECK or a handler that
+-- forgets to set tenant_id fails loudest in production. This block proves:
+--   5. INSERT under tenant A stamps tenant_id = A
+--   6. UPDATE of a tenant-B row under tenant A affects 0 rows
+--   7. DELETE of a tenant-B row under tenant A affects 0 rows
+--
+-- Same shape as above: run as the owner role, switch to smartlogi_app for the
+-- statements under test, then switch back.
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  owner_role text := current_user;
+  tenant_a text;
+  tenant_b text;
+  created_id text := 'rls-write-' || substr(md5(random()::text), 1, 12);
+  stamped_tenant text;
+  updated_rows bigint;
+  deleted_rows bigint;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'smartlogi_app') THEN
+    RAISE EXCEPTION
+      'Role smartlogi_app does not exist - run the database bootstrap first';
+  END IF;
+
+  SELECT id INTO tenant_a
+  FROM public."Tenant" WHERE db_schema_name = 'public' ORDER BY created_at LIMIT 1;
+  IF tenant_a IS NULL THEN
+    RAISE EXCEPTION 'No tenant owns the public schema - seed the database first';
+  END IF;
+
+  -- Reuse the probe tenant created by the read block when present; create one
+  -- otherwise so this block can also run on its own.
+  SELECT id INTO tenant_b
+  FROM public."Tenant"
+  WHERE slug LIKE 'rls-test-%'
+  ORDER BY created_at DESC
+  LIMIT 1;
+
+  IF tenant_b IS NULL THEN
+    INSERT INTO public."Tenant" (id, name, slug, db_schema_name, status, created_at, updated_at)
+    VALUES (
+      gen_random_uuid()::text,
+      'RLS Write Tenant',
+      'rls-write-' || substr(md5(random()::text), 1, 10),
+      'rls_write_' || substr(md5(random()::text), 1, 10),
+      'ACTIVE',
+      NOW(),
+      NOW()
+    )
+    RETURNING id INTO tenant_b;
+  END IF;
+
+  -- 5) INSERT as tenant A: the column default must stamp A, and WITH CHECK
+  --    must accept the row.
+  EXECUTE format('SELECT set_config(''app.tenant_id'', %L, true)', tenant_a);
+  EXECUTE 'SET LOCAL ROLE smartlogi_app';
+  EXECUTE format(
+    'INSERT INTO public."orders" (id, tracking_code, recipient_name, recipient_phone, '
+    'recipient_address, shipping_fee, status, updated_at) '
+    'VALUES (%L, %L, %L, %L, %L, 0, ''NEW'', now())',
+    created_id, 'RLSW-' || created_id, 'RLS Write Probe', '0000000000', 'RLS write probe');
+  EXECUTE format('SELECT tenant_id FROM public."orders" WHERE id = %L', created_id)
+    INTO stamped_tenant;
+  EXECUTE format('SET LOCAL ROLE %s', quote_ident(owner_role));
+
+  IF stamped_tenant IS DISTINCT FROM tenant_a THEN
+    RAISE EXCEPTION
+      'INSERT must stamp tenant_id of the current tenant (expected %, got %)',
+      tenant_a, stamped_tenant;
+  END IF;
+
+  -- 6) UPDATE of a tenant-B row while scoped to tenant A must match 0 rows.
+  EXECUTE format('SELECT set_config(''app.tenant_id'', %L, true)', tenant_b);
+  EXECUTE format(
+    'INSERT INTO public."orders" (id, tenant_id, tracking_code, recipient_name, '
+    'recipient_phone, recipient_address, shipping_fee, status, updated_at) '
+    'VALUES (%L, %L, %L, %L, %L, %L, 0, ''NEW'', now())',
+    'rls-foreign-' || substr(md5(random()::text), 1, 12),
+    tenant_b, 'RLSF-' || substr(md5(random()::text), 1, 12), 'Foreign row',
+    '0000000000', 'Foreign row address');
+  EXECUTE format('SELECT set_config(''app.tenant_id'', %L, true)', tenant_a);
+  EXECUTE 'SET LOCAL ROLE smartlogi_app';
+  EXECUTE format(
+    'UPDATE public."orders" SET recipient_name = ''HACKED'' WHERE tenant_id = %L',
+    tenant_b);
+  GET DIAGNOSTICS updated_rows = ROW_COUNT;
+  EXECUTE format('SET LOCAL ROLE %s', quote_ident(owner_role));
+
+  IF updated_rows <> 0 THEN
+    RAISE EXCEPTION
+      'UPDATE across tenants must affect 0 rows (affected %)', updated_rows;
+  END IF;
+
+  -- 7) DELETE of a tenant-B row while scoped to tenant A must match 0 rows.
+  EXECUTE 'SET LOCAL ROLE smartlogi_app';
+  EXECUTE format('DELETE FROM public."orders" WHERE tenant_id = %L', tenant_b);
+  GET DIAGNOSTICS deleted_rows = ROW_COUNT;
+  EXECUTE format('SET LOCAL ROLE %s', quote_ident(owner_role));
+
+  IF deleted_rows <> 0 THEN
+    RAISE EXCEPTION
+      'DELETE across tenants must affect 0 rows (affected %)', deleted_rows;
+  END IF;
+
+  RAISE NOTICE 'write isolation: stamped=% updated=%, deleted=%',
+    stamped_tenant, updated_rows, deleted_rows;
+END $$;
+
 ROLLBACK;
 
 \echo 'Tenant isolation test PASSED'

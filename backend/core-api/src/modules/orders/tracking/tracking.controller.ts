@@ -20,41 +20,51 @@ export class TrackingController {
   @Post("events")
   @RequirePermissions(Permissions.OrdersCreate)
   async addEvent(@Body() body: { orderId: string, status: string, location: string, description: string }) {
-    return await this.prisma.getTenantDb().$transaction(async (tx: any) => {
-      // 1. Táº¡o sá»± kiá»‡n tracking
+    // Webhook phải gọi SAU transaction, không gọi bên trong $transaction:
+    // HTTP ngoài giữ connection pool suốt thời gian chờ, và nếu transaction
+    // rollback thì webhook đã gửi sai dữ liệu rồi.
+    const result = await this.prisma.getTenantDb().$transaction(async (tx: any) => {
+      // 1. Tạo sự kiện tracking
       const event = await tx.orderTrackingEvent.create({ data: body });
-      
-      // 2. Cáº­p nháº­t tráº¡ng thĂ¡i Ä‘Æ¡n hĂ ng
-      const order = await tx.order.update({ 
-        where: { id: body.orderId }, 
-        data: { status: body.status } 
+
+      // 2. Cập nhật trạng thái đơn hàng
+      const order = await tx.order.update({
+        where: { id: body.orderId },
+        data: { status: body.status }
       });
 
-      // 3. Dispatch Webhooks (Fire and Forget or Async)
-      this.dispatchWebhooks(order.clientId, event);
-
-      return event;
+      return { event, clientId: order.clientId };
     });
+
+    // Gọi webhook sau khi transaction commit; await + try/catch vì lỗi
+    // webhook không được làm fail request đã ghi thành công.
+    try {
+      await this.dispatchWebhooks(result.clientId, result.event);
+    } catch (error: any) {
+      this.logger.warn(`Webhook dispatch failed for order ${body.orderId}: ${error.message}`);
+    }
+
+    return result.event;
   }
 
   private async dispatchWebhooks(clientId: string, event: any) {
     if (!clientId) return;
 
-    // TĂ¬m cĂ¡c webhook Ä‘Äƒng kĂ½ cho client nĂ y
+    // Tìm các webhook đăng ký cho client này
     const webhooks = await this.prisma.getTenantDb().clientWebhook.findMany({
       where: { clientId, isActive: true }
     });
 
     for (const webhook of webhooks) {
-      // Kiá»ƒm tra xem sá»± kiá»‡n cĂ³ náº±m trong danh sĂ¡ch Ä‘Äƒng kĂ½ khĂ´ng
+      // Kiểm tra sự kiện có nằm trong danh sách đăng ký không
       if (webhook.events.includes(event.status) || webhook.events.includes('*')) {
         try {
-          this.logger.log(`đŸ“¡ Dispatching webhook to ${webhook.url} for Order ${event.orderId}`);
-          
-          // Gá»­i request HTTP thá»±c táº¿
+          this.logger.log(`Dispatching webhook to ${webhook.url} for Order ${event.orderId}`);
+
+          // Gọi request HTTP thực tế
           await firstValueFrom(
             this.httpService.post(webhook.url, {
-              trackingCode: event.orderId, // Should ideally be trackingCode from order
+              trackingCode: event.orderId, // Nên dùng trackingCode từ order thay vì orderId
               status: event.status,
               location: event.location,
               description: event.description,
@@ -64,8 +74,8 @@ export class TrackingController {
             })
           );
         } catch (error: any) {
-          this.logger.error(`âŒ Webhook dispatch failed for ${webhook.url}: ${error.message}`);
-          // Trong thá»±c táº¿, ta nĂªn lÆ°u vĂ o báº£ng WebhookLogs Ä‘á»ƒ retry
+          this.logger.error(`Webhook dispatch failed for ${webhook.url}: ${error.message}`);
+          // Trong thực tế nên lưu vào bảng WebhookLogs để retry
         }
       }
     }

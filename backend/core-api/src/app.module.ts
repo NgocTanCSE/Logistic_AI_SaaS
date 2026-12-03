@@ -73,16 +73,17 @@ import { NotificationModule } from './modules/notification/notification.module';
       provide: APP_INTERCEPTOR,
       useClass: RequestLoggingInterceptor,
     },
-    // Thứ tự quan trọng: interceptor đăng ký trước là lớp ngoài cùng.
-    // TenantSchemaInterceptor mở transaction tenant trước, AuditLogInterceptor
-    // chạy bên trong nên audit log được ghi trong đúng transaction/tenant.
-    {
-      provide: APP_INTERCEPTOR,
-      useClass: TenantSchemaInterceptor,
-    },
+    // Thứ tự QUAN TRỌNG: interceptor đăng ký trước là lớp NGOÀI cùng.
+    // AuditLogInterceptor phải đứng TRƯỚC TenantSchemaInterceptor: tap của audit
+    // chạy SAU khi transaction tenant commit. Nếu đổi ngược thứ tự, audit ghi
+    // SUCCESS ngay bên trong transaction và dư SUCCESS dù transaction rollback.
     {
       provide: APP_INTERCEPTOR,
       useClass: AuditLogInterceptor,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: TenantSchemaInterceptor,
     },
     {
       provide: APP_GUARD,

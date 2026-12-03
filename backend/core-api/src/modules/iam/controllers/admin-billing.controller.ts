@@ -204,24 +204,30 @@ export class AdminBillingController {
     }
 
     try {
-      const lineItems = body.items.map(i => ({
-        description: i.description,
-        quantity: i.quantity,
-        unitPrice: i.unitPrice,
-        lineTotal: Number(i.unitPrice) * i.quantity,
-      }));
-      const totalAmount = lineItems.reduce((sum, li) => sum + Number(li.lineTotal), 0);
-
-      return await this.prisma.invoice.create({
-        data: {
+      // Route super-admin ghi xuyên tenant nên phải bypass RLS qua runAsPlatform.
+      // InvoiceLineItem.tenantId là NOT NULL: mỗi dòng phải set rõ tenantId
+      // thay vì để default dbgenerated (không đảm bảo khớp tenant đích).
+      return await this.prisma.runAsPlatform(async (db) => {
+        const lineItems = body.items.map(i => ({
           tenantId: body.tenantId,
-          clientId: body.clientId,
-          invoiceNumber: `INV-${Date.now()}`,
-          totalAmount,
-          status: "UNPAID",
-          items: { create: lineItems },
-        },
-        include: { items: true },
+          description: i.description,
+          quantity: i.quantity,
+          unitPrice: i.unitPrice,
+          lineTotal: Number(i.unitPrice) * i.quantity,
+        }));
+        const totalAmount = lineItems.reduce((sum, li) => sum + Number(li.lineTotal), 0);
+
+        return db.invoice.create({
+          data: {
+            tenantId: body.tenantId,
+            clientId: body.clientId,
+            invoiceNumber: `INV-${Date.now()}`,
+            totalAmount,
+            status: "UNPAID",
+            items: { create: lineItems },
+          },
+          include: { items: true },
+        });
       });
     } catch (error) {
       throw new BadRequestException("Failed to create invoice");
@@ -230,29 +236,51 @@ export class AdminBillingController {
 
   @Post("payments")
   @RequirePermissions(Permissions.BillingRead)
-  async createPayment(@Body() body: CreatePaymentDto) {
-    try {
-      const payment = await this.prisma.paymentTransaction.create({
-        data: {
-          tenantId: body.tenantId,
-          invoiceId: body.invoiceId,
-          amount: body.amount,
-          method: body.method,
-          transactionId: body.transactionId,
-          status: "INITIATED"
-        },
-      });
-
-      const invoice = await this.prisma.invoice.findUnique({ where: { id: body.invoiceId } });
-      if (invoice && Number(body.amount) >= Number(invoice.totalAmount)) {
-        await this.prisma.invoice.update({
-          where: { id: body.invoiceId },
-          data: { status: "PAID", paidAt: new Date() }
-        });
+  async createPayment(@Request() req: any, @Body() body: CreatePaymentDto) {
+    // Tenant ngữ cảnh bắt buộc: ngoài super-admin (dùng body.tenantId) phải lấy
+    // từ token, ngăn ghi thanh toán sang tenant khác.
+    let tenantId: string;
+    if (req.user?.role === 'SUPER_ADMIN') {
+      tenantId = body.tenantId;
+    } else {
+      tenantId = req.user?.tenant_id;
+      if (!tenantId) {
+        throw new ForbiddenException('Tenant context is required');
       }
+    }
 
-      return payment;
+    try {
+      // Super-admin không có tenant scope: ghi qua runAsPlatform (bypass RLS),
+      // nhưng vẫn kiểm invoice.tenantId khớp tenant đang ghi.
+      return await this.prisma.runAsPlatform(async (db) => {
+        const payment = await db.paymentTransaction.create({
+          data: {
+            tenantId,
+            invoiceId: body.invoiceId,
+            amount: body.amount,
+            method: body.method,
+            transactionId: body.transactionId,
+            status: "INITIATED"
+          },
+        });
+
+        const invoice = await db.invoice.findUnique({ where: { id: body.invoiceId } });
+        // Mismatch hoặc không tồn tại đều trả NotFound: không tiết lộ invoice
+        // của tenant khác tồn tại.
+        if (!invoice || invoice.tenantId !== tenantId) {
+          throw new NotFoundException('Invoice not found');
+        }
+        if (Number(body.amount) >= Number(invoice.totalAmount)) {
+          await db.invoice.update({
+            where: { id: body.invoiceId },
+            data: { status: "PAID", paidAt: new Date() }
+          });
+        }
+
+        return payment;
+      });
     } catch (error) {
+      if (error instanceof NotFoundException) throw error;
       throw new BadRequestException("Failed to create payment");
     }
   }

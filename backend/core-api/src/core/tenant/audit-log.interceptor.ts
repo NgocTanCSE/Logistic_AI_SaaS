@@ -7,8 +7,7 @@ import {
 } from '@nestjs/common';
 import { Observable, defer, from, lastValueFrom } from 'rxjs';
 import { PrismaService } from '../prisma/prisma.service';
-import { tap, catchError } from 'rxjs/operators';
-import { throwError } from 'rxjs';
+import { concatMap, catchError } from 'rxjs/operators';
 
 const SENSITIVE_FIELDS = ['password', 'passwordHash', 'token', 'secret', 'apiKey', 'secretToken', 'accessToken', 'refreshToken'];
 
@@ -52,40 +51,53 @@ export class AuditLogInterceptor implements NestInterceptor {
     if (originalUrl.includes('/login')) action = 'LOGIN';
 
     const resourceType = originalUrl.split('/')[3]?.toUpperCase() || 'SYSTEM';
-    const prisma = this.prisma;
 
     return next.handle().pipe(
-      tap(() => {
-        prisma.systemAuditLog.create({
-          data: {
-            // Audit gắn tenant để tenant portal chỉ đọc được log của mình.
-            tenantId: user?.tenant_id ?? null,
-            actorId,
-            actorEmail,
-            action,
-            resourceType,
-            resourceId: 'SUCCESS',
-            ipAddress: ip || 'unknown',
-            newValues: JSON.stringify({ body: filterSensitiveData(request.body), query: request.query }),
-          },
-        }).catch(() => {});
+      // Ghi audit trước khi phát giá trị: AuditLogInterceptor đăng ký TRƯỚC
+      // TenantSchemaInterceptor (lớp ngoài) nên transaction tenant đã commit —
+      // audit không ghi SUCCESS khi transaction rollback.
+      concatMap(async (value) => {
+        // Audit gắn tenant để tenant portal chỉ đọc được log của mình.
+        await this.writeAudit({
+          tenantId: user?.tenant_id ?? null,
+          actorId,
+          actorEmail,
+          action,
+          resourceType,
+          resourceId: 'SUCCESS',
+          ipAddress: ip || 'unknown',
+          newValues: JSON.stringify({ body: filterSensitiveData(request.body), query: request.query }),
+        });
+        return value;
       }),
-      catchError((error) => {
-        prisma.systemAuditLog.create({
-          data: {
-            tenantId: user?.tenant_id ?? null,
-            actorId,
-            actorEmail,
-            action,
-            resourceType,
-            resourceId: 'FAILED',
-            ipAddress: ip || 'unknown',
-            newValues: JSON.stringify({ error: error.message, status: error.status }),
-          },
-        }).catch(() => {});
-        return throwError(() => error);
+      // Dùng `throw error` (không `return throwError(...)`): catchError nhận
+      // ObservableInput, mà async function trả Promise. Trả throwError() trong
+      // async sẽ biến Observable thành *giá trị* phát ra và nuốt mất lỗi.
+      catchError(async (error) => {
+        await this.writeAudit({
+          tenantId: user?.tenant_id ?? null,
+          actorId,
+          actorEmail,
+          action,
+          resourceType,
+          resourceId: 'FAILED',
+          ipAddress: ip || 'unknown',
+          newValues: JSON.stringify({ error: error.message, status: error.status }),
+        });
+        throw error;
       }),
     );
+  }
+
+  // system_audit_logs không có RLS; runAsPlatform chỉ để có client hợp lệ
+  // (getTenantDb() fail-closed ngoài request). Ghi lỗi chỉ log warn, không
+  // làm fail request.
+  private async writeAudit(data: any): Promise<void> {
+    try {
+      await this.prisma.runAsPlatform((db) => db.systemAuditLog.create({ data }));
+    } catch (err) {
+      this.logger.warn(`Audit log write failed: ${(err as Error)?.message ?? err}`);
+    }
   }
 }
 

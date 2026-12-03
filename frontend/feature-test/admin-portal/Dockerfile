@@ -21,6 +21,8 @@ RUN pnpm install --no-frozen-lockfile --filter admin-portal...
 ARG NEXT_PUBLIC_API_URL=http://localhost:3000/api/v1
 ARG NEXT_PUBLIC_GOOGLE_CLIENT_ID
 # mock | api — quyết định lớp dữ liệu (mock localStorage hay adapter REST).
+# Default `mock` để `docker build` tay không cần backend; `docker compose` override
+# thành `api` qua build.args (compose luôn có core-api).
 ARG NEXT_PUBLIC_DATA_SOURCE=mock
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 ENV NEXT_PUBLIC_GOOGLE_CLIENT_ID=$NEXT_PUBLIC_GOOGLE_CLIENT_ID

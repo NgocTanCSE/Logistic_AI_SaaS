@@ -59,7 +59,7 @@ api/api-gateway (NestJS, :3000)  ← auth ở edge, rate limit, proxy
 
 | Hạng mục | Thực tế |
 |---|---|
-| Dữ liệu 4 portal | tenant/customer/pack-station mặc định `NEXT_PUBLIC_DATA_SOURCE=mock`; admin portal luôn dùng `local-store.ts`. Biến được nhúng lúc build |
+| Dữ liệu 4 portal | `docker compose` build với `NEXT_PUBLIC_DATA_SOURCE=api`; deploy tĩnh dùng `mock`. Admin portal luôn dùng `local-store.ts`. Biến được nhúng lúc build |
 | VRP | Heuristic nearest-neighbour + capacity insertion + 2-opt, khoảng cách haversine × 1.41, không có time window; capacity tính theo `demand` (mặc định 0 nếu không truyền), không phải kg/m³ |
 | Dự báo / AI | Gọi LLM qua Workers AI (`AI` binding); nếu không có thì thử OpenAI (`OPENAI_API_KEY`), cuối cùng là hàm tất định. Không có model ML huấn luyện |
 | Email / SMS / push | Provider mặc định `console` — chỉ log, không gửi thật |
@@ -98,7 +98,8 @@ pack-station `4004`, proxy gộp `8080`. Proxy này định tuyến theo host
 
 ## 4. Chế độ dữ liệu
 
-`NEXT_PUBLIC_DATA_SOURCE` nhận `mock` (mặc định) hoặc `api`.
+`NEXT_PUBLIC_DATA_SOURCE` nhận `api` (mặc định của `docker compose`) hoặc `mock`
+(deploy tĩnh như Vercel Hobby).
 
 Vì Next.js nhúng biến `NEXT_PUBLIC_*` vào bundle **lúc build**, đổi chế độ phải
 build lại image (đặt trong `build.args` của `docker-compose.yml`); đặt biến ở

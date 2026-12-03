@@ -116,10 +116,11 @@ Thư mục thật: `frontend/reporting/*`, `frontend/feature-test/admin-portal`,
 5. **`frontend/reporting/customer-portal`**: Cổng B2B self-service cho khách hàng —
    tạo đơn, theo dõi, tồn kho, hoá đơn, đổi trả.
 
-Cả 4 portal Next.js mặc định chạy với lớp mock (`NEXT_PUBLIC_DATA_SOURCE=mock`);
-chỉ khi build với `api` mới gọi `/api/v1` qua gateway. Admin portal là ngoại lệ: dữ
-liệu đọc từ `src/lib/local-store.ts` (localStorage), cờ `NEXT_PUBLIC_DATA_SOURCE` đã
-được truyền vào build nhưng mã chưa dùng cờ này.
+`docker compose` build 4 portal với `NEXT_PUBLIC_DATA_SOURCE=api` (compose có core-api
+thật). Deploy tĩnh như Vercel Hobby build với `mock` để chạy không cần backend. Biến
+được nhúng vào bundle **lúc build**, đổi runtime không có tác dụng. Admin portal là
+ngoại lệ: dữ liệu đọc từ `src/lib/local-store.ts` (localStorage), cờ
+`NEXT_PUBLIC_DATA_SOURCE` đã được truyền vào build nhưng mã chưa dùng cờ này.
 
 ---
 
