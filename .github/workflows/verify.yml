@@ -32,9 +32,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Không truyền `version`: action-setup@v4 đọc `packageManager` trong
+      # package.json. Khai cả hai chỗ làm action báo xung đột phiên bản và fail.
       - uses: pnpm/action-setup@v4
-        with:
-          version: 9
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -83,9 +83,9 @@ jobs:
       APP_DB_USER: smartlogi_app
     steps:
       - uses: actions/checkout@v4
+      # Không truyền `version`: action-setup@v4 đọc `packageManager` trong
+      # package.json. Khai cả hai chỗ làm action báo xung đột phiên bản và fail.
       - uses: pnpm/action-setup@v4
-        with:
-          version: 9
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
