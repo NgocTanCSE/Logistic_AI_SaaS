@@ -14,6 +14,19 @@ pub enum Role {
 }
 
 impl Role {
+    /// Every variant. The parity test walks this list; adding a role without
+    /// updating it turns into a compile error here first.
+    pub const ALL: [Role; 8] = [
+        Role::SuperAdmin,
+        Role::TenantAdmin,
+        Role::WarehouseManager,
+        Role::WarehouseStaff,
+        Role::LogisticsManager,
+        Role::Driver,
+        Role::CustomerClient,
+        Role::TenantUser,
+    ];
+
     pub fn from_claim(value: &str) -> Option<Self> {
         match value {
             "SUPER_ADMIN" => Some(Self::SuperAdmin),
@@ -30,82 +43,276 @@ impl Role {
 
     /// Permissions are also embedded in the JWT by the IAM module. This mapping
     /// is only the fallback used when a token was issued before scopes existed.
+    /// Strings match `packages/shared-types/src/role-permission-map.ts` exactly;
+    /// `SUPER_ADMIN` is handled separately there (not a `CustomRole`).
     pub fn default_permissions(self) -> &'static [&'static str] {
         match self {
-            Self::SuperAdmin | Self::TenantAdmin => &["*"],
+            Self::SuperAdmin => &["*"],
+            Self::TenantAdmin => &[
+                "inventory:read",
+                "inventory:adjust",
+                "warehouses:manage",
+                "warehouses:read",
+                "tasks:read",
+                "tasks:create",
+                "tasks:update",
+                "orders:read",
+                "orders:create",
+                "trips:read",
+                "trips:dispatch",
+                "vehicles:read",
+                "vehicles:manage",
+                "drivers:manage",
+                "users:read",
+                "users:invite",
+                "roles:manage",
+                "settings:manage",
+                "audit-logs:read",
+                "billing:read",
+                "api-keys:manage",
+                "notifications:read",
+                "mobile:sync:pull",
+                "mobile:sync:push",
+                "mobile:uploads",
+                "mobile:gps:batch",
+                "mobile:sos",
+                "pack-station:scan",
+                "clients:manage",
+                "clients:read",
+                "returns:read",
+                "returns:create",
+                "returns:approve",
+                "returns:inspect",
+                "returns:refund",
+                "tenant-dashboard:read",
+                "feature-flags:read",
+            ],
             Self::WarehouseManager => &[
                 "inventory:read",
-                "inventory:write",
-                "wave:read",
-                "wave:write",
-                "cycle_count:write",
-                "product:write",
-                "pack:write",
-                "ai:read",
-                "ai:write",
+                "inventory:adjust",
+                "warehouses:manage",
+                "warehouses:read",
+                "tasks:read",
+                "tasks:create",
+                "tasks:update",
+                "orders:read",
+                "trips:read",
+                "users:read",
+                "clients:read",
+                "notifications:read",
+                "tenant-dashboard:read",
+                "feature-flags:read",
+                "audit-logs:read",
+                "pack-station:scan",
+                "returns:read",
+                "mobile:sync:pull",
+                "mobile:sync:push",
+                "mobile:uploads",
             ],
             Self::WarehouseStaff => &[
                 "inventory:read",
-                "wave:read",
-                "pack:write",
-                "cycle_count:read",
+                "orders:read",
+                "clients:read",
+                "tasks:read",
+                "tasks:update",
+                "pack-station:scan",
+                "mobile:sync:pull",
+                "mobile:sync:push",
+                "notifications:read",
+                "feature-flags:read",
+                "tenant-dashboard:read",
             ],
             Self::LogisticsManager => &[
-                "trip:read",
-                "trip:write",
-                "driver:write",
-                "gps:read",
-                "sos:write",
-                "cod:read",
-                "ai:read",
-                "ai:write",
+                "inventory:read",
+                "orders:read",
+                "orders:create",
+                "trips:read",
+                "trips:dispatch",
+                "vehicles:read",
+                "vehicles:manage",
+                "drivers:manage",
+                "clients:read",
+                "warehouses:read",
+                "returns:read",
+                "returns:approve",
+                "returns:inspect",
+                "returns:refund",
+                "notifications:read",
+                "tenant-dashboard:read",
+                "feature-flags:read",
+                "mobile:sync:pull",
+                "mobile:sync:push",
             ],
-            Self::Driver => &["trip:self", "gps:write", "cod:submit"],
-            Self::CustomerClient => &["order:self", "invoice:self"],
-            Self::TenantUser => &["order:read", "inventory:read"],
+            Self::Driver => &[
+                "trips:read",
+                "mobile:sync:pull",
+                "mobile:sync:push",
+                "mobile:uploads",
+                "mobile:gps:batch",
+                "mobile:sos",
+                "notifications:read",
+                "feature-flags:read",
+                "tenant-dashboard:read",
+            ],
+            Self::CustomerClient => &[
+                "orders:read",
+                "orders:create",
+                "inventory:read",
+                "notifications:read",
+                "returns:read",
+                "returns:create",
+                "billing:read",
+                "feature-flags:read",
+            ],
+            Self::TenantUser => &[
+                "inventory:read",
+                "orders:read",
+                "tasks:read",
+                "trips:read",
+                "notifications:read",
+                "feature-flags:read",
+                "tenant-dashboard:read",
+            ],
         }
     }
 }
 
+/// Every permission string issued by the NestJS IAM module. The variant names
+/// and `as_str` values must match `packages/shared-types/src/permissions.ts`
+/// exactly — a drift here turns into 403 for every real user after cutover.
+/// `tests/permissions_parity.rs` fails the build if the two disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
-    OrderRead,
-    OrderWrite,
     InventoryRead,
-    InventoryWrite,
-    WaveRead,
-    WaveWrite,
-    TripRead,
-    TripWrite,
-    SosWrite,
-    CodRead,
-    CodWrite,
-    UserWrite,
-    ApiKeyWrite,
-    SettingsWrite,
-    AiRead,
-    AiWrite,
+    InventoryAdjust,
+    TasksCreate,
+    TasksRead,
+    TasksUpdate,
+    OrdersRead,
+    OrdersCreate,
+    TripsRead,
+    TripsDispatch,
+    VehiclesRead,
+    VehiclesManage,
+    DriversManage,
+    MobileSyncPull,
+    MobileSyncPush,
+    MobileUploads,
+    MobileGpsBatch,
+    MobileSos,
+    BillingRead,
+    TenantsManage,
+    ClientsManage,
+    ClientsRead,
+    PlansManage,
+    FeatureFlagsManage,
+    FeatureFlagsRead,
+    AuditLogsRead,
+    SettingsManage,
+    UsersRead,
+    UsersInvite,
+    RolesManage,
+    ApiKeysManage,
+    WarehousesManage,
+    WarehousesRead,
+    NotificationsRead,
+    PackStationScan,
+    ReturnsRead,
+    ReturnsCreate,
+    ReturnsApprove,
+    ReturnsInspect,
+    ReturnsRefund,
+    TenantDashboardRead,
 }
 
 impl Permission {
+    /// Every variant. The parity test walks this list; adding a permission
+    /// without updating it turns into a compile error here first.
+    pub const ALL: [Permission; 40] = [
+        Permission::InventoryRead,
+        Permission::InventoryAdjust,
+        Permission::TasksCreate,
+        Permission::TasksRead,
+        Permission::TasksUpdate,
+        Permission::OrdersRead,
+        Permission::OrdersCreate,
+        Permission::TripsRead,
+        Permission::TripsDispatch,
+        Permission::VehiclesRead,
+        Permission::VehiclesManage,
+        Permission::DriversManage,
+        Permission::MobileSyncPull,
+        Permission::MobileSyncPush,
+        Permission::MobileUploads,
+        Permission::MobileGpsBatch,
+        Permission::MobileSos,
+        Permission::BillingRead,
+        Permission::TenantsManage,
+        Permission::ClientsManage,
+        Permission::ClientsRead,
+        Permission::PlansManage,
+        Permission::FeatureFlagsManage,
+        Permission::FeatureFlagsRead,
+        Permission::AuditLogsRead,
+        Permission::SettingsManage,
+        Permission::UsersRead,
+        Permission::UsersInvite,
+        Permission::RolesManage,
+        Permission::ApiKeysManage,
+        Permission::WarehousesManage,
+        Permission::WarehousesRead,
+        Permission::NotificationsRead,
+        Permission::PackStationScan,
+        Permission::ReturnsRead,
+        Permission::ReturnsCreate,
+        Permission::ReturnsApprove,
+        Permission::ReturnsInspect,
+        Permission::ReturnsRefund,
+        Permission::TenantDashboardRead,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::OrderRead => "order:read",
-            Self::OrderWrite => "order:write",
             Self::InventoryRead => "inventory:read",
-            Self::InventoryWrite => "inventory:write",
-            Self::WaveRead => "wave:read",
-            Self::WaveWrite => "wave:write",
-            Self::TripRead => "trip:read",
-            Self::TripWrite => "trip:write",
-            Self::SosWrite => "sos:write",
-            Self::CodRead => "cod:read",
-            Self::CodWrite => "cod:write",
-            Self::UserWrite => "user:write",
-            Self::ApiKeyWrite => "apikey:write",
-            Self::SettingsWrite => "settings:write",
-            Self::AiRead => "ai:read",
-            Self::AiWrite => "ai:write",
+            Self::InventoryAdjust => "inventory:adjust",
+            Self::TasksCreate => "tasks:create",
+            Self::TasksRead => "tasks:read",
+            Self::TasksUpdate => "tasks:update",
+            Self::OrdersRead => "orders:read",
+            Self::OrdersCreate => "orders:create",
+            Self::TripsRead => "trips:read",
+            Self::TripsDispatch => "trips:dispatch",
+            Self::VehiclesRead => "vehicles:read",
+            Self::VehiclesManage => "vehicles:manage",
+            Self::DriversManage => "drivers:manage",
+            Self::MobileSyncPull => "mobile:sync:pull",
+            Self::MobileSyncPush => "mobile:sync:push",
+            Self::MobileUploads => "mobile:uploads",
+            Self::MobileGpsBatch => "mobile:gps:batch",
+            Self::MobileSos => "mobile:sos",
+            Self::BillingRead => "billing:read",
+            Self::TenantsManage => "tenants:manage",
+            Self::ClientsManage => "clients:manage",
+            Self::ClientsRead => "clients:read",
+            Self::PlansManage => "plans:manage",
+            Self::FeatureFlagsManage => "feature-flags:manage",
+            Self::FeatureFlagsRead => "feature-flags:read",
+            Self::AuditLogsRead => "audit-logs:read",
+            Self::SettingsManage => "settings:manage",
+            Self::UsersRead => "users:read",
+            Self::UsersInvite => "users:invite",
+            Self::RolesManage => "roles:manage",
+            Self::ApiKeysManage => "api-keys:manage",
+            Self::WarehousesManage => "warehouses:manage",
+            Self::WarehousesRead => "warehouses:read",
+            Self::NotificationsRead => "notifications:read",
+            Self::PackStationScan => "pack-station:scan",
+            Self::ReturnsRead => "returns:read",
+            Self::ReturnsCreate => "returns:create",
+            Self::ReturnsApprove => "returns:approve",
+            Self::ReturnsInspect => "returns:inspect",
+            Self::ReturnsRefund => "returns:refund",
+            Self::TenantDashboardRead => "tenant-dashboard:read",
         }
     }
 }
@@ -133,7 +340,11 @@ impl Claims {
         if self.permissions.iter().any(|value| value == "*") {
             return true;
         }
-        if self.permissions.iter().any(|value| value == permission.as_str()) {
+        if self
+            .permissions
+            .iter()
+            .any(|value| value == permission.as_str())
+        {
             return true;
         }
         Role::from_claim(&self.role)
@@ -166,51 +377,53 @@ mod tests {
     /// Super-administered roles pass every permission directly.
     #[test]
     fn admin_roles_bypass_all_scopes() {
-        assert!(claims("SUPER_ADMIN", vec![]).allows(Permission::OrderRead));
-        assert!(claims("SUPER_ADMIN", vec![]).allows(Permission::AiWrite));
-        assert!(claims("TENANT_ADMIN", vec![]).allows(Permission::OrderRead));
-        assert!(claims("TENANT_ADMIN", vec![]).allows(Permission::SettingsWrite));
+        assert!(claims("SUPER_ADMIN", vec![]).allows(Permission::OrdersRead));
+        assert!(claims("SUPER_ADMIN", vec![]).allows(Permission::TenantDashboardRead));
+        assert!(claims("TENANT_ADMIN", vec![]).allows(Permission::OrdersRead));
+        assert!(claims("TENANT_ADMIN", vec![]).allows(Permission::SettingsManage));
     }
 
     /// A `*` scope grants everything, before the role fallback runs.
     #[test]
     fn wildcard_scope_grants_everything() {
-        assert!(claims("WAREHOUSE_STAFF", vec!["*"]).allows(Permission::OrderRead));
-        assert!(claims("WAREHOUSE_STAFF", vec!["*"]).allows(Permission::TripWrite));
+        assert!(claims("WAREHOUSE_STAFF", vec!["*"]).allows(Permission::OrdersRead));
+        assert!(claims("WAREHOUSE_STAFF", vec!["*"]).allows(Permission::TripsDispatch));
     }
 
-    /// Explicit scopes grant only what they name; roles do not inherit.
+    /// Explicit scopes grant only what they name; the role fallback does not
+    /// extend beyond `RolePermissionMap`.
     #[test]
     fn explicit_scope_only_allows_itself() {
-        let user = claims("TENANT_USER", vec!["order:read"]);
-        assert!(user.allows(Permission::OrderRead));
-        assert!(!user.allows(Permission::OrderWrite));
-        assert!(!user.allows(Permission::InventoryRead));
-        assert!(!user.allows(Permission::AiRead));
+        let user = claims("TENANT_USER", vec!["orders:read"]);
+        assert!(user.allows(Permission::OrdersRead));
+        assert!(!user.allows(Permission::OrdersCreate));
+        assert!(!user.allows(Permission::TenantsManage));
+        assert!(!user.allows(Permission::WarehousesManage));
     }
 
     /// Fallback roles map to their default permission set.
     #[test]
     fn role_default_permissions_apply() {
         let logistics = claims("LOGISTICS_MANAGER", vec![]);
-        assert!(logistics.allows(Permission::TripRead));
-        assert!(logistics.allows(Permission::SosWrite));
-        assert!(!logistics.allows(Permission::OrderRead));
-        assert!(!logistics.allows(Permission::OrderWrite));
+        assert!(logistics.allows(Permission::TripsRead));
+        assert!(logistics.allows(Permission::TripsDispatch));
+        assert!(logistics.allows(Permission::ReturnsApprove));
+        assert!(!logistics.allows(Permission::TenantsManage));
+        assert!(!logistics.allows(Permission::UsersInvite));
 
         let staff = claims("WAREHOUSE_STAFF", vec![]);
-        assert!(staff.allows(Permission::WaveRead));
-        assert!(!staff.allows(Permission::WaveWrite));
-        assert!(!staff.allows(Permission::AiRead));
-        assert!(!staff.allows(Permission::InventoryWrite));
+        assert!(staff.allows(Permission::PackStationScan));
+        assert!(!staff.allows(Permission::InventoryAdjust));
+        assert!(!staff.allows(Permission::TripsDispatch));
     }
 
-    /// A driver only sees its own trips.
+    /// A driver reads trips but cannot dispatch or manage billing.
     #[test]
-    fn driver_outside_read_scope() {
+    fn driver_outside_write_scope() {
         let driver = claims("DRIVER", vec![]);
-        assert!(!driver.allows(Permission::TripRead));
-        assert!(!driver.allows(Permission::CodRead));
-        assert!(!driver.allows(Permission::InventoryRead));
+        assert!(driver.allows(Permission::TripsRead));
+        assert!(!driver.allows(Permission::TripsDispatch));
+        assert!(!driver.allows(Permission::BillingRead));
+        assert!(!driver.allows(Permission::OrdersCreate));
     }
 }

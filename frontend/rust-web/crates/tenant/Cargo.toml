@@ -1,0 +1,13 @@
+[package]
+name = "smartlogi-tenant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Tenant portal — Leptos CSR (portal chính, T3.5+)"
+
+[dependencies]
+leptos.workspace = true
+leptos_router.workspace = true
+shared.workspace = true
+ui.workspace = true
+shell.workspace = true

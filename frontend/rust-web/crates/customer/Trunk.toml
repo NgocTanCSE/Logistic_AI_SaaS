@@ -1,0 +1,8 @@
+# `target` là file HTML đầu vào, KHÔNG phải triple Rust.
+[build]
+target = "index.html"
+dist = "dist"
+release = true
+
+[build.rust]
+target = "wasm32-unknown-unknown"

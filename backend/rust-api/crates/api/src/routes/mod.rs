@@ -16,14 +16,20 @@ use axum::Router;
 
 use crate::state::AppState;
 
-/// Every path is served under `/api/v1`, exactly like the NestJS gateway.
-/// Modules that have not been ported yet answer `501 not_implemented` after the
-/// JWT extractor has already rejected unauthenticated calls.
-pub fn router() -> Router<AppState> {
+/// Nhánh công khai: health, meta, login. Không có JWT.
+///
+/// `app::router` lắp `public_router() + protected_router()` dưới `/api/v1`;
+/// hàm này không tự lắp protected vì middleware cần `AppState`.
+pub fn public_router() -> Router<AppState> {
     Router::new()
         .merge(health::router())
         .merge(meta::router())
         .merge(auth::router())
+}
+
+/// Nhánh cần JWT. Không gắn layer ở đây — xem `app::router`.
+pub fn protected_router() -> Router<AppState> {
+    Router::new()
         .merge(dashboard::router())
         .merge(ai::router())
         .merge(orders::router())

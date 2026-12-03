@@ -5,7 +5,7 @@ use axum::{
         header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
         HeaderName, HeaderValue, Method,
     },
-    Router,
+    middleware, Router,
 };
 use tower_http::{
     cors::{AllowOrigin, Any, CorsLayer},
@@ -14,7 +14,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{routes, state::AppState};
+use crate::{auth, routes, state::AppState};
 
 fn cors_layer(state: &AppState) -> CorsLayer {
     let request_id = HeaderName::from_static("x-request-id");
@@ -63,8 +63,21 @@ pub fn router(state: AppState) -> Router {
     let timeout = Duration::from_secs(state.config.request_timeout_secs.max(5));
     let cors = cors_layer(&state);
 
+    // Nhánh cần đăng nhập, bọc 2 middleware theo đúng thứ tự của Nest:
+    //   authenticate  giải mã JWT, chèn Claims vào extensions
+    //   tenant_scope  mở transaction, SET search_path + app.tenant_id, commit sau handler
+    //
+    // Trong axum, layer gắn SAU là lớp NGOÀI, nên `authenticate` phải được gắn
+    // sau `tenant_scope` để nó chạy trước.
+    let protected = routes::protected_router()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            infra::tenant_scope::<AppState>,
+        ))
+        .layer(middleware::from_fn_with_state(state.clone(), auth::authenticate));
+
     Router::new()
-        .nest("/api/v1", routes::router())
+        .nest("/api/v1", routes::public_router().merge(protected))
         .layer(PropagateRequestIdLayer::new(HeaderName::from_static(
             "x-request-id",
         )))

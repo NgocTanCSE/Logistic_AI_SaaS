@@ -4,7 +4,7 @@ use domain::Permission;
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
 /// Module WMS — KHUNG CHỜ PORT. Mọi path (products, waves, tasks, equipment,
-/// packing-sessions) chỉ kiểm một cổng quyền `wave:read` rồi trả 501; chưa có
+/// packing-sessions) chỉ kiểm một cổng quyền `tasks:read` rồi trả 501; chưa có
 /// kiểm quyền riêng theo từng nhóm. Logic thật ở `backend/core-api`.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -24,7 +24,7 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn guard(user: AuthUser) -> ApiError {
-    match user.require(Permission::WaveRead) {
+    match user.require(Permission::TasksRead) {
         Ok(()) => ApiError::NotImplemented,
         Err(error) => error,
     }

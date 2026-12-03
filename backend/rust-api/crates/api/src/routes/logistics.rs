@@ -46,7 +46,7 @@ pub fn router() -> Router<AppState> {
 async fn guard(user: AuthUser) -> ApiError {
     // Drivers mang `trip:self`; các endpoint danh sách mở cho họ, handler sẽ
     // thu hẹp theo chuyến của mình khi được chuyển.
-    let allowed = user.require(Permission::TripRead).is_ok()
+    let allowed = user.require(Permission::TripsRead).is_ok()
         || user.0.permissions.iter().any(|value| value == "trip:self");
 
     if allowed {

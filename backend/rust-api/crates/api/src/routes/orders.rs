@@ -23,7 +23,7 @@ pub fn router() -> Router<AppState> {
 
 /// Gate: kiểm quyền read rồi trả 501 (khung chờ port).
 async fn guard(user: AuthUser) -> ApiError {
-    match user.require(Permission::OrderRead) {
+    match user.require(Permission::OrdersRead) {
         Ok(()) => ApiError::NotImplemented,
         Err(error) => error,
     }

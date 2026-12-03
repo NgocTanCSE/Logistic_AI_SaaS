@@ -1,8 +1,4 @@
-use std::{
-    env,
-    net::SocketAddr,
-    str::FromStr,
-};
+use std::{env, net::SocketAddr, str::FromStr};
 
 use anyhow::{Context, Result};
 
@@ -13,6 +9,12 @@ pub struct Config {
     pub database_url: String,
     pub db_max_connections: u32,
     pub jwt_secret: String,
+    /// Refresh tokens: Nest dùng `JWT_REFRESH_SECRET` nếu có, ngược lại dùng
+    /// `JWT_SECRET` (`jwtRefreshSecret()` trong shared-types).
+    /// Tách khỏi access secret đúng như Nest (`JWT_REFRESH_SECRET`);
+    /// T2.1 dùng khi verify refresh token.
+    #[allow(dead_code)]
+    pub jwt_refresh_secret: String,
     pub allowed_origins: Vec<String>,
     pub request_timeout_secs: u64,
 }
@@ -38,13 +40,15 @@ impl Config {
         let database_url = env::var("DATABASE_URL")
             .context("DATABASE_URL is required (same value as backend/core-api)")?;
 
-        let jwt_secret = env::var("JWT_SECRET").unwrap_or_else(|_| {
-            "dev-only-change-me-smartlogi-secret-please-rotate".to_string()
-        });
+        let jwt_secret = env::var("JWT_SECRET")
+            .unwrap_or_else(|_| "dev-only-change-me-smartlogi-secret-please-rotate".to_string());
 
         if app_env == "production" && jwt_secret.len() < 32 {
             anyhow::bail!("JWT_SECRET must be at least 32 characters in production");
         }
+
+        let jwt_refresh_secret = env::var("JWT_REFRESH_SECRET")
+            .unwrap_or_else(|_| jwt_secret.clone());
 
         let allowed_origins = env::var("ALLOWED_ORIGINS")
             .unwrap_or_default()
@@ -60,13 +64,10 @@ impl Config {
             database_url,
             db_max_connections: parse_or("DB_MAX_CONNECTIONS", 10u32)?,
             jwt_secret,
+            jwt_refresh_secret,
             allowed_origins,
             request_timeout_secs: parse_or("REQUEST_TIMEOUT_SECS", 30u64)?,
         })
-    }
-
-    pub fn is_production(&self) -> bool {
-        self.app_env == "production"
     }
 
     pub fn socket_addr(&self) -> SocketAddr {

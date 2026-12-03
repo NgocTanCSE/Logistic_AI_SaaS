@@ -1,0 +1,11 @@
+[package]
+name = "ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Editorial primitives — port 1-1 từ packages/ui-kit + packages/ui-components (T3.3)"
+
+[dependencies]
+leptos.workspace = true
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["Document", "Element", "HtmlElement", "Node", "NodeList", "KeyboardEvent", "Window", "Location", "CssStyleDeclaration", "MutationObserver"] }

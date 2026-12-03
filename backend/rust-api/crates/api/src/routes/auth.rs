@@ -9,8 +9,6 @@ struct LoginRequest {
     email: String,
     #[serde(default)]
     password: String,
-    #[serde(default)]
-    tenant_slug: Option<String>,
 }
 
 pub fn router() -> Router<AppState> {
@@ -21,6 +19,11 @@ pub fn router() -> Router<AppState> {
 
 /// Passwords are verified by the IAM module. Until it is ported, this endpoint
 /// refuses to mint tokens rather than accepting unverified credentials.
-async fn login(Json(_payload): Json<LoginRequest>) -> Result<Json<Envelope<AuthTokens>>, ApiError> {
+async fn login(Json(payload): Json<LoginRequest>) -> Result<Json<Envelope<AuthTokens>>, ApiError> {
+    if payload.email.trim().is_empty() || payload.password.is_empty() {
+        return Err(ApiError::BadRequest(
+            "email và password là bắt buộc.".to_string(),
+        ));
+    }
     Err(ApiError::NotImplemented)
 }

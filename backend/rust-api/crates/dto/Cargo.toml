@@ -1,0 +1,15 @@
+[package]
+name = "dto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Serde thuần: crate này là hợp đồng JSON dùng chung giữa backend (axum) và
+# frontend Leptos (wasm32). Vì vậy KHÔNG được phụ thuộc sqlx / uuid / chrono:
+# ID là String, thời gian là String ISO 8601, mọi struct đều derive
+# Serialize + Deserialize với `#[serde(rename_all = "camelCase")]` để JSON ra
+# đúng camelCase như Prisma và FE đang đọc.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

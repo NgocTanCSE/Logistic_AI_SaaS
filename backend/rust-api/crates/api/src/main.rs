@@ -2,6 +2,8 @@ mod app;
 mod auth;
 mod config;
 mod error;
+mod jwt;
+mod ratelimit;
 mod routes;
 mod state;
 
@@ -31,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         db: pool.clone(),
         config: config.clone(),
+        rate_limiter: std::sync::Arc::new(ratelimit::RateLimiter::new()),
     };
 
     let listener = tokio::net::TcpListener::bind(config.socket_addr()).await?;

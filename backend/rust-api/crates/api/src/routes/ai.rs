@@ -4,8 +4,8 @@ use axum::{
     Router,
 };
 use domain::{
-    AiDecision, Anomaly, CustomerCreditScore, DemandForecast, DriverRankingRow, Envelope,
-    FuelPrediction, Page, RouteOptimization,
+    AiDecision, Anomaly, CreditFactor, CustomerCreditScore, DemandForecast, DemandPrediction,
+    DriverRankingRow, Envelope, FuelPrediction, OptimizedStop, Page, RouteOptimization,
 };
 use serde::Deserialize;
 
@@ -19,7 +19,6 @@ use crate::{auth::AuthUser, error::ApiError, state::AppState};
 ///
 /// Không route nào trả 501; kiểm tra quyền chạy trước khi sinh dữ liệu.
 /// Danh sách route synthetic được khai báo ở `routes/meta.rs`.
-
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/logistics/trips/optimize", post(trip_optimize_all))
@@ -30,7 +29,10 @@ pub fn router() -> Router<AppState> {
         .route("/customers/scoring", get(customer_scoring))
         .route("/anomalies", get(anomalies))
         .route("/ai-insights/decide", post(ai_insights_decide))
-        .route("/admin/ai-insights/:id/decision", post(admin_insights_decide))
+        .route(
+            "/admin/ai-insights/:id/decision",
+            post(admin_insights_decide),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -43,8 +45,6 @@ struct OptimizeRequest {
     trip_ids: Vec<String>,
     #[serde(default)]
     area: Option<String>,
-    #[serde(default)]
-    date: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,10 +72,6 @@ struct DemandForecastRequest {
     #[serde(default)]
     period: Option<String>,
     #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    to: Option<String>,
-    #[serde(default)]
     warehouse_id: Option<String>,
 }
 
@@ -83,10 +79,6 @@ struct DemandForecastRequest {
 struct AnomaliesQuery {
     #[serde(default)]
     kind: Option<String>,
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    to: Option<String>,
     #[serde(default)]
     page: Option<u32>,
     #[serde(default)]
@@ -107,8 +99,6 @@ struct AiInsightDecision {
     id: String,
     #[serde(default)]
     status: String,
-    #[serde(default)]
-    note: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +152,8 @@ fn validate_semantic(status: &str) -> Result<(), ApiError> {
         Ok(())
     } else {
         Err(ApiError::BadRequest(
-            "Trạng thái khuyến nghị không hợp lệ: ACKNOWLEDGED, ACTIONED hoặc DISMISSED.".to_string(),
+            "Trạng thái khuyến nghị không hợp lệ: ACKNOWLEDGED, ACTIONED hoặc DISMISSED."
+                .to_string(),
         ))
     }
 }
@@ -173,7 +164,6 @@ fn validate_semantic(status: &str) -> Result<(), ApiError> {
 
 /// The per-trip endpoint exposes both `/logistics/trips/:id/optimize` (the
 /// tenant portal form) and the batch endpoint `/logistics/trips/optimize`.
-
 async fn trip_optimize_all(
     user: AuthUser,
     Json(payload): Json<OptimizeRequest>,
@@ -207,10 +197,13 @@ async fn build_optimization(
     trip_id: String,
     payload: OptimizeRequest,
 ) -> Result<Json<Envelope<RouteOptimization>>, ApiError> {
-    user.require(domain::Permission::AiWrite)?;
+    user.require(domain::Permission::TripsDispatch)?;
 
-    let mut base =
-        Rng::seed(&format!("{}/area/{}", trip_id, payload.area.clone().unwrap_or_default()));
+    let mut base = Rng::seed(&format!(
+        "{}/area/{}",
+        trip_id,
+        payload.area.clone().unwrap_or_default()
+    ));
 
     let addresses = [
         "45 Lê Thánh Tôn, Quận 1",
@@ -227,7 +220,8 @@ async fn build_optimization(
             let address = addresses
                 .get(step(&mut base) as usize)
                 .cloned()
-                .unwrap_or_else(|| addresses[0].to_string());
+                .unwrap_or(addresses[0])
+                .to_string();
             OptimizedStop {
                 sequence,
                 address,
@@ -274,7 +268,7 @@ async fn driver_ranking(
     user: AuthUser,
     Query(params): Query<DriverRankingQuery>,
 ) -> Result<Json<Page<DriverRankingRow>>, ApiError> {
-    user.require(domain::Permission::AiRead)?;
+    user.require(domain::Permission::TripsRead)?;
 
     let period = params
         .period
@@ -335,7 +329,7 @@ async fn demand_forecast(
     user: AuthUser,
     Json(payload): Json<DemandForecastRequest>,
 ) -> Result<Json<Envelope<DemandForecast>>, ApiError> {
-    user.require(domain::Permission::AiRead)?;
+    user.require(domain::Permission::TripsRead)?;
 
     let period = payload
         .period
@@ -347,7 +341,9 @@ async fn demand_forecast(
         .clone()
         .unwrap_or_else(|| "WH-CORE".to_string());
 
-    let start_of_month = chrono::DateTime::<chrono::Utc>::from_ymd_opt(2026, 11, 1)
+    let start_of_month = chrono::NaiveDate::from_ymd_opt(2026, 11, 1)
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|naive| naive.and_utc())
         .expect("2026-11-01");
 
     let mut base = Rng::seed(&format!("forecast/{period}/{warehouse}"));
@@ -385,7 +381,7 @@ async fn fuel_predict(
     user: AuthUser,
     Query(params): Query<FuelPredictionQuery>,
 ) -> Result<Json<Envelope<FuelPrediction>>, ApiError> {
-    user.require(domain::Permission::AiRead)?;
+    user.require(domain::Permission::TripsRead)?;
 
     let vehicle = params
         .vehicle_id
@@ -432,7 +428,7 @@ async fn customer_scoring(
     user: AuthUser,
     Query(params): Query<CustomerScoringQuery>,
 ) -> Result<Json<Envelope<CustomerCreditScore>>, ApiError> {
-    user.require(domain::Permission::AiRead)?;
+    user.require(domain::Permission::TripsRead)?;
 
     let customer_id = params
         .customer_id
@@ -506,7 +502,7 @@ async fn anomalies(
     user: AuthUser,
     Query(params): Query<AnomaliesQuery>,
 ) -> Result<Json<Page<Anomaly>>, ApiError> {
-    user.require(domain::Permission::AiRead)?;
+    user.require(domain::Permission::TripsRead)?;
 
     let page = params.page.unwrap_or(1);
     let limit = params.limit.unwrap_or(50);
@@ -526,7 +522,9 @@ async fn anomalies(
         vec![kind]
     };
 
-    let date = chrono::DateTime::<chrono::Utc>::from_ymd_opt(2026, 11, 1)
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 1)
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|naive| naive.and_utc())
         .expect("2026-11-01");
 
     let mut rows = Vec::new();
@@ -549,21 +547,17 @@ async fn anomalies(
             entity_type: "order".to_string(),
             entity_ref: format!("SLG-{}", engine.next_u64() as i64),
             severity: if engine.next_u64() % 100 < 20 {
-                "HIGH"
+                "HIGH".to_string()
             } else {
-                "MEDIUM"
+                "MEDIUM".to_string()
             },
             detected_at: date + chrono::Duration::seconds(engine.next_u64() as i64),
-            description: format!(
-                "Phát hiện bất thường {kind} giữa biểu diễn lịch sử."
-            ),
-            pattern: (0..3)
-                .map(|_| engine.next_u64() as f64)
-                .collect(),
+            description: format!("Phát hiện bất thường {kind} giữa biểu diễn lịch sử."),
+            pattern: (0..3).map(|_| engine.next_u64() as f64).collect(),
         });
     }
 
-    rows.sort_by(|a, b| b.detected_at.cmp(&a.detected_at));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.detected_at));
 
     let total = rows.len() as i64;
     Ok(Json(Page::new(rows, total, page, limit)))
@@ -577,7 +571,7 @@ async fn ai_insights_decide(
     user: AuthUser,
     Json(payload): Json<AiInsightDecision>,
 ) -> Result<Json<Envelope<AiDecision>>, ApiError> {
-    user.require(domain::Permission::AiWrite)?;
+    user.require(domain::Permission::TripsDispatch)?;
 
     validate_semantic(&payload.status)?;
 

@@ -1,0 +1,15 @@
+[package]
+name = "shared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "API client (gloo-net + Bearer), auth store localStorage, format tiền/ngày, model tạm (T3.2)"
+
+[dependencies]
+gloo-net.workspace = true
+gloo-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["Window", "Location"] }

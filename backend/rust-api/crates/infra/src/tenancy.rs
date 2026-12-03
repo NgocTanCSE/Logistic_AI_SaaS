@@ -8,9 +8,9 @@ pub fn safe_schema_name(value: &str) -> anyhow::Result<String> {
     let valid = !value.is_empty()
         && value.len() <= 63
         && value.starts_with(|character: char| character.is_ascii_lowercase())
-        && value
-            .chars()
-            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_');
+        && value.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        });
 
     if valid {
         Ok(value.to_string())
