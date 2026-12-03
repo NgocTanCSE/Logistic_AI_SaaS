@@ -70,7 +70,17 @@ export class LogisticsService {
     });
 
     // 3. Chuáº©n bá»‹ payload vá»›i tá»a Ä‘á»™ thá»±c (Geocoding thá»±c táº¿ tá»« Ä‘á»‹a chá»‰)
-    const locations = await Promise.all(orders.map(async (o: any) => {
+    // Kiểu location khai báo tường minh: mảng suy ra từ `map()` không có
+    // `geocodeFailed` ở depot, và `unshift` object thiếu field sẽ fail typecheck.
+    type RoutingLocation = {
+      id: string;
+      lat: number;
+      lng: number;
+      demand: number;
+      geocodeFailed: boolean;
+    };
+
+    const locations: RoutingLocation[] = await Promise.all(orders.map(async (o: any): Promise<RoutingLocation> => {
       let lat = o.lat ? Number(o.lat) : null;
       let lng = o.lng ? Number(o.lng) : null;
       let geocodeFailed = false;
@@ -122,6 +132,7 @@ export class LogisticsService {
       lat: 10.762622,
       lng: 106.660172,
       demand: 0,
+      geocodeFailed: false,
     });
 
     // 4. Táº¡o Job trong DB vá»›i tráº¡ng thĂ¡i PENDING

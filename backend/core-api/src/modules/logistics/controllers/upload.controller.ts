@@ -67,7 +67,7 @@ export class UploadController {
     }
 
     // 1. Xác nhận delivery thuộc đúng tenant trước khi ghi.
-    const delivery = await this.prisma.runAsPlatform((db) =>
+    const delivery = await this.prisma.runAsPlatform<any>((db) =>
       db.delivery.findFirst({
         where: { id: deliveryId, tenantId },
         select: { id: true, driverId: true },
@@ -79,7 +79,7 @@ export class UploadController {
 
     // 2. Tài xế chỉ được upload POD cho delivery của chính mình.
     if (req.user?.role === 'DRIVER') {
-      const driver = await this.prisma.runAsPlatform((db) =>
+      const driver = await this.prisma.runAsPlatform<any>((db) =>
         db.driver.findFirst({ where: { userId: req.user.sub, tenantId }, select: { id: true } }),
       );
       if (!driver || delivery.driverId !== driver.id) {
@@ -113,7 +113,7 @@ export class UploadController {
 
     // 4. Ghi có điều kiện theo tenant: updateMany + where tenantId để không thể
     //    ghi sang delivery của tenant khác khi RLS đang bị bypass.
-    await this.prisma.runAsPlatform((db) =>
+    await this.prisma.runAsPlatform<any>((db) =>
       db.delivery.updateMany({
         where: { id: deliveryId, tenantId },
         data: updateData,

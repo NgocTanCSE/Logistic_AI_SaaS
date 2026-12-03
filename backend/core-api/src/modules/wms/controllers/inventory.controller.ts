@@ -1,4 +1,4 @@
-﻿import { Controller, Get, Post, Body, UseGuards, Request, Query, NotFoundException } from "@nestjs/common"
+﻿import { Controller, Get, Post, Body, Param, UseGuards, Request, Query, NotFoundException } from "@nestjs/common"
 import { ApiTags } from "@nestjs/swagger"
 import { IsString, IsNumber, Min } from "class-validator"
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard"
