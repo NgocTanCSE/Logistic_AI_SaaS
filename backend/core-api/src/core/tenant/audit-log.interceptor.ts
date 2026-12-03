@@ -5,6 +5,8 @@ import {
   CallHandler,
   Logger,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { SKIP_TENANT_TRANSACTION } from './skip-tenant-transaction.decorator';
 import { Observable, defer, from, lastValueFrom } from 'rxjs';
 import { PrismaService } from '../prisma/prisma.service';
 import { concatMap, catchError } from 'rxjs/operators';
@@ -103,9 +105,25 @@ export class AuditLogInterceptor implements NestInterceptor {
 
 @Injectable()
 export class TenantSchemaInterceptor implements NestInterceptor {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly reflector: Reflector,
+  ) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
+    const handler = context.getHandler();
+
+    // Handler tự khai báo nó không được bọc transaction (upload S3/gọi mạng
+    // dài): nó phải tự dùng runAsPlatform + lọc tenantId. Bọc transaction ở
+    // đây sẽ giữ connection pool suốt thời gian chờ mạng.
+    const skip = this.reflector.getAllAndOverride<boolean>(SKIP_TENANT_TRANSACTION, [
+      handler,
+      context.getClass(),
+    ]);
+    if (skip) {
+      return next.handle();
+    }
+
     const request = context.switchToHttp().getRequest();
     const user = request.user || {};
     const tenantId: string | undefined = user.tenant_id || request.tenantId;
