@@ -61,6 +61,7 @@ export function registerComputeRoutes(app: App) {
     const features = { day_of_week: b.day_of_week, hour: b.hour, item_count: b.item_count };
     const modelId = await latestModelId(env, tenantId, 'demand');
     let predicted_weight_kg: number;
+    let source: 'llm' | 'fallback' = 'fallback';
     try {
       const r = await llmJson<{ predicted_weight_kg: number }>(
         env,
@@ -68,11 +69,24 @@ export function registerComputeRoutes(app: App) {
         `Forecast demand weight in kg. day_of_week=${b.day_of_week}, hour=${b.hour}, item_count=${b.item_count}. Return JSON {predicted_weight_kg}.`,
         env.DEFAULT_MODEL
       );
-      predicted_weight_kg = Number(r.predicted_weight_kg) || fallbackDemand(b);
+      const value = Number(r.predicted_weight_kg);
+      if (Number.isFinite(value) && value > 0) {
+        predicted_weight_kg = value;
+        source = 'llm';
+      } else {
+        predicted_weight_kg = fallbackDemand(b);
+      }
     } catch {
       predicted_weight_kg = fallbackDemand(b);
     }
-    return c.json({ ok: true, predicted_weight_kg, model_path: modelId || 'llm-demand-v1', features });
+    return c.json({
+      ok: true,
+      predicted_weight_kg,
+      model_path: modelId || 'llm-demand-v1',
+      features,
+      source,
+      model_kind: 'prompt-llm',
+    });
   });
 
   /* ---- POST /ai/v1/predict/delivery-time ---- */
@@ -82,6 +96,7 @@ export function registerComputeRoutes(app: App) {
     const tenantId = c.var.tenantId;
     const modelId = await latestModelId(env, tenantId, 'delivery_time');
     let predicted_duration_minutes: number;
+    let source: 'llm' | 'fallback' = 'fallback';
     try {
       const r = await llmJson<{ predicted_duration_minutes: number }>(
         env,
@@ -89,7 +104,13 @@ export function registerComputeRoutes(app: App) {
         `Estimate delivery duration in minutes. day_of_week=${b.day_of_week}, hour=${b.hour}, is_weekend=${b.is_weekend}. Return JSON {predicted_duration_minutes}.`,
         env.DEFAULT_MODEL
       );
-      predicted_duration_minutes = Number(r.predicted_duration_minutes) || fallbackDelivery(b);
+      const value = Number(r.predicted_duration_minutes);
+      if (Number.isFinite(value) && value > 0) {
+        predicted_duration_minutes = value;
+        source = 'llm';
+      } else {
+        predicted_duration_minutes = fallbackDelivery(b);
+      }
     } catch {
       predicted_duration_minutes = fallbackDelivery(b);
     }
@@ -98,6 +119,8 @@ export function registerComputeRoutes(app: App) {
       predicted_duration_minutes,
       model_path: modelId || 'llm-delivery-v1',
       features: { day_of_week: b.day_of_week, hour: b.hour, is_weekend: b.is_weekend },
+      source,
+      model_kind: 'prompt-llm',
     });
   });
 
@@ -106,6 +129,7 @@ export function registerComputeRoutes(app: App) {
     const env = c.env as Bindings;
     const b = await c.req.json();
     let result: Record<string, unknown>;
+    let source: 'llm' | 'fallback' = 'fallback';
     try {
       const r = await llmJson<{
         churn_probability: number;
@@ -117,7 +141,19 @@ export function registerComputeRoutes(app: App) {
         `Predict customer churn. total_orders=${b.total_orders}, avg_order_value=${b.avg_order_value}, total_cod=${b.total_cod}, days_since_last_order=${b.days_since_last_order}, customer_lifetime_days=${b.customer_lifetime_days}, orders_per_month=${b.orders_per_month}. Return JSON {churn_probability:0-1, will_churn:true/false, risk_level:"low"|"medium"|"high"}.`,
         env.DEFAULT_MODEL
       );
-      result = { ...r, model_path: 'llm-churn-v1' };
+      const probability = Number(r.churn_probability);
+      if (Number.isFinite(probability) && probability >= 0 && probability <= 1) {
+        result = { ...r, model_path: 'llm-churn-v1' };
+        source = 'llm';
+      } else {
+        const prob = fallbackChurnProbability(b);
+        result = {
+          churn_probability: prob,
+          will_churn: prob > 0.5,
+          risk_level: prob > 0.7 ? 'high' : prob > 0.4 ? 'medium' : 'low',
+          model_path: 'llm-churn-v1',
+        };
+      }
     } catch {
       const prob = fallbackChurnProbability(b);
       result = {
@@ -127,7 +163,7 @@ export function registerComputeRoutes(app: App) {
         model_path: 'llm-churn-v1',
       };
     }
-    return c.json({ ok: true, ...result });
+    return c.json({ ok: true, ...result, source, model_kind: 'prompt-llm' });
   });
 
   /* ---- POST /ai/v1/detect/anomalies (z-score, fast, no LLM per row) ---- */

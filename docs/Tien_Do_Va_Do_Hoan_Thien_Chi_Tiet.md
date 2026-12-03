@@ -1,76 +1,92 @@
-# Báo Cáo Tiến Độ, Mức Độ Hoàn Thiện & Đánh Giá Thực Tế Mã Nguồn Hệ Thống SmartLogi AI SaaS
+# Báo Cáo Tiến Độ & Giới Hạn Thực Tế Mã Nguồn SmartLogi AI SaaS
 
-> **Dự án**: Nền tảng Quản lý Kho bãi & Điều vận Thông minh Đa Khách thuê (SmartLogi AI SaaS WMS/TMS)  
-> **Căn cứ đánh giá**: Kiểm toán toàn diện mã nguồn vi dịch vụ (`services/`), giao diện (`apps/`), gói schema (`packages/prisma-schemas`) và nhật ký audit  
+> **Dự án**: Nền tảng Quản lý Kho bãi & Điều vận Đa Khách thuê (SmartLogi AI SaaS WMS/TMS)
+> **Căn cứ đánh giá**: đọc trực tiếp mã nguồn `backend/`, `frontend/`, `api/`,
+> `workers/`, `packages/`, tài liệu `docs/`
 > **Cập nhật ngày**: 06/09/2026
 
----
-
-## 1. Bảng Tổng Hợp Tỷ Lệ Hoàn Thiện Toàn Dự Án
-
-| Tầng Kỹ Thuật | Tỷ Lệ Hoàn Thành (%) | Trạng Thái Đánh Giá | Chi Tiết Thực Trạng Mã Nguồn |
-|---|:---:|---|---|
-| **Quản trị Kho bãi (WMS Service)** | **92%** | Rất tốt | Quản lý sơ đồ vị trí Bin, nhập kho ASN, thuật toán gán đợt sóng lấy hàng (Wave Picking) FIFO/FEFO đã hoạt động ổn định. |
-| **Quản trị Vận tải (TMS Service)** | **88%** | Tốt | Điều phối chuyến xe, lộ trình giao hàng đa điểm, đối soát COD và kê khai chi phí tài xế đã triển khai xong các luồng chính. |
-| **Nạp Tọa độ GPS (Go Gateway)** | **95%** | Sẵn sàng Production | Mã nguồn Go xử lý hàng chục nghìn kết nối WebSocket/UDP song song, nạp trực tiếp vào Kafka và Redis GEO với độ trễ < 5ms. |
-| **Động cơ AI Tối ưu Tuyến (VRP)** | **85%** | Tốt | Tích hợp Google OR-Tools 9.8 giải bài toán VRPTW; kết nối ma trận OSRM. Cần tinh chỉnh thêm các ràng buộc xe cấm giờ nội đô. |
-| **Giao Diện Người Dùng (5 Apps)** | **86%** | Đang hoàn thiện chi tiết | Pack Station Web đã tích hợp thành công Web Serial API đọc cân bàn; Tenant Portal có bản đồ vệ tinh; đã vá các nút bấm rỗng (Button Audit). |
-| **CSDL & Phân Lập Đa Khách Thuê** | **90%** | Rất tốt | 25+ thực thể Prisma hoàn chỉnh. Cơ chế Dynamic Schema Isolation (`SET search_path`) bảo đảm an toàn dữ liệu giữa các tenant. |
-| **Hạ tầng Sự kiện (Kafka/Redis)** | **92%** | Ổn định | Cụm Kafka điều phối mượt mà các topic đơn hàng và telemetry; Redis GEO lưu trữ tọa độ tức thời. |
-| **TỔNG THỂ DỰ ÁN** | **89.7%** | **Sẵn sàng Vận hành Thử nghiệm (Staging / Pilot)** | |
+Không có số liệu coverage hay benchmark hiệu năng trong repo. Các nhãn trạng thái dưới
+đây là đánh giá định tính theo khối lượng mã đã có, không phải kết quả đo.
 
 ---
 
-## 2. Ma Trận Tiến Độ Chi Tiết Theo Từng Chức Năng
+## 1. Bảng Tổng Hợp Theo Tầng
 
-| STT | Tên Chức Năng Nghiệp Vụ | Tiến Độ (%) | Trạng Thái | Phần Đã Hoàn Thành (Done) | Phần Còn Thiếu / Cần Nâng Cấp (Pending/Gaps) |
-|:---:|---|:---:|:---:|---|---|
-| **1** | **Quản Trị Đa Khách Thuê (Multi-Tenancy)**| **90%** | Hoàn thành | Tách biệt schema CSDL qua `search_path`, lọc Header Tenant tại Gateway, cấu hình quyền hạn riêng biệt cho từng công ty logistics. | Cần bổ sung script tự động kích hoạt schema và migrate khi tạo tenant mới từ Admin Portal. |
-| **2** | **Quản Lý Vị Trí Ô Kệ & Tồn Kho (WMS)** | **94%** | Hoàn thành | Sơ đồ Zone/Aisle/Rack/Bin, gán vị trí Putaway thông minh, quản lý số lô (Lot), hạn sử dụng (FEFO) và khóa tồn kho chống bán vượt. | Cần bổ sung giao diện hiển thị nhiệt độ (Heatmap) tần suất lấy hàng của các ô kệ. |
-| **3** | **Lấy Hàng Theo Đợt (Wave Picking)** | **90%** | Hoàn thành | Tự động gom đơn hàng có cùng khu vực, sắp xếp lộ trình di chuyển của nhân viên lấy hàng theo đường zíc-zắc hình chữ S tối ưu. | Cần bổ sung âm thanh cảnh báo trên PDA khi nhân viên quét sai mã Bin. |
-| **4** | **Tích Hợp Cân Bàn Điện Tử (Web Serial)** | **95%** | Hoàn thành | Trình duyệt kết nối trực tiếp cổng RS-232, đọc trọng lượng tự động, so khớp dung sai trọng lượng lý thuyết ($\le 2\%$) trước khi in tem. | Cần hỗ trợ thêm các giao thức truyền thông của dòng cân Ohaus và Mettler Toledo. |
-| **5** | **Tối Ưu Hóa Tuyến Đường Giao Hàng AI VRP**| **85%** | Tốt | Tích hợp Google OR-Tools, giải bài toán giao hàng đa điểm ràng buộc tải trọng và khung giờ hẹn trước (Time Windows). | Cần bổ sung ràng buộc các tuyến đường cấm xe tải theo giờ cao điểm tại TP.HCM và Hà Nội. |
-| **6** | **Theo Dõi Vị Trí Xe Thời Gian Thực (GPS)**| **95%** | Hoàn thành | Go Gateway tiếp nhận tọa độ tốc độ cao, lưu đệm Redis GEO, vẽ lộ trình xe di chuyển mượt mà trên bản đồ trung tâm điều hành. | Cần bổ sung tính năng tự động cảnh báo khi tài xế đi chệch khỏi hành lang tuyến đường quy định. |
-| **7** | **Xử Lý Hàng Đổi Trả Khách Hàng (RMA)** | **88%** | Tốt | Khách tạo yêu cầu hoàn trả, shipper nhận hàng, quy trình giám định QC tại cửa kho (phân loại Tái nhập / Sửa chữa / Phế liệu). | Chưa có tính năng tự động kích hoạt hoàn tiền qua ví điện tử sau khi giám định hoàn tất. |
-| **8** | **Đối Soát Thu Tiền Hộ COD & Chi Phí** | **88%** | Tốt | Ghi nhận tiền mặt COD sau mỗi điểm giao thành công, kê khai chi phí cầu đường (BOT) có đính kèm ảnh hóa đơn, thủ quỹ chốt sổ. | Cần tích hợp sinh mã VietQR động để khách thanh toán không dùng tiền mặt ngay tại cửa. |
-| **9** | **Kiểm Kê Kho Định Kỳ (Cycle Counting)** | **86%** | Tốt | Tạo phiếu kiểm kê ngẫu nhiên theo ô kệ, nhập số liệu kiểm đếm thực tế, tính toán chênh lệch tồn kho sổ sách. | Cần hoàn thiện form trình ký duyệt phiếu điều chỉnh tồn kho cho Trưởng kho trên web. |
-| **10**| **Cấp Cứu Khẩn Cấp Báo Động SOS Tài Xế** | **94%** | Hoàn thành | Nút bấm SOS một chạm trên app tài xế, còi báo động đỏ nhấp nháy trên màn hình điều phối trung tâm, định vị xe lân cận. | Cần bổ sung tính năng tự động quay số khẩn cấp tới số điện thoại hotline cứu hộ giao thông. |
-
----
-
-## 3. Chi Tiết Đánh Giá Mức Độ Hoàn Thiện Từng Tầng
-
-### 3.1. Phân Hệ Backend Microservices - 90%
-- **Ưu điểm**:
-  - Tách bạch rõ ranh giới nghiệp vụ giữa WMS và TMS, các service giao tiếp lỏng (loosely coupled) qua Kafka Event Mesh.
-  - Go Ingestion Service đạt hiệu năng cực cao, không gặp tình trạng nghẽn cổ chai khi hàng nghìn tài xế truyền tọa độ đồng thời.
-  - Dynamic Schema Multi-Tenancy đảm bảo an toàn cấp cơ sở dữ liệu cao nhất cho mô hình SaaS B2B.
-- **Điểm cần hoàn thiện**:
-  - Cần thống nhất cấu hình `DATABASE_URL` trong môi trường phát triển (tránh tình trạng một số service dev dùng SQLite trong khi production dùng PostgreSQL).
-
-### 3.2. Phân Hệ Giao Diện Người Dùng (5 Apps) - 86%
-- **Ưu điểm**:
-  - Đã khắc phục 100% các nút bấm không có handler (`button_audit.md`).
-  - Giao diện Pack Station Web có khả năng tương tác phần cứng IoT xuất sắc (Web Serial API & Barcode Scanner Keystroke Interceptor).
-  - Bản đồ điều khiển trung tâm (Dispatch Tower) hiển thị xe và lộ trình trực quan.
-- **Điểm cần hoàn thiện**:
-  - Ứng dụng PWA của tài xế (`driver-app`) cần bổ sung Service Worker lưu đệm ngoại tuyến các đơn hàng khi đi vào vùng mất sóng điện thoại.
+| Tầng Kỹ Thuật | Trạng Thái | Chi Tiết Thực Trạng Mã Nguồn |
+|---|:---:|---|
+| **Core API (NestJS monolith)** | Chạy được | Một app `core-api` (:8081, prefix `api/v1`), module iam/wms/orders/logistics/customer/notification. Không phải microservice. |
+| **API Gateway (NestJS)** | Chạy được | Proxy longest-prefix theo ranh giới segment, verify JWT ở edge, rate limit Redis (fallback in-memory), circuit breaker. Không phải Kong. `ROUTE_RULES` phủ mọi prefix `@Controller` của core-api, gồm cả `/return-requests` và `/return-reasons` (RMA khai báo bằng `@Controller()` rỗng). |
+| **WMS** | Phần lớn xong | Bin/zone, nhập kho, putaway, wave, task, kiểm kê, điều chỉnh tồn, optimistic lock bằng cột `version`. |
+| **TMS** | Phần lớn xong | Chuyến, điểm dừng, đội xe, tài xế, geofence, GPS batch, COD, chi phí, báo cáo. |
+| **Nạp toạ độ GPS (Go)** | Chạy được, nhỏ | `gps-ingestion-service`: UDP `:8091` + health `:8090`, chỉ `pgx` + PostGIS. Không có Redis/Kafka, không có benchmark kết nối. |
+| **VRP** | Heuristic, có giới hạn | Heuristic JS trong `workers/ai-worker/src/lib/vrp.ts`: nearest-neighbour + capacity insertion + 2-opt, khoảng cách `haversine × 1.41`, **không có time window**. Không có OR-Tools/OSRM. |
+| **Dự báo / AI** | Phụ thuộc LLM | Gọi LLM qua Workers AI (`AI` binding); nếu thiếu thì thử OpenAI (`OPENAI_API_KEY`), cuối cùng dùng fallback tất định. Không có model ML tự huấn luyện. |
+| **Giao diện (4 portal + 1 app)** | Chạy được với mock | 4 portal Next.js + driver app Expo. Các portal có `src/lib/data.ts` đọc `NEXT_PUBLIC_DATA_SOURCE` (mặc định `mock`); admin portal dùng `local-store.ts` riêng. Chế độ `api` cần build lại vì biến nhúng lúc build. |
+| **CSDL & đa khách thuê** | Chạy được | Prisma schema + migration; schema-per-tenant (`search_path`) và RLS (`app.tenant_id`). Role app là NOSUPERUSER/NOBYPASSRLS. |
+| **Sự kiện / tích hợp** | Một phần | Outbox + dispatcher; Kafka producer tuỳ chọn (`KAFKA_BROKERS`, nếu trống thì event được giữ và retry); webhook-service (Go, Redis retry). Email/SMS/push mặc định provider `console`. |
+| **rust-api (thay thế)** | Mới port một phần | Workspace axum; hầu hết handler trả `501 not_implemented`. |
 
 ---
 
-## 4. Rủi Ro Kỹ Thuật & Giải Pháp Đã Áp Dụng
+## 2. Ma Trận Tiến Độ Theo Chức Năng
 
-1. **Rủi ro rò rỉ dữ liệu giữa các khách thuê (Tenant Data Leak)**:
-   - *Giải pháp*: Không sử dụng lọc `where: { tenantId }` đơn thuần mà áp dụng phân lập schema vật lý (`search_path`). Ngay cả khi developer viết thiếu điều kiện WHERE, câu lệnh vẫn chỉ truy vấn trong schema của tenant đó.
-2. **Quá tải cơ sở dữ liệu do bản tin GPS gửi liên tục**:
-   - *Giải pháp*: Go Service không ghi trực tiếp từng tọa độ vào PostgreSQL mà đẩy vào Redis GEO và Kafka. Một background worker gom nhóm tọa độ (Batch Ingestion) 30 giây/lần mới ghi vào bảng lịch sử `gps_tracks`.
-3. **Mất kết nối cân điện tử do lỏng cáp USB**:
-   - *Giải pháp*: Hook `useWebSerialScale` tích hợp cơ chế tự động thử lại kết nối (Auto-reconnect) sau mỗi 3 giây khi phát hiện cổng COM bị ngắt.
+| STT | Chức Năng | Trạng Thái | Đã Có | Giới Hạn / Còn Thiếu |
+|:---:|---|:---:|---|---|
+| **1** | **Đa khách thuê** | Chạy được | `search_path` theo tenant, GUC `app.tenant_id`, RLS policy, unique theo tenant. `POST /api/v1/admin/tenants` sinh schema qua `SchemaProvisioner` trong cùng transaction (DDL + role mặc định). | Admin Portal hiện chỉ có màn danh sách/chi tiết tenant, chưa có form gọi endpoint tạo. Chưa có script tách rời/backfill cho tenant cũ; nếu transaction fail giữa đường phải xoá schema thủ công. |
+| **2** | **Vị trí ô kệ & tồn kho** | Chạy được | Zone/Bin, putaway, lot, FEFO, khoá tồn, ledger movement. | Chưa có heatmap tần suất lấy hàng. |
+| **3** | **Wave picking** | Chạy được | Gom đơn theo tiêu chí, sinh `Task` với `taskType = 'PICK'` (không có model `PickingTask`), xác nhận pick. | Lộ trình nhặt hàng chưa tối ưu theo sơ đồ kho. |
+| **4** | **Cân điện tử Web Serial** | Một phần | Đọc luồng RS-232 qua `navigator.serial`, giải mã trọng lượng ra gram và chỉ hiển thị. So khớp dung sai chỉ có trong lớp mock. | core-api chỉ ghi `PackStationLog`, không đối chiếu trọng lượng nên không tự chuyển đơn sang `PACKED`. Chỉ chạy trên Chromium có Web Serial; chưa hỗ trợ giao thức riêng của Ohaus/Mettler Toledo. |
+| **5** | **Xếp tuyến giao hàng** | Heuristic, không tối ưu | nearest-neighbour + capacity insertion + 2-opt; áp kết quả vào Trip. | Không có time window, không có ma trận đường thật, không tối ưu toàn cục; capacity theo `demand`, không theo kg/m³. |
+| **6** | **Theo dõi GPS** | Chạy được | UDP ingestion ghi PostGIS, API đọc track, bản đồ Leaflet. | Chưa có cảnh báo lệch hành lang tuyến. |
+| **7** | **Đổi trả (RMA)** | Chạy được | Tạo yêu cầu, approve/reject, pickup, inspect, refund. | Chưa tự động hoàn tiền qua ví điện tử. |
+| **8** | **Đối soát COD & chi phí** | Chạy được | Ghi COD, kê khai chi phí có ảnh, chốt sổ. | Chưa sinh VietQR động. |
+| **9** | **Kiểm kê** | Chạy được | Phiếu kiểm kê theo bin, nhập số đếm, tính chênh lệch. | Chưa có luồng trình ký duyệt điều chỉnh tồn. |
+| **10**| **SOS tài xế** | Chạy được (một phần) | Tài xế tạo `SosAlert` (`status` mặc định `OPEN`); portal đọc danh sách qua `GET /api/v1/logistics/sos`. | Không có WebSocket/outbox push tức thời — portal phải polling; chưa tự động gọi hotline, chưa có mức ưu tiên `CRITICAL`. |
 
 ---
 
-## 5. Lộ Trình Nâng Cấp Tiếp Theo (Roadmap)
+## 3. Chi Tiết Từng Tầng
 
-- [ ] **Tháng 1**: Hoàn thiện cổng thanh toán QR Code động cho tài xế thu tiền COD không dùng tiền mặt.
-- [ ] **Tháng 2**: Tích hợp thuật toán Machine Learning dự báo nhu cầu hàng hóa theo mùa để tối ưu vị trí sắp xếp hàng trên kệ kho (Slotting Optimization).
-- [ ] **Tháng 3**: Đóng gói toàn bộ cụm dịch vụ lên Helm Charts phục vụ triển khai Kubernetes Multi-Cloud trên AWS EKS và Google GKE.
+### 3.1. Backend
+- **Ưu điểm**: một monolith dễ chạy, module hoá rõ; transaction mang tenant context
+  (schema + RLS) cho mọi truy vấn qua `PrismaService`; optimistic lock ở nghiệp vụ
+  trừ tồn kho; outbox cho sự kiện.
+- **Giới hạn**:
+  - Cách ly tenant chỉ đúng khi truy vấn đi qua `PrismaService` với context. Truy vấn
+    thô trên connection khác sẽ không được RLS bảo vệ.
+  - Kafka chỉ là producer tuỳ chọn (`KAFKA_BROKERS`). Không có consumer/event
+    mesh đầy đủ; luồng chính vẫn là outbox + HTTP webhook.
+  - Chưa có benchmark tải; không có số liệu p95/p99.
+
+### 3.2. Giao diện (4 portal + 1 app)
+- **Ưu điểm**: tenant/customer/pack-station có lớp mock đầy đủ (seed tiếng Việt, ghi
+  localStorage, reset, giả lập lỗi) nên demo chạy không cần backend; admin portal dùng
+  `local-store.ts` riêng.
+- **Giới hạn**:
+  - Dữ liệu mặc định là mock; chế độ `api` phụ thuộc backend thật và phải build lại
+    image vì `NEXT_PUBLIC_*` nhúng lúc build.
+  - Driver app là Expo/React Native; đồng bộ offline dùng `src/lib/offline-utils`
+    (hàng đợi trong AsyncStorage), không phải Service Worker.
+
+---
+
+## 4. Rủi Ro Kỹ Thuật & Cách Đang Xử Lý
+
+1. **Rò rỉ dữ liệu giữa tenant**: dùng schema-per-tenant + RLS, role app
+   `NOBYPASSRLS`. Rủi ro còn lại: truy vấn thô ngoài `PrismaService`.
+2. **Tải ghi GPS**: ingestion ghi trực tiếp PostgreSQL/PostGIS, không đệm Redis.
+   Với tần suất cao cần batch hoặc partition bảng `GpsTrackingLog` (chưa làm).
+3. **Mất kết nối cân điện tử**: hook Web Serial cần tự kết nối lại; trình duyệt
+   không hỗ trợ thì phải nhập tay.
+4. **Mật khẩu seed**: seed không còn mật khẩu hardcode. Production bắt buộc đặt
+   `SEED_SUPER_ADMIN_PASSWORD` / `SEED_TENANT_PASSWORD`; dev sinh mật khẩu tạm và
+   in ra log. Seed mặc định tắt (`SEED_ON_START=false`).
+
+---
+
+## 5. Việc Tiếp Theo (trong phạm vi đã có)
+
+- [ ] Port thêm route từ `core-api` sang `backend/rust-api` (hiện đa số trả 501).
+- [ ] Bổ sung ràng buộc khung giờ cho VRP nếu nghiệp vụ cần.
+- [ ] Batch/partition ghi GPS để giảm tải PostgreSQL.
+- [ ] Thêm test cho gateway route table và luồng ghi chính của core-api.

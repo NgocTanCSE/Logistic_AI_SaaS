@@ -3,8 +3,11 @@ use domain::Permission;
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-/// Đơn hàng. Mỗi path được khai báo cụ thể; không dùng `*rest` vì matchit
-/// không cho một node có `:id` vừa có wildcard `*rest`.
+/// Đơn hàng — KHUNG CHỜ PORT, không phải bản đang chạy.
+///
+/// Mỗi path được khai báo cụ thể (không dùng `*rest` vì matchit không cho một
+/// node có `:id` vừa có wildcard `*rest`), nhưng handler chỉ kiểm quyền rồi trả
+/// 501. Hành vi thật nằm ở `backend/core-api` cho tới khi module này được port.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/orders", any(guard))
@@ -18,7 +21,7 @@ pub fn router() -> Router<AppState> {
         .route("/orders/:id/sla", any(guard))
 }
 
-/// Gate: yêu cầu quyền read bất kỳ path nào trong nhóm.
+/// Gate: kiểm quyền read rồi trả 501 (khung chờ port).
 async fn guard(user: AuthUser) -> ApiError {
     match user.require(Permission::OrderRead) {
         Ok(()) => ApiError::NotImplemented,

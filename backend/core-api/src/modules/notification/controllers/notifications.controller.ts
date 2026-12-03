@@ -1,8 +1,9 @@
 ﻿import { Controller, Post, Get, Put, Body, Request, UseGuards, BadRequestException, InternalServerErrorException } from "@nestjs/common";
-import { IsString, IsArray, IsOptional } from "class-validator";
+import { IsString, IsArray } from "class-validator";
 import { NotificationService } from "../services/notification.service";
 import { PrismaService } from "../../../core/prisma/prisma.service";
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard";
+import { Permissions, PermissionsGuard, RequirePermissions } from "shared-types";
 import { ApiTags } from "@nestjs/swagger";
 
 class SendNotificationDto {
@@ -19,7 +20,7 @@ class MarkAsReadDto {
 
 @ApiTags('Notifications')
 @Controller("notifications")
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 export class NotificationsController {
   constructor(
     private readonly notificationService: NotificationService,
@@ -27,8 +28,19 @@ export class NotificationsController {
   ) {}
 
   @Post("send")
+  // Gửi thông báo là thao tác quản trị; trước đây chỉ cần JWT nên mọi tài khoản
+  // gửi được email/SMS/push tuỳ ý.
+  @RequirePermissions(Permissions.NotificationsRead)
   async sendNotification(@Body() body: SendNotificationDto) {
     try {
+      // `WEBHOOK` nhận URL tuỳ ý từ body = SSRF vào mạng nội bộ/metadata cloud.
+      // Webhook nghiệp vụ đi qua webhook-service + outbox, không qua route này.
+      if (body.type === "WEBHOOK") {
+        throw new BadRequestException(
+          "Webhook được gửi qua webhook-service, không nhận URL tuỳ ý ở endpoint này.",
+        );
+      }
+
       if (body.type === "EMAIL") {
         return await this.notificationService.sendEmail(body.payload.to, body.payload.subject, body.payload.body, body.payload.userId);
       }
@@ -38,31 +50,19 @@ export class NotificationsController {
       else if (body.type === "PUSH") {
         return await this.notificationService.sendPush(body.payload.userId, body.payload.title, body.payload.body);
       }
-      else if (body.type === "WEBHOOK") {
-        const webhookUrl = process.env.WEBHOOK_SERVICE_URL || "http://webhook-service:8092";
-        const response = await fetch(`${webhookUrl}/deliver`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body.payload)
-        });
-        if (response.ok) {
-          return { ok: true, message: "Webhook delegated" };
-        } else {
-          return { ok: false, message: "Failed to delegate webhook" };
-        }
-      }
 
       return { ok: false, error: "Unsupported notification type" };
     } catch (error) {
+      if (error instanceof BadRequestException) throw error;
       throw new InternalServerErrorException("Failed to send notification");
     }
   }
 
   @Get()
   async getMyNotifications(@Request() req: any) {
-    const userId = req.user?.sub || req.headers['x-user-id'];
+    const userId = req.user?.sub;
     if (!userId) {
-      throw new BadRequestException("Missing userId context");
+      throw new BadRequestException("Missing user context in token");
     }
 
     try {
@@ -80,9 +80,9 @@ export class NotificationsController {
 
   @Get("unread-count")
   async getUnreadCount(@Request() req: any) {
-    const userId = req.user?.sub || req.headers['x-user-id'];
+    const userId = req.user?.sub;
     if (!userId) {
-      throw new BadRequestException("Missing userId context");
+      throw new BadRequestException("Missing user context in token");
     }
 
     try {
@@ -98,9 +98,9 @@ export class NotificationsController {
 
   @Put("read")
   async markAsRead(@Body() body: MarkAsReadDto, @Request() req: any) {
-    const userId = req.user?.sub || req.headers['x-user-id'];
+    const userId = req.user?.sub;
     if (!userId) {
-      throw new BadRequestException("Missing userId context");
+      throw new BadRequestException("Missing user context in token");
     }
 
     if (!body.notificationIds || body.notificationIds.length === 0) {
@@ -127,9 +127,9 @@ export class NotificationsController {
 
   @Put("read-all")
   async markAllAsRead(@Request() req: any) {
-    const userId = req.user?.sub || req.headers['x-user-id'];
+    const userId = req.user?.sub;
     if (!userId) {
-      throw new BadRequestException("Missing userId context");
+      throw new BadRequestException("Missing user context in token");
     }
 
     try {

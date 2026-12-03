@@ -47,8 +47,20 @@ const ALL_ACTIONS: PermissionAction[] = [
 const MATRIX: Record<AppRole, PermissionAction[]> = {
   SUPER_ADMIN: ALL_ACTIONS,
   TENANT_ADMIN: ALL_ACTIONS,
-  WAREHOUSE_MANAGER: ['order:write', 'wave:write', 'inventory:write', 'return:write', 'expense:write'],
+  // Quản lý kho: vận hành kho + trả hàng + chi phí, đọc đơn. Không sửa vai trò,
+  // không quản lý API key, không xem settings/billing.
+  WAREHOUSE_MANAGER: [
+    'order:write',
+    'wave:write',
+    'inventory:write',
+    'return:write',
+    'expense:write',
+    'client:write',
+    'ai:write',
+  ],
+  // Nhân viên kho: chỉ thao tác được giao.
   WAREHOUSE_STAFF: ['inventory:write', 'wave:write'],
+  // Điều phối vận tải: chuyến/xe/tài xế/SOS/COD/trả hàng/chi phí.
   LOGISTICS_MANAGER: [
     'order:write',
     'trip:write',
@@ -56,6 +68,7 @@ const MATRIX: Record<AppRole, PermissionAction[]> = {
     'cod:write',
     'expense:write',
     'return:write',
+    'client:write',
   ],
   DRIVER: ['cod:write'],
   CUSTOMER_CLIENT: ['order:write', 'return:write'],

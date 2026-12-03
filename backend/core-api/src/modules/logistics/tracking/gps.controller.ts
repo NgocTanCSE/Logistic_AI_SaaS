@@ -28,7 +28,12 @@ export class GpsController {
   @RequirePermissions(Permissions.TripsRead)
   async getActiveFleet(@Query("status") status: string) {
     const drivers = await this.prisma.getTenantDb().driver.findMany({
-      where: status ? { status } : { status: { not: "OFFLINE" } },
+      // Portal dùng AVAILABLE|ON_TRIP|OFF_DUTY|SUSPENDED; 'OFFLINE' không thuộc
+      // bộ này nên lọc mặc định chỉ bỏ SUSPENDED/OFF_DUTY, không loại tài xế
+      // AVAILABLE ra khỏi bản đồ đội xe.
+      where: status
+        ? { status }
+        : { status: { in: ["AVAILABLE", "ON_TRIP"] } },
       include: {
         user: { select: { id: true, fullName: true } },
         GpsTrackingLog: {
@@ -96,7 +101,7 @@ export class GpsController {
         `UPDATE "${schemaName}"."drivers"
         SET last_known_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
             location_updated_at = NOW()
-        WHERE id = $3::uuid`,
+        WHERE id = $3`,
         lng, lat, driverId
       );
 

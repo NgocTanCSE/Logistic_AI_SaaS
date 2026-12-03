@@ -2,9 +2,11 @@ use axum::{routing::any, Router};
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-/// Tenant-scoped routes: users, roles, warehouses, branches, settings and
-/// notifications. Any authenticated tenant member may reach them; handlers
-/// enforce the finer permission once ported.
+/// Tenant-scoped routes — KHUNG CHỜ PORT: users, roles, warehouses, branches,
+/// settings, notifications, order partials, customers B2B.
+///
+/// Người gọi đã xác thực thì qua được middleware, nhưng handler trả 501 ngay mà
+/// KHÔNG kiểm quyền chi tiết — quyền thật và hành vi thật thuộc `backend/core-api`.
 pub fn router() -> Router<AppState> {
     Router::new()
         // người dùng

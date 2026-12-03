@@ -1,4 +1,4 @@
-﻿import { Controller, Get, Query, UseGuards, InternalServerErrorException } from "@nestjs/common"
+﻿import { Controller, Get, Query, Request, UseGuards, InternalServerErrorException, ForbiddenException } from "@nestjs/common"
 import { PrismaService } from "../../../core/prisma/prisma.service"
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard"
 import { Permissions, PermissionsGuard, RequirePermissions } from "../../../core/types/shared-types"
@@ -13,6 +13,7 @@ export class TenantAuditLogsController {
   @Get()
   @RequirePermissions(Permissions.AuditLogsRead)
   async list(
+    @Request() req: any,
     @Query("page") page: number = 1,
     @Query("limit") limit: number = 20,
     @Query("action") action?: string,
@@ -22,7 +23,14 @@ export class TenantAuditLogsController {
       const skip = (Number(page || 1) - 1) * Number(limit || 20)
       const take = Number(limit || 20)
 
-      const where: any = {}
+      // Audit log luôn gắn tenant: thiếu tenant_id là lỗi phiên, không phải
+      // "không có dữ liệu" — trả rỗng sẽ che mất sự cố phân quyền.
+      const tenantId = req.user?.tenant_id
+      if (!tenantId) {
+        throw new ForbiddenException("Tenant context is required")
+      }
+
+      const where: any = { tenantId }
       if (action) where.action = action
       if (actorEmail) where.actorEmail = { contains: actorEmail, mode: "insensitive" }
 
@@ -46,6 +54,7 @@ export class TenantAuditLogsController {
         },
       }
     } catch (error) {
+      if (error instanceof ForbiddenException) throw error
       throw new InternalServerErrorException("Failed to fetch audit logs")
     }
   }

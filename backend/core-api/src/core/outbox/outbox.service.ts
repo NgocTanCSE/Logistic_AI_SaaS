@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -26,15 +27,67 @@ export class OutboxService {
    *             của request hiện tại (nếu có) để event nằm chung transaction.
    */
   async enqueue(message: OutboxMessage, tx?: any): Promise<void> {
-    const client = tx ?? this.prisma.getTenantDb();
+    const store = this.prisma.currentTenant;
+    const tenantId = store.tenantId ?? null;
+    const body = message.payload ?? {};
+
     try {
-      await client.outboxEvent.create({
-        data: {
-          channel: message.channel,
-          topic: message.topic,
-          payload: message.payload ?? {},
-          tenantId: this.prisma.currentTenant.tenantId ?? null,
-        },
+      const client = tx ?? (store.tx ? this.prisma.getTenantDb() : null);
+
+      if (client) {
+        // Trong transaction của request: ghi cùng transaction để event không
+        // lệch với dữ liệu nghiệp vụ. Bảng outbox là platform nên trên
+        // PostgreSQL phải ghi đích danh `public` — nếu để Prisma bỏ trống
+        // schema, search_path đang là schema tenant và event sẽ rơi vào bản
+        // sao `outbox_events` của tenant, dispatcher (đọc public) không thấy.
+        if (PrismaService.isSqlite) {
+          await client.outboxEvent.create({
+            data: {
+              channel: message.channel,
+              topic: message.topic,
+              payload: body,
+              tenantId,
+            },
+          });
+        } else {
+          await client.$executeRawUnsafe(
+            `INSERT INTO public."outbox_events"
+               ("id", "tenant_id", "channel", "topic", "payload", "status", "attempts", "created_at", "updated_at")
+             VALUES ($1, $2, $3, $4, $5::jsonb, 'PENDING', 0, NOW(), NOW())`,
+            randomUUID(),
+            tenantId,
+            message.channel,
+            message.topic,
+            JSON.stringify(body),
+          );
+        }
+        return;
+      }
+
+      // Ngoài request (cron, worker, platform job): getTenantDb() fail-closed,
+      // phải mở platform context tường minh. Bảng outbox thuộc lớp platform.
+      await this.prisma.runAsPlatform(async (db) => {
+        if (PrismaService.isSqlite) {
+          await db.outboxEvent.create({
+            data: {
+              channel: message.channel,
+              topic: message.topic,
+              payload: body,
+              tenantId,
+            },
+          });
+          return;
+        }
+        await db.$executeRawUnsafe(
+          `INSERT INTO public."outbox_events"
+             ("id", "tenant_id", "channel", "topic", "payload", "status", "attempts", "created_at", "updated_at")
+           VALUES ($1, $2, $3, $4, $5::jsonb, 'PENDING', 0, NOW(), NOW())`,
+          randomUUID(),
+          tenantId,
+          message.channel,
+          message.topic,
+          JSON.stringify(body),
+        );
       });
     } catch (error: any) {
       // Không được phép làm hỏng nghiệp vụ chỉ vì ghi outbox lỗi, nhưng phải

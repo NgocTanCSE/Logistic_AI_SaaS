@@ -1,6 +1,27 @@
 import { PrismaClient } from '@prisma/client';
 import { fakerVI as faker } from '@faker-js/faker';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
+
+/**
+ * Resolves a seed password from an env var. Never falls back to a hardcoded
+ * literal: in production a missing value aborts the seed, in development it
+ * generates a random temporary password and prints it once.
+ */
+function resolveSeedPassword(envVar: string): string {
+  const fromEnv = process.env[envVar];
+  if (fromEnv && fromEnv.trim().length > 0) return fromEnv;
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(`${envVar} is required`);
+  }
+
+  const generated = crypto.randomBytes(9).toString('base64url');
+  console.log(
+    `[seed] ${envVar} chưa được đặt — dùng mật khẩu tạm cho tài khoản seed: ${generated} (mật khẩu tạm, đổi ngay)`,
+  );
+  return generated;
+}
 
 export async function seedSystemAndTenant(prisma: PrismaClient) {
   console.log('--- Seeding System & Tenant ---');
@@ -10,7 +31,7 @@ export async function seedSystemAndTenant(prisma: PrismaClient) {
   //    accounts that already exist here or that are listed in
   //    SUPER_ADMIN_GOOGLE_EMAILS.
   const superAdminEmail = process.env.SEED_SUPER_ADMIN_EMAIL || 'admin@smartlogi.vn';
-  const superAdminPassword = process.env.SEED_SUPER_ADMIN_PASSWORD || 'Admin@123';
+  const superAdminPassword = resolveSeedPassword('SEED_SUPER_ADMIN_PASSWORD');
   await prisma.systemAdmin.upsert({
     where: { email: superAdminEmail },
     update: { status: 'ACTIVE' },

@@ -42,6 +42,10 @@ export class OutboxDispatcher {
   }
 
   private async claim(): Promise<any[]> {
+    // `outbox_events` thuộc lớp platform và không bật RLS (worker đọc xuyên
+    // tenant), nên dùng client gốc ở đây là chủ ý: một câu UPDATE ... RETURNING
+    // là nguyên tử, `FOR UPDATE SKIP LOCKED` đủ để nhiều instance không claim
+    // trùng. Không gọi getTenantDb() vì ngoài request nó fail-closed.
     return this.prisma.$queryRawUnsafe(
       `UPDATE "outbox_events"
           SET "status" = 'PROCESSING',
@@ -61,7 +65,9 @@ export class OutboxDispatcher {
   private async process(event: any): Promise<void> {
     try {
       if (event.channel === 'KAFKA') {
-        this.kafka.emit(event.topic, event.payload);
+        // Phải await: emit trả Promise và chỉ resolve sau khi message được gửi,
+        // nếu không markSent sẽ chạy trước khi event thực sự rời tiến trình.
+        await this.kafka.emit(event.topic, event.payload);
       } else if (event.channel === 'WEBHOOK') {
         await this.deliverWebhook(event);
       } else {
@@ -102,6 +108,8 @@ export class OutboxDispatcher {
   }
 
   private async markSent(id: string): Promise<void> {
+    // Bảng outbox thuộc lớp platform (không RLS); worker ghi bằng client gốc,
+    // không đi qua getTenantDb() vì getTenantDb() fail-closed ngoài request.
     await this.prisma.outboxEvent.update({
       where: { id },
       data: { status: 'SENT', processedAt: new Date(), lastError: null },

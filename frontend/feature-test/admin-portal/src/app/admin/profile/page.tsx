@@ -4,9 +4,9 @@ import { useState, useEffect } from 'react';
 import { Button, Input } from 'ui-components';
 import { EditorialPageHeader, EditorialSection, StatusLabel } from 'ui-kit';
 import { useAuth } from '@/lib/auth-context';
-import { switchRole } from '@/lib/role-switch';
+import { switchRole, clearRolePreview, isRolePreview, getSessionRole } from '@/lib/role-switch';
 import { ROLES } from '@/lib/roles';
-import { initStore, getAll, getOne, update, UserProfile } from '@/lib/local-store';
+import { initStore, getOne, update, UserProfile } from '@/lib/local-store';
 
 export default function AdminProfile() {
   const { user, logout } = useAuth();
@@ -23,8 +23,10 @@ export default function AdminProfile() {
   const [passwordMsg, setPasswordMsg] = useState<string | null>(null);
   const [roleSwitching, setRoleSwitching] = useState(false);
   const [roleMsg, setRoleMsg] = useState<string | null>(null);
+  const [previewing, setPreviewing] = useState(false);
 
   useEffect(() => {
+    setPreviewing(isRolePreview());
     loadProfile();
   }, []);
 
@@ -34,7 +36,9 @@ export default function AdminProfile() {
       initStore();
       const cached = getOne('adminProfile', 'current');
       const data: UserProfile = cached || { id: 'current', email: user?.email, role: user?.role, fullName: user?.name };
-      setProfile(data);
+      // Ghi đè vai trò hiển thị bằng vai trò trong phiên đăng nhập (đọc từ token,
+      // không phải vai trò xem trước) để nhãn "Role trong phiên đăng nhập" luôn đúng.
+      setProfile({ ...data, role: getSessionRole() ?? data.role });
       setFullName(data.fullName || user?.email?.split('@')[0] || '');
     } catch {
       setProfile(null);
@@ -50,13 +54,14 @@ export default function AdminProfile() {
     try {
       const record = update('adminProfile', 'current', { fullName }) as UserProfile | null;
       if (record) {
-        setProfile(record);
-        setSaveMsg('Profile updated successfully.');
+        // Giữ vai trò phiên đăng nhập, không lấy vai trò xem trước từ store.
+        setProfile({ ...record, role: getSessionRole() ?? record.role });
+        setSaveMsg('Đã lưu họ tên.');
         setSaveMsgType('success');
       }
     } catch (err: any) {
       setProfile({ ...profile, fullName });
-      setSaveMsg('Profile saved locally. API server unavailable.');
+      setSaveMsg('Đã lưu họ tên trên thiết bị này. Máy chủ chưa phản hồi.');
       setSaveMsgType('danger');
     } finally {
       setSaving(false);
@@ -101,16 +106,29 @@ export default function AdminProfile() {
       const ok = await switchRole(newRole);
       if (ok) {
         const currentRole = ROLES[newRole] || newRole.replace(/_/g, ' ');
-        setRoleMsg(`Role switched to ${currentRole}. Page will refresh to apply new permissions.`);
+        setPreviewing(true);
+        setRoleMsg(`Đang xem trước giao diện với vai trò ${currentRole}. Quyền thật do máy chủ quyết định. Trang sẽ tải lại để áp dụng giao diện.`);
         setTimeout(() => window.location.reload(), 1500);
       } else {
-        setRoleMsg('Role switch failed. See console for details.');
+        setRoleMsg('Không đổi được vai trò xem trước.');
       }
     } catch {
-      setRoleMsg('Role switch failed.');
+      setRoleMsg('Không đổi được vai trò xem trước.');
     } finally {
       setRoleSwitching(false);
     }
+  };
+
+  const handleClearPreview = () => {
+    const ok = clearRolePreview();
+    // Đọc lại cờ thật thay vì đoán, phòng trường hợp localStorage bị chặn.
+    setPreviewing(isRolePreview());
+    setRoleMsg(
+      ok
+        ? 'Đã thoát chế độ xem trước. Vai trò hiển thị đã trở về vai trò trong phiên đăng nhập. Trang sẽ tải lại.'
+        : 'Không có chế độ xem trước nào đang bật.',
+    );
+    if (ok) setTimeout(() => window.location.reload(), 1200);
   };
 
   const displayRole = user?.role || profile?.role || 'SUPER_ADMIN';
@@ -130,8 +148,22 @@ export default function AdminProfile() {
         }
       />
 
-      {/* Role-switch quick bar */}
-      <EditorialSection eyebrow="Access" title="Role switch">
+      {/* Role-preview quick bar — chỉ đổi giao diện, không đổi quyền */}
+      <EditorialSection eyebrow="Access" title="Xem trước giao diện theo vai trò">
+        <p className="mb-3 max-w-2xl text-[12px] leading-5 text-ink-soft">
+          Chế độ xem trước giao diện — không thay đổi quyền thật. Các nút dưới đây chỉ đổi vai trò
+          hiển thị để kiểm tra bố cục; quyền truy cập thật vẫn do máy chủ quyết định theo token đăng nhập.
+        </p>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-md border-l-2 border-warning bg-surface px-3 py-2 text-[12px] text-ink-soft">
+          <StatusLabel tone={previewing ? 'warning' : 'neutral'}>
+            {previewing
+              ? 'Đang bật chế độ xem trước giao diện. Vai trò hiển thị không phải quyền thật.'
+              : 'Chế độ xem trước đang tắt. Vai trò hiển thị là vai trò trong phiên đăng nhập.'}
+          </StatusLabel>
+          <Button variant="outline" size="sm" onClick={handleClearPreview} disabled={!previewing}>
+            Thoát xem trước
+          </Button>
+        </div>
         <div className="flex flex-wrap gap-2">
           {Object.entries(ROLES).map(([value, label]) => (
             <Button
@@ -141,14 +173,12 @@ export default function AdminProfile() {
               onClick={() => handleSwitchRole(value)}
               disabled={roleSwitching || value === displayRole}
             >
-              {value === displayRole ? `Current: ${label}` : label}
+              {value === displayRole ? `Đang xem: ${label}` : `Xem với ${label}`}
             </Button>
           ))}
         </div>
         {roleMsg && (
-          <p className="mt-3 text-[12px] text-ink-soft">
-            <span className="mr-2">{roleMsg}</span>
-          </p>
+          <p className="mt-3 text-[12px] text-ink-soft">{roleMsg}</p>
         )}
       </EditorialSection>
 
@@ -167,7 +197,7 @@ export default function AdminProfile() {
                   </p>
                 </div>
                 <div>
-                  <label htmlFor="profile-role" className="text-[11px] font-medium text-ink-soft">Role</label>
+                  <label htmlFor="profile-role" className="text-[11px] font-medium text-ink-soft">Role trong phiên đăng nhập</label>
                   <p className="mt-1 h-9 rounded-md border border-line bg-surface-alt px-3 text-[13px] text-ink">
                     {String(profile.role || 'SUPER_ADMIN').replace(/_/g, ' ')}
                   </p>

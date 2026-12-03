@@ -3,6 +3,9 @@ use domain::Permission;
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
+/// Tài chính — KHUNG CHỜ PORT. Mọi path (COD, bank-transactions, expenses,
+/// invoices) dùng chung một cổng quyền `cod:read` rồi trả 501, chưa tách quyền
+/// theo từng nhóm; logic thật ở `backend/core-api`.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/finance/cod-remittances", any(guard))

@@ -11,9 +11,14 @@ use serde::Deserialize;
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-/// AI agent endpoints. Every route returns synthesised (deterministic mock)
-/// data until the tenant data is wired to a real model service. None of them
-/// returns `501`; the permission check runs before the data is generated.
+/// AI agent endpoints — DỮ LIỆU TỔNG HỢP TẤT ĐỊNH, KHÔNG PHẢI MODEL.
+///
+/// Mọi response ở đây được sinh bằng RNG tất định (SplitMix64 seed theo tham
+/// số request). Không có model ML, không gọi dịch vụ ngoài, không đọc dữ liệu
+/// tenant. Số liệu chỉ để UI có hình dạng hợp lệ trong lúc chuyển đổi.
+///
+/// Không route nào trả 501; kiểm tra quyền chạy trước khi sinh dữ liệu.
+/// Danh sách route synthetic được khai báo ở `routes/meta.rs`.
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -163,7 +168,7 @@ fn validate_semantic(status: &str) -> Result<(), ApiError> {
 }
 
 // ---------------------------------------------------------------------------
-// Route optimisation agent (`POST /logistics/trips/optimize`).
+// Tối ưu tuyến (tổng hợp) — `POST /logistics/trips/optimize`.
 // ---------------------------------------------------------------------------
 
 /// The per-trip endpoint exposes both `/logistics/trips/:id/optimize` (the
@@ -215,7 +220,7 @@ async fn build_optimization(
         "60 đường số 1, Thủ Đức",
     ];
 
-    // The agent re-orders the stops of the trip and recomputes the distance.
+    // Tổng hợp: đảo thứ tự điểm giao và tính lại quãng đường theo seed.
     let stops = (1..=5)
         .map(|sequence| {
             base.next();
@@ -262,7 +267,7 @@ fn roulette(base: &mut Rng) -> chrono::DateTime<chrono::Utc> {
 }
 
 // ---------------------------------------------------------------------------
-// Driver ranking agent (`GET /logistics/drivers/ranking`).
+// Xếp hạng tài xế (tổng hợp) — `GET /logistics/drivers/ranking`.
 // ---------------------------------------------------------------------------
 
 async fn driver_ranking(
@@ -323,7 +328,7 @@ async fn driver_ranking(
 }
 
 // ---------------------------------------------------------------------------
-// Demand forecasting agent (`POST /forecast`).
+// Dự báo nhu cầu (tổng hợp) — `POST /forecast`.
 // ---------------------------------------------------------------------------
 
 async fn demand_forecast(
@@ -373,7 +378,7 @@ async fn demand_forecast(
 }
 
 // ---------------------------------------------------------------------------
-// Vehicle fuel prediction agent (`GET /logistics/vehicles/fuel/predict`).
+// Dự báo nhiên liệu (tổng hợp) — `GET /logistics/vehicles/fuel/predict`.
 // ---------------------------------------------------------------------------
 
 async fn fuel_predict(
@@ -420,7 +425,7 @@ async fn fuel_predict(
 }
 
 // ---------------------------------------------------------------------------
-// Customer credit scoring agent (`GET /api/v1/customers/scoring`).
+// Điểm tín dụng khách hàng (tổng hợp) — `GET /api/v1/customers/scoring`.
 // ---------------------------------------------------------------------------
 
 async fn customer_scoring(
@@ -494,7 +499,7 @@ async fn customer_scoring(
 }
 
 // ---------------------------------------------------------------------------
-// Anomaly detection agent (`GET /api/v1/anomalies`).
+// Phát hiện bất thường (tổng hợp) — `GET /api/v1/anomalies`.
 // ---------------------------------------------------------------------------
 
 async fn anomalies(
@@ -565,7 +570,7 @@ async fn anomalies(
 }
 
 // ---------------------------------------------------------------------------
-// Decision support agent (`POST /api/v1/ai-insights/decide`).
+// Hỗ trợ quyết định (tổng hợp) — `POST /api/v1/ai-insights/decide`.
 // ---------------------------------------------------------------------------
 
 async fn ai_insights_decide(
@@ -587,7 +592,7 @@ async fn ai_insights_decide(
 }
 
 // ---------------------------------------------------------------------------
-// Decision support agent, route form exposed to the admin module:
+// Hỗ trợ quyết định, dạng route cho module admin:
 // `POST /api/v1/admin/ai-insights/:id/decision`.
 // ---------------------------------------------------------------------------
 

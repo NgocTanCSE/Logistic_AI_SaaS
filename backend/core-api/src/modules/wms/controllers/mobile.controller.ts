@@ -66,7 +66,7 @@ export class MobileController {
                 UPDATE inventory
                 SET quantity_on_hand = quantity_on_hand - 1,
                     version = version + 1
-                WHERE id = ${inv.id}::uuid
+                WHERE id = ${inv.id}
                   AND version = ${inv.version}
               `;
 

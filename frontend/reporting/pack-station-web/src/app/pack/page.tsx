@@ -5,7 +5,6 @@ import { useAuth } from '@/lib/auth-context';
 import { data } from '@/lib/data';
 import { useSerialPort } from '@/hooks/useSerialPort';
 import type {
-  AiPredictionResult,
   MatchResult,
   PackOrder,
   PackSession,
@@ -34,10 +33,6 @@ import {
   stationStatusLabel,
   stationStatusTone,
 } from '@/lib/labels';
-
-import * as tf from '@tensorflow/tfjs';
-import * as mobilenet from '@tensorflow-models/mobilenet';
-import '@tensorflow/tfjs-backend-wasm';
 
 /** Kích thước video mục tiêu cho camera sau (nếu có). */
 const VIDEO_SIZE = { width: 640, height: 480 };
@@ -78,20 +73,19 @@ export default function PackPage() {
   const [correctionOpen, setCorrectionOpen] = useState(false);
   const [correctionReason, setCorrectionReason] = useState('');
 
-  // --- Camera / AI ---
+  // --- Camera (xem trực tiếp) ---
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [model, setModel] = useState<unknown | null>(null);
-  const [modelError, setModelError] = useState<string | null>(null);
-  const [prediction, setPrediction] = useState<AiPredictionResult | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
 
-  // --- Web Serial barcode scanner ---
+  // --- Web Serial: máy quét mã vạch / cân điện tử ---
   const {
     isConnected: serialConnected,
     data: serialData,
+    weightGrams,
     error: serialError,
     connect: connectSerial,
+    disconnect: disconnectSerial,
   } = useSerialPort();
-  const [serialMessage, setSerialMessage] = useState<string | null>(null);
 
   const scannedSkuInput = useRef<HTMLInputElement>(null);
 
@@ -114,7 +108,7 @@ export default function PackPage() {
   /** Bắt camera; nếu camera bị chặn -> chế độ nhập mã thủ công. */
   const startVideo = useCallback(async () => {
     if (!navigator.mediaDevices) {
-      setModelError('Trình duyệt không hỗ trợ camera. Chỉ sử dụng được chế độ nhập mã thủ công.');
+      setCameraError('Trình duyệt không hỗ trợ camera. Chỉ sử dụng được chế độ nhập mã thủ công.');
       return;
     }
     try {
@@ -123,30 +117,21 @@ export default function PackPage() {
       });
       if (videoRef.current) videoRef.current.srcObject = stream;
     } catch (err: any) {
-      setModelError(`Không mở được camera: ${err?.message || 'thiết bị bị chặn hoặc không có.'}`);
+      setCameraError(`Không mở được camera: ${err?.message || 'thiết bị bị chặn hoặc không có.'}`);
     }
   }, []);
 
-  /** Load MobileNet + camera; nếu backend không sẵn sàng -> scan-only mode. */
+  /** Mở camera khi vào trang; chỉ xem trực tiếp, không nhận diện hình ảnh. */
   useEffect(() => {
     let cancelled = false;
 
-    const loadModel = async () => {
-      try {
-        await tf.ready();
-        const loadedModel = await mobilenet.load();
-        if (cancelled) return;
-        setModel(loadedModel);
-        await startVideo();
-      } catch (err: any) {
-        if (cancelled) return;
-        setModelError(
-          `Không tải được model AI: ${err?.message || 'Mạng chặn hoặc WebGL/backend không khả dụng'}. Chế độ quét mã vẫn hoạt động bình thường.`,
-        );
-      }
+    const boot = async () => {
+      await startVideo();
+      // Rời trang trong lúc xin quyền camera: tắt ngay stream vừa mở.
+      if (cancelled) stopVideo();
     };
 
-    loadModel();
+    void boot();
 
     return () => {
       cancelled = true;
@@ -154,20 +139,19 @@ export default function PackPage() {
     };
   }, [startVideo, stopVideo]);
 
-  /** Dữ liệu Serial -> điền mã quét (barcode laser). */
+  /** Dữ liệu Serial -> điền mã quét (máy quét laser). Lấy khung cuối cùng và
+   *  bỏ qua khung có đơn vị khối lượng (đó là dữ liệu của cân điện tử). */
   useEffect(() => {
-    if (!serialConnected && !serialData) return;
-    if (serialError) {
-      setSerialMessage(`Serial không hoạt động: ${serialError}`);
-      return;
-    }
-    const cleaned = serialData?.replace(/[\r\n]/g, '').trim();
-    if (cleaned && cleaned.length > 3) {
-      setPrediction((prev) => prev ?? { sku: cleaned, confidence: 100, candidates: [] });
-      if (scannedSkuInput.current) scannedSkuInput.current.value = cleaned;
-      setSerialMessage(null);
-    }
-  }, [serialConnected, serialData, serialError]);
+    if (!serialConnected) return;
+
+    const lastLine = serialData
+      .split(/[\r\n]+/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 3 && !/(kg|g)\s*$/i.test(line))
+      .pop();
+    if (!lastLine) return;
+    if (scannedSkuInput.current) scannedSkuInput.current.value = lastLine;
+  }, [serialConnected, serialData]);
 
   /** Lấy hàng chờ đóng + phiên đang mở + danh sách trạm. */
   useEffect(() => {
@@ -230,7 +214,6 @@ export default function PackPage() {
     setScanResult(null);
     setScanError(null);
     setScannedSku(null);
-    setPrediction(null);
     if (scannedSkuInput.current) scannedSkuInput.current.value = '';
   }, []);
 
@@ -242,18 +225,10 @@ export default function PackPage() {
       setScanResult(null);
       setScanError(null);
       setScannedSku(null);
-      setPrediction(null);
       if (scannedSkuInput.current) scannedSkuInput.current.value = '';
       setOrders((prev) => [order, ...prev.filter((row) => row.id !== order.id)]);
     }
   }, [user, data]);
-
-  /** Xác nhận dự đoán AI: đưa SKU vào ô quét. */
-  const confirmPrediction = useCallback(() => {
-    if (!prediction?.sku) return;
-    if (scannedSkuInput.current) scannedSkuInput.current.value = prediction.sku;
-    setScannedSku(prediction.sku);
-  }, [prediction]);
 
   /** Lấy lại hàng chờ đóng gần nhất. */
   const refreshQueue = useCallback(async () => {
@@ -279,7 +254,7 @@ export default function PackPage() {
     setScannedSku(sku);
 
     try {
-      const input: ScanInput = { packCode, scannedSku: sku, confidence: prediction?.confidence };
+      const input: ScanInput = { packCode, scannedSku: sku };
       const result = await data.orders.scan(input);
       setScanResult(result);
       if (result.result === 'MATCH') {
@@ -293,7 +268,7 @@ export default function PackPage() {
     } finally {
       setScanning(false);
     }
-  }, [selectedOrder, packCode, data, prediction, showToast]);
+  }, [selectedOrder, packCode, data, showToast]);
 
   /** Đóng kiện: order.status phải là IN_PROGRESS và scanResult MATCH. */
   const handleSeal = useCallback(async () => {
@@ -312,7 +287,6 @@ export default function PackPage() {
       setScanResult(null);
       setScanError(null);
       setScannedSku(null);
-      setPrediction(null);
       await refreshQueue();
     } catch (err: any) {
       setScanError(err?.message ?? 'Không thể đóng gói đơn hàng.');
@@ -387,7 +361,7 @@ export default function PackPage() {
           </>
         }
         title="Trạm đóng gói"
-        description="Chọn đơn, xác nhận mã sản phẩm (AI/quét mã) rồi đóng kiện. Mỗi lượt quét ghi vào phiên làm việc."
+        description="Chọn đơn, xác nhận mã sản phẩm bằng máy quét mã vạch rồi đóng kiện. Mỗi lượt quét ghi vào phiên làm việc."
         meta={
           <>
             <p>{user?.fullName ? `Nhân viên: ${user.fullName}` : 'Thiết bị: pack-station-web'}</p>
@@ -397,19 +371,14 @@ export default function PackPage() {
           </>
         }
         actions={
-          <div className="flex items-center gap-2">
-            {serialError ? (
-              <StatusLabel tone="danger">{serialError}</StatusLabel>
-            ) : null}
-            <Button
-              variant={serialConnected ? 'secondary' : 'primary'}
-              onClick={connectSerial}
-              size="sm"
-              disabled={scanning}
-            >
-              {serialConnected ? 'Đã kết nối máy quét' : 'Kết nối máy quét'}
-            </Button>
-          </div>
+          <Button
+            variant={serialConnected ? 'secondary' : 'primary'}
+            onClick={serialConnected ? disconnectSerial : connectSerial}
+            size="sm"
+            disabled={scanning}
+          >
+            {serialConnected ? 'Ngắt kết nối máy quét' : 'Kết nối máy quét'}
+          </Button>
         }
       />
 
@@ -443,14 +412,14 @@ export default function PackPage() {
       )}
 
       <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
-        {/* Cột trái: camera / AI + đơn hàng chờ */}
+        {/* Cột trái: camera xem trực tiếp + đơn hàng chờ */}
         <section className="space-y-4">
-          <EditorialSection eyebrow="Camera / AI" title="Nhận diện sản phẩm">
-            {modelError ? (
-              <EmptyNote>{modelError}</EmptyNote>
-            ) : (
-              <div className="space-y-3">
-                <div className="relative overflow-hidden rounded-lg border border-line">
+          <EditorialSection eyebrow="Camera & cân" title="Camera (xem trực tiếp)">
+            <div className="space-y-3">
+              {cameraError ? (
+                <EmptyNote>{cameraError}</EmptyNote>
+              ) : (
+                <div className="overflow-hidden rounded-lg border border-line">
                   <video
                     ref={videoRef}
                     autoPlay
@@ -458,62 +427,48 @@ export default function PackPage() {
                     muted
                     className="h-56 w-full object-cover bg-canvas"
                   />
-                  {!model && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-canvas/80">
-                      <EmptyNote>Đang tải camera và mô hình AI...</EmptyNote>
-                    </div>
-                  )}
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-surface p-3">
-                  <div className="flex items-center gap-3">
-                    <StatusLabel tone={model && videoRef.current ? 'success' : 'warning'}>
-                      {model && videoRef.current ? 'Camera sẵn sàng' : 'Camera đang mở'}
-                    </StatusLabel>
-                    {prediction ? (
-                      <span className="text-[12px] text-ink-soft">
-                        Dự đoán: <span className="font-mono">{prediction.sku}</span> ({prediction.confidence}%)
-                      </span>
-                    ) : (
-                      <span className="text-[12px] text-ink-soft">Dự đoán: Đợi dự đoán</span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {prediction ? (
-                      <Button variant="primary" size="sm" onClick={confirmPrediction}>
-                        Xác nhận dự đoán
-                      </Button>
-                    ) : null}
-                    {!serialConnected && (
-                      <Button variant="outline" size="sm" onClick={connectSerial}>
-                        Kết nối máy quét
-                      </Button>
-                    )}
-                  </div>
-                </div>
-                {prediction ? (
-                  <div className="rounded-md border border-line bg-surface p-3">
-                    <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-faint">Dự đoán AI</p>
-                    <div className="mt-1 flex items-center gap-2">
-                      <p className="text-[22px] font-semibold text-ink">{prediction.sku}</p>
-                      <StatusLabel tone={prediction.confidence > 60 ? 'success' : 'warning'}>
-                        {prediction.confidence}%
-                      </StatusLabel>
-                    </div>
-                    {prediction.candidates.length > 0 ? (
-                      <ul className="mt-2 flex flex-wrap gap-2 text-[12px] text-ink-soft">
-                        {prediction.candidates
-                          .filter((c) => c.confidence > 0.01)
-                          .map((candidate, index) => (
-                            <li key={`${candidate.sku}-${index}`} className="rounded-md border border-line px-2 py-1">
-                              {candidate.sku} ({Math.round(candidate.confidence * 100)}%)
-                            </li>
-                          ))}
-                      </ul>
-                    ) : null}
-                  </div>
-                ) : null}
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-surface p-3">
+                <span className="text-[12px] text-ink-soft">
+                  Camera chỉ để đối chiếu bằng mắt, không nhận diện tự động.
+                </span>
+                <Button
+                  variant={serialConnected ? 'secondary' : 'outline'}
+                  size="sm"
+                  onClick={serialConnected ? disconnectSerial : connectSerial}
+                  disabled={scanning}
+                >
+                  {serialConnected ? 'Ngắt máy quét' : 'Kết nối máy quét'}
+                </Button>
               </div>
-            )}
+
+              <div className="rounded-md border border-line bg-surface p-3">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-faint">
+                  Cân điện tử
+                </p>
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[22px] font-semibold tabular-nums text-ink">
+                    {weightGrams !== null ? `${weightGrams.toLocaleString('vi-VN')} g` : 'Chưa có dữ liệu'}
+                  </p>
+                  <StatusLabel tone={serialError ? 'danger' : serialConnected ? 'success' : 'warning'}>
+                    {serialError
+                      ? 'Lỗi cổng serial'
+                      : serialConnected
+                        ? 'Đang đọc cổng serial'
+                        : 'Chưa kết nối'}
+                  </StatusLabel>
+                </div>
+                {serialError ? (
+                  <p className="mt-1 text-[11px] text-danger">{serialError}</p>
+                ) : null}
+                <p className="mt-1 text-[11px] text-ink-faint">
+                  Dữ liệu thô gần nhất:{' '}
+                  <span className="font-mono">{serialData ? serialData.replace(/[\r\n]+/g, ' ').slice(-40) : '—'}</span>
+                </p>
+              </div>
+            </div>
           </EditorialSection>
 
           {scanResult ? (

@@ -1,120 +1,114 @@
----
-title: SmartLogi AI SaaS
-emoji: 🚛
-colorFrom: blue
-colorTo: green
-sdk: docker
-pinned: false
----
+# SmartLogi AI SaaS — tài liệu kỹ thuật
 
-# 🚛 SmartLogi AI SaaS - Logistics Platform
-
-Hệ thống quản lý Logistics tích hợp Trí tuệ nhân tạo (AI) đa nền tảng, hỗ trợ Multi-tenancy, Quản lý kho (WMS), Điều phối vận tải (TMS) và Tự động hóa trạm đóng gói.
+SmartLogi là nền tảng quản lý kho (WMS) và điều vận (TMS) nhiều khách thuê, viết
+bằng TypeScript (NestJS + Next.js), Go và Rust. Tài liệu này mô tả **đúng trạng
+thái mã nguồn hiện tại**, không mô tả kiến trúc dự kiến.
 
 ---
 
-## 🚀 Tính năng nổi bật (Elite Standard)
+## 1. Kiến trúc thật
 
-1.  **Core System**: Kiến trúc Microservices (NestJS, Go, Python) chạy qua Kong Gateway. Hỗ trợ tách biệt Schema dữ liệu cho từng khách hàng (Multi-tenancy).
-2.  **WMS Engine**: 
-    *   Thuật toán cấp phát hàng hóa thông minh (FIFO, FEFO, LIFO).
-    *   Tích hợp phần cứng: Đọc cân điện tử (Web Serial API) và PDA Laser Scanner.
-3.  **Logistics & Maps**:
-    *   Geocoding địa chỉ khách hàng chính xác 100% (OSM).
-    *   Dispatch Tower: Bản đồ Leaflet tương tác, hiển thị lộ trình thực tế.
-4.  **AI Services (SAI Core)**:
-    *   **VRP Solver**: Tối ưu lộ trình đa xe sử dụng Google OR-Tools.
-    *   **Self-Learning**: Vòng lặp phản hồi (Feedback Loop) cho phép con người đánh giá và máy tự học lại.
-5.  **Robustness**: 
-    *   Optimistic Locking (chống ghi đè dữ liệu).
-    *   Offline Sync cho ứng dụng tài xế.
-    *   Bảo mật phân quyền đến từng nút bấm (Granular RBAC).
-
----
-
-## 🛠 Yêu cầu hệ thống
-
-*   **Docker & Docker Compose** (Khuyến nghị)
-*   **Node.js v20+** & **pnpm**
-*   **Python 3.10+** (cho AI Service)
-*   **Go 1.21+** (cho GPS Ingestion & Webhook)
-
----
-
-## 📦 Hướng dẫn cài đặt nhanh
-
-### 1. Khởi chạy Infrastructure
-Sử dụng Docker Compose để dựng Database, Redis, Kafka và Kong Gateway:
-
-```bash
-docker-compose up -d
+```
+4 portal Next.js + 1 app Expo
+        │
+        ▼
+api/api-gateway (NestJS, :3000)  ← auth ở edge, rate limit, proxy
+        │
+        ├── backend/core-api (NestJS modular monolith, :8081, prefix /api/v1)
+        │      modules: iam, wms, orders, logistics, customer, notification
+        ├── backend/gps-ingestion-service (Go, UDP :8091 + HTTP :8090)
+        ├── backend/webhook-service (Go, :8092)
+        └── workers/ai-worker (Cloudflare Worker: VRP heuristic + gọi LLM)
 ```
 
-### 2. Cài đặt Dependencies (Mono-repo)
-Tại thư mục gốc, chạy lệnh pnpm để cài đặt cho toàn bộ workspace:
+- **core-api** là một ứng dụng NestJS duy nhất (không phải microservice). Toàn bộ
+  route nghiệp vụ nằm dưới `/api/v1/*`.
+- **api-gateway** là NestJS proxy, không phải Kong/APISIX/Envoy. Bảng định tuyến
+  `ROUTE_RULES` khớp longest-prefix trên ranh giới segment; nó phủ mọi prefix
+  `@Controller` của core-api, kể cả 2 prefix RMA khai báo bằng `@Controller()` rỗng
+  (`/api/v1/return-requests`, `/api/v1/return-reasons`).
+- **gps-ingestion-service** (Go) chỉ phụ thuộc `pgx` và PostgreSQL/PostGIS. Không
+  dùng Redis, không dùng Kafka; nhận bản tin UDP rồi ghi vào DB.
+- **webhook-service** (Go) phát webhook ra hệ thống ngoài (có dùng Redis cho
+  retry/queue).
+- **ai-worker** là Cloudflare Worker (Hono). Giải VRP bằng heuristic JS và gọi
+  model qua Workers AI; nếu không có `AI` binding/key thì thử OpenAI, cuối cùng trả
+  kết quả fallback tất định.
+- **backend/rust-api** là workspace axum đang được port dần. Phần lớn handler
+  hiện trả `501 not_implemented`.
+- **Không có** Kong, OR-Tools, OSRM hay service Python trong repo. Gateway là
+  NestJS; VRP là heuristic JS.
+
+---
+
+## 2. Trạng thái thật
+
+### Chạy được (đã có mã nguồn hoạt động)
+
+| Hạng mục | Ghi chú |
+|---|---|
+| core-api | Auth, tenant, WMS (bin/task/wave/inventory/cycle-count), orders, logistics (trip/vehicle/driver/geofence/COD/finance), customer, notification |
+| RLS theo tenant | `SET LOCAL search_path` + GUC `app.tenant_id`; role `smartlogi_app` là NOSUPERUSER/NOBYPASSRLS |
+| Outbox | `OutboxEvent` + dispatcher trong core-api, migration `20240617000000_outbox_events` |
+| Optimistic lock | Tăng `version` khi trừ allocation tồn kho (waves.service) |
+| Gateway | Proxy theo longest-prefix (ranh giới segment), verify JWT ở edge, rate limit (Redis, fallback in-memory), circuit breaker. Bảng route phủ hết prefix `@Controller` của core-api |
+| Mock layer portal | tenant/customer/pack-station có `src/lib/mock/` (seed, ghi, reset, giả lập lỗi); admin dùng `local-store.ts` |
+| gps-ingestion / webhook | Go, có Dockerfile riêng trong repo; chưa có e2e với hệ thống ngoài |
+
+### Mock hoặc một phần
+
+| Hạng mục | Thực tế |
+|---|---|
+| Dữ liệu 4 portal | tenant/customer/pack-station mặc định `NEXT_PUBLIC_DATA_SOURCE=mock`; admin portal luôn dùng `local-store.ts`. Biến được nhúng lúc build |
+| VRP | Heuristic nearest-neighbour + capacity insertion + 2-opt, khoảng cách haversine × 1.41, không có time window; capacity tính theo `demand` (mặc định 0 nếu không truyền), không phải kg/m³ |
+| Dự báo / AI | Gọi LLM qua Workers AI (`AI` binding); nếu không có thì thử OpenAI (`OPENAI_API_KEY`), cuối cùng là hàm tất định. Không có model ML huấn luyện |
+| Email / SMS / push | Provider mặc định `console` — chỉ log, không gửi thật |
+| Geocoding | `GeocodingService` gọi Nominatim (OpenStreetMap) trước, rồi Google Geocoding nếu có `GOOGLE_GEOCODING_API_KEY`; kết quả phụ thuộc mạng ngoài, không có service nội bộ, không có ma trận đường thật |
+
+### Chưa có / trả 501
+
+| Hạng mục | Thực tế |
+|---|---|
+| rust-api | Hầu hết route trả `501 not_implemented`; đang port từng phần |
+| VRP nâng cao | Chưa có ràng buộc khung giờ, tải trọng thực tế (kg/m³), ma trận đường đi thật |
+| Đóng gói (pack station) | Core-api chỉ có `GET/POST /api/v1/inventory/ops/pack-log`; `/api/v1/packing-sessions*` (alias `/wms/*`) chưa có nên luồng đầy đủ chỉ chạy ở mock |
+
+---
+
+## 3. Chạy bằng Docker Compose
+
+Cần file `.env` (copy từ `.env.example`) với tối thiểu `POSTGRES_PASSWORD` và
+`JWT_SECRET`. Seed **không** tự chạy (`SEED_ON_START=false`): đặt `SEED_ON_START=true`
+và cấp `SEED_SUPER_ADMIN_PASSWORD` / `SEED_TENANT_PASSWORD` nếu muốn có dữ liệu mẫu.
+Seed không còn mật khẩu hardcode.
+
+Địa chỉ service nội bộ: gateway đọc `CORE_API_URL` (mặc định `http://core-api:8081`),
+core-api và 2 service Go dùng chung `POSTGRES_*`/`APP_DB_USER`.
 
 ```bash
-pnpm install
+cp .env.example .env   # điền POSTGRES_PASSWORD, JWT_SECRET
+docker compose up -d --build
 ```
 
-### 3. Cấu hình Biến môi trường (Environment Variables)
-Copy file `.env.example` thành `.env` trong các thư mục sau và cập nhật thông số:
-*   `services/iam-service/.env`
-*   `services/logistics-service/.env`
-*   `apps/admin-portal/.env.local`
-*   `apps/tenant-portal/.env.local`
-
-### 4. Khởi chạy toàn bộ hệ thống
-Dùng lệnh song song của pnpm để chạy các service và frontend:
-
-```bash
-pnpm dev
-```
+Cổng: gateway `3000`, admin `4001`, tenant `4002`, customer `4003`,
+pack-station `4004`, proxy gộp `8080`. Proxy này định tuyến theo host
+(`admin.localhost:8080`, `tenant.localhost:8080`, ...), không theo path.
 
 ---
 
-## 📁 Cấu trúc thư mục (Project Structure)
+## 4. Chế độ dữ liệu
 
-*   `apps/`: Các ứng dụng Frontend (Next.js).
-    *   `admin-portal`: Dành cho chủ nền tảng SaaS.
-    *   `tenant-portal`: Dành cho khách hàng (Quản lý kho & Vận tải).
-*   `services/`: Các Microservices Backend.
-    *   `iam-service`: Xác thực, phân quyền (NestJS).
-    *   `inventory-service`: Quản lý kho, tồn kho (NestJS).
-    *   `logistics-service`: Điều phối, tài chính (NestJS).
-    *   `ai-service`: Lõi xử lý AI (Python/FastAPI).
-    *   `gps-ingestion-service`: Nhận dữ liệu tọa độ (Golang).
-*   `packages/`: Các thư viện dùng chung (Logic, UI, Types).
-    *   `wms-engine`: Lõi thuật toán kho.
-    *   `map-components`: Thư viện bản đồ tương tác.
-    *   `shared-types`: Định nghĩa Role/Permission toàn hệ thống.
+`NEXT_PUBLIC_DATA_SOURCE` nhận `mock` (mặc định) hoặc `api`.
+
+Vì Next.js nhúng biến `NEXT_PUBLIC_*` vào bundle **lúc build**, đổi chế độ phải
+build lại image (đặt trong `build.args` của `docker-compose.yml`); đặt biến ở
+`environment:` runtime không có tác dụng với trình duyệt.
 
 ---
 
-## 🛡 Bảo mật & Phân quyền (RBAC)
+## 5. Kiểm thử
 
-Hệ thống sử dụng cơ chế bảo mật 2 lớp:
-1.  **Backend Guard**: Kiểm tra JWT và Permission tại mọi Endpoint.
-2.  **Frontend Can Component**: 
-    ```tsx
-    <Can permission="inventory:adjust">
-       <Button>Chốt đơn & Đóng gói</Button>
-    </Can>
-    ```
-
----
-
-## 🧪 Kiểm thử (Testing)
-
-Chạy Unit Test cho logic kho:
-```bash
-cd packages/wms-engine
-pnpm test
-```
-
----
-
-## 📝 Liên hệ & Hỗ trợ
-Dự án được xây dựng theo tiêu chuẩn **SmartGen AI 2026**. Để được hỗ trợ kỹ thuật, vui lòng liên hệ đội ngũ quản trị hệ thống.
-
-**SmartLogi - Hậu cần thông minh, vận hành tối ưu.**
+Số test hiện có rất ít: `packages/wms-engine/src/index.spec.ts`,
+`api/api-gateway/src/**/*.spec.ts`, `workers/ai-worker/tests/*.test.ts`. Không có
+số liệu coverage. Mọi thay đổi UI/route hiện được kiểm tra tĩnh (đọc import,
+kiểu, đường dẫn) chứ không có e2e.

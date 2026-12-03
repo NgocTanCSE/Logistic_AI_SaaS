@@ -1,4 +1,4 @@
-﻿import { Controller, Get, Query, UseGuards, UseInterceptors, InternalServerErrorException } from "@nestjs/common"
+﻿import { Controller, Get, UseGuards, UseInterceptors, InternalServerErrorException } from "@nestjs/common"
 import { CacheInterceptor, CacheKey } from "@nestjs/cache-manager"
 import { PrismaService } from "../../../core/prisma/prisma.service"
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard"
@@ -80,43 +80,50 @@ export class AdminDashboardController {
   @CacheKey('admin_dashboard_logistics')
   async logistics() {
     try {
-      const db = this.prisma.getTenantDb();
       const startOfDay = new Date();
       startOfDay.setHours(0, 0, 0, 0);
 
-      const activeStatuses = ["IN_TRANSIT", "OUT_FOR_DELIVERY", "PICKUP"];
+      const activeStatuses = ["IN_TRANSIT", "OUT_FOR_DELIVERY", "PENDING_PICKUP"];
 
-      const [
-        totalOrders,
-        activeShipments,
-        inTransit,
-        deliveredToday,
-        delayedShipments,
-        activeVehicles,
-        activeDrivers,
-        inventoryAlerts,
-      ] = await Promise.all([
-        db.order.count(),
-        db.order.count({ where: { status: { in: activeStatuses } } }),
-        db.order.count({ where: { status: "IN_TRANSIT" } }),
-        db.order.count({
-          where: { status: "DELIVERED", updatedAt: { gte: startOfDay } },
-        }),
-        db.trip.count({ where: { status: "DELAYED" } }),
-        db.vehicle.count({ where: { status: "ACTIVE" } }),
-        db.driver.count({ where: { status: "ACTIVE" } }),
-        db.inventory.count({ where: { quantityOnHand: { lt: 10 } } }),
-      ]);
+      // Super admin không có tenant context ⇒ getTenantDb() fail-closed. Đọc
+      // số liệu vận hành xuyên tenant phải mở platform path tường minh.
+      const counts = await this.prisma.runAsPlatform(async (db) => {
+        const [
+          totalOrders,
+          activeShipments,
+          inTransit,
+          deliveredToday,
+          delayedShipments,
+          activeVehicles,
+          activeDrivers,
+          inventoryAlerts,
+        ] = await Promise.all([
+          db.order.count(),
+          db.order.count({ where: { status: { in: activeStatuses } } }),
+          db.order.count({ where: { status: { in: ["IN_TRANSIT", "OUT_FOR_DELIVERY"] } } }),
+          db.order.count({
+            where: { status: "DELIVERED", updatedAt: { gte: startOfDay } },
+          }),
+          db.trip.count({ where: { status: "CANCELLED" } }),
+          db.vehicle.count({ where: { status: { in: ["AVAILABLE", "IN_USE"] } } }),
+          db.driver.count({ where: { status: "AVAILABLE" } }),
+          db.inventory.count({ where: { quantityOnHand: { lt: 10 } } }),
+        ]);
+
+        return {
+          totalOrders,
+          activeShipments,
+          inTransit,
+          deliveredToday,
+          delayedShipments,
+          activeVehicles,
+          activeDrivers,
+          inventoryAlerts,
+        };
+      });
 
       return {
-        totalOrders,
-        activeShipments,
-        inTransit,
-        deliveredToday,
-        delayedShipments,
-        activeVehicles,
-        activeDrivers,
-        inventoryAlerts,
+        ...counts,
         avgOptimization: "—",
         onTimeDelivery: "—",
         predictedShipments: [],

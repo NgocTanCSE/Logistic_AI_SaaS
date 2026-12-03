@@ -1,15 +1,18 @@
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { CacheModule } from '@nestjs/cache-manager';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
-import { APP_INTERCEPTOR, APP_GUARD, Reflector } from '@nestjs/core';
+import { APP_FILTER, APP_INTERCEPTOR, APP_GUARD, Reflector } from '@nestjs/core';
 import { PermissionsGuard } from 'shared-types';
 
 import { PrismaModule } from './core/prisma/prisma.module';
 import { KafkaModule } from './core/kafka/kafka.module';
 import { OutboxModule } from './core/outbox/outbox.module';
 import { CoreAuthModule } from './core/auth/auth.module';
+import { MetricsModule } from './core/http/metrics.module';
 import { LoggerMiddleware } from './core/tenant/logger.middleware';
 import { TenantMiddleware } from './core/tenant/tenant.middleware';
+import { HttpExceptionFilter } from './core/http/http-exception.filter';
+import { RequestLoggingInterceptor } from './core/http/request-logging.interceptor';
 import {
   AuditLogInterceptor,
   TenantSchemaInterceptor,
@@ -36,16 +39,19 @@ import { NotificationModule } from './modules/notification/notification.module';
     ThrottlerModule.forRoot([
       {
         ttl: 60000,
-        limit: 10,
+        // 600/phút: portal gọi song song nhiều bảng khi mở dashboard; 10/phút
+        // làm cả trang bị 429 ngay sau vài lần tải lại.
+        limit: 600,
       },
       {
         name: 'auth',
         ttl: 60000,
-        limit: 5,
+        limit: 10,
       },
     ]),
     PrismaModule,
     CoreAuthModule,
+    MetricsModule,
     KafkaModule,
     OutboxModule,
     IamModule,
@@ -58,6 +64,18 @@ import { NotificationModule } from './modules/notification/notification.module';
   providers: [
     Reflector,
     PermissionsGuard,
+    // Đăng ký qua DI (không `new` trong main.ts) để MetricsService dùng chung.
+    {
+      provide: APP_FILTER,
+      useClass: HttpExceptionFilter,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: RequestLoggingInterceptor,
+    },
+    // Thứ tự quan trọng: interceptor đăng ký trước là lớp ngoài cùng.
+    // TenantSchemaInterceptor mở transaction tenant trước, AuditLogInterceptor
+    // chạy bên trong nên audit log được ghi trong đúng transaction/tenant.
     {
       provide: APP_INTERCEPTOR,
       useClass: TenantSchemaInterceptor,

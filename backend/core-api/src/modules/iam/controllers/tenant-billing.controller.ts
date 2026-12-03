@@ -47,8 +47,15 @@ export class TenantBillingController {
    @Get("invoices")
    @RequirePermissions(Permissions.BillingRead)
    async getInvoices(@Request() req: any) {
+    // `req.tenantId` do TenantMiddleware gắn từ JWT; fallback sang payload để
+    // route vẫn đúng nếu middleware bị bỏ qua ở test.
+    const tenantId = req.tenantId ?? req.user?.tenant_id;
+    if (!tenantId) {
+      throw new NotFoundException("Tenant context is required")
+    }
+
     const tenant = await this.prisma.tenant.findUnique({
-      where: { id: req.tenantId },
+      where: { id: tenantId },
       select: { planId: true },
     });
     let planName: string | null = null;
@@ -61,15 +68,19 @@ export class TenantBillingController {
     }
 
     const invoices = await this.prisma.getTenantDb().invoice.findMany({
-      where: { tenantId: req.tenantId },
+      where: { tenantId },
+      include: { client: { select: { id: true, name: true } } },
       orderBy: { issuedAt: "desc" },
     });
 
-    // Map to shape expected by frontend
+    // Shape mà portal đang đọc (Invoice): cần invoiceNumber/issuedAt/client.
     return invoices.map(inv => ({
       id: inv.id,
-      planName: planName,
+      invoiceNumber: inv.invoiceNumber,
+      planName,
+      clientName: inv.client?.name ?? null,
       amount: Number(inv.totalAmount),
+      issuedAt: inv.issuedAt,
       dueDate: inv.dueAt,
       status: inv.status,
     }));

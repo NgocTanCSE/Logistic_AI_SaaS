@@ -9,19 +9,13 @@ export class TenantMiddleware implements NestMiddleware {
   constructor(private readonly prisma: PrismaService) {}
 
   async use(req: Request | any, res: Response, next: NextFunction) {
-    const headerTenantId = req.headers['x-tenant-id'] as string | undefined;
-    const tokenTenantId = this.tenantIdFromBearer(req.headers.authorization);
-
-    // The edge sets `x-tenant-id` from the verified session. If a caller sends
-    // a different value than the one inside their own token, reject instead of
-    // silently switching tenants.
-    if (tokenTenantId && headerTenantId && tokenTenantId !== headerTenantId) {
-      return next(new ForbiddenException('Tenant header does not match the authenticated session'));
-    }
-
-    const tenantId = tokenTenantId || headerTenantId;
+    // Tenant CHỈ lấy từ JWT đã verify. Header `x-tenant-id` do client gửi
+    // không bao giờ được tin: gateway tự set lại header từ JWT, nhưng core-api
+    // không phụ thuộc header để tránh bị đổi tenant bằng tay.
+    const tenantId = this.tenantIdFromBearer(req.headers.authorization);
 
     if (!tenantId) {
+      // Route public (tracking, webhook, login) tự xử lý khi không có tenant.
       return next();
     }
 

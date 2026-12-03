@@ -51,7 +51,6 @@ import type {
   DashboardSummary,
   Driver,
   DriverActivity,
-  DriverActivityKind,
   DriverReport,
   Equipment,
   Expense,
@@ -183,7 +182,7 @@ export function createSeedDatabase(): MockDatabase {
     expenses: clone(expenses),
     clients: clone(clients),
     customers: clone(customers),
-    reviews: clone(reviews),
+    reviews: clone(customerReviews),
     orderPartials: [],
     invoices: clone(invoices),
     aiInsights: clone(aiInsights),
@@ -1094,6 +1093,16 @@ export function createMockRepository() {
         const activities = db.driverActivities.filter((a) => a.at.startsWith(month));
         return db.drivers.map((driver) => {
           const driverTrips = trips.filter((t) => t.driverId === driver.id);
+          const driverStops = driverTrips.flatMap((trip) => trip.stops);
+          // Đúng giờ tính từ đơn thật: so `updatedAt` (lúc giao xong) với
+          // `promisedAt` của chính đơn đó. TripStop không có mốc thực tế nên
+          // phải tra sang order, không suy ra từ ETA kế hoạch.
+          const delivered = driverStops
+            .map((stop) => db.orders.find((order) => order.trackingCode === stop.orderTrackingCode))
+            .filter((order): order is Order => Boolean(order) && order!.status === 'DELIVERED');
+          const onTime = delivered.filter(
+            (order) => new Date(order.updatedAt).getTime() <= new Date(order.promisedAt).getTime(),
+          );
           return {
             driverId: driver.id,
             driverName: driver.name,
@@ -1101,10 +1110,13 @@ export function createMockRepository() {
             phone: driver.phone,
             month,
             trips: driverTrips.length,
-            orders: driverTrips.reduce((total, t) => total + t.stops.length, 0),
+            orders: driverStops.length,
             distanceKm: driverTrips.reduce((total, t) => total + Math.round(t.actualDistanceKm), 0),
             fuelCost: driverTrips.reduce((total, t) => total + t.fuelCost, 0),
-            onTimeRate: 98,
+            onTimeRate:
+              delivered.length === 0
+                ? 0
+                : Math.round((onTime.length / delivered.length) * 100),
             rating: driver.rating,
             incidents: activities.filter((a) => a.driverId === driver.id && a.kind === 'FINE').length,
             complained: 0,

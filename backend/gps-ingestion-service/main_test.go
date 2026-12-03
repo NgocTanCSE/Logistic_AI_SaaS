@@ -28,6 +28,31 @@ func TestGetUDPPort_Invalid(t *testing.T) {
     }
 }
 
+func TestValidateSchemaName(t *testing.T) {
+    valid := []string{"public", "tenant", "tenant_1", "_internal", "a"}
+    for _, name := range valid {
+        if err := validateSchemaName(name); err != nil {
+            t.Errorf("expected %q to be valid, got %v", name, err)
+        }
+    }
+
+    invalid := []string{
+        "",
+        "Public",
+        "1tenant",
+        "tenant; DROP TABLE drivers; --",
+        `tenant"`,
+        "tenant name",
+        "tenant.gps",
+        "a2345678901234567890123456789012345678901234567890123456789012345", // 64 ký tự
+    }
+    for _, name := range invalid {
+        if err := validateSchemaName(name); err == nil {
+            t.Errorf("expected %q to be rejected", name)
+        }
+    }
+}
+
 func TestGPSPoint_Validation(t *testing.T) {
     tests := []struct {
         name    string

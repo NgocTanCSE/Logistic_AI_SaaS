@@ -2,10 +2,13 @@
 import { Observable } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { Request, Response } from 'express';
+import { MetricsService } from './metrics.service';
 
 @Injectable()
 export class RequestLoggingInterceptor implements NestInterceptor {
   private readonly logger = new Logger('HTTP');
+
+  constructor(private readonly metrics: MetricsService) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
     const request = context.switchToHttp().getRequest<Request>();
@@ -16,6 +19,7 @@ export class RequestLoggingInterceptor implements NestInterceptor {
     const startTime = Date.now();
 
     response.setHeader('X-Request-Id', requestId);
+    this.metrics.incrementRequests();
 
     return next.handle().pipe(
       tap(() => {
@@ -24,7 +28,7 @@ export class RequestLoggingInterceptor implements NestInterceptor {
         this.logger.log(
           `${method} ${originalUrl} ${response.statusCode} ${duration}ms ${userId} ${ip} ${userAgent}`
         );
-      })
+      }),
     );
   }
 

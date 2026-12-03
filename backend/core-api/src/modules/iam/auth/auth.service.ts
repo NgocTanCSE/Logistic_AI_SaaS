@@ -108,7 +108,10 @@ export class AuthService {
 
     return {
       access_token: this.jwtService.sign(payload),
-      refresh_token: this.jwtService.sign({ sub: admin.id, type: 'refresh' }, { expiresIn: '7d' }),
+      refresh_token: this.jwtService.sign(
+        { sub: admin.id, type: 'refresh', scope: 'platform' },
+        { expiresIn: '7d' },
+      ),
       role: 'SUPER_ADMIN',
     };
   }
@@ -213,6 +216,53 @@ export class AuthService {
       }
       return this.buildTenantSession(client, tenant, user, portal);
     });
+  }
+
+  /**
+   * Exchange a refresh token issued to a super admin (platform scope) for a new
+   * access/refresh pair. Kept apart from `refreshSession` because the tenant
+   * variant requires `tenant_id` and reloads the account in the tenant schema.
+   */
+  async refreshAdminSession(refreshToken: string) {
+    if (!refreshToken) {
+      throw new BadRequestException('Missing refresh token');
+    }
+
+    let decoded: any;
+    try {
+      decoded = this.jwtService.verify(refreshToken);
+    } catch {
+      throw new UnauthorizedException('Invalid or expired refresh token');
+    }
+
+    // Token cũ (phát trước khi có `scope`) chỉ mang `type`; chấp nhận để không
+    // đăng xuất toàn bộ super admin khi triển khai.
+    const platformScope = decoded.scope === 'platform' || decoded.role === 'SUPER_ADMIN';
+    if (decoded.type !== 'refresh' || !decoded.sub || !platformScope) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+
+    const admin = await this.prisma.systemAdmin.findUnique({ where: { id: decoded.sub } });
+    if (!admin || admin.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Admin is inactive or deleted');
+    }
+
+    const accessPayload: any = {
+      sub: admin.id,
+      email: admin.email,
+      role: 'SUPER_ADMIN',
+      permissions: [],
+      schema_name: 'public',
+    };
+
+    return {
+      access_token: this.jwtService.sign(accessPayload),
+      refresh_token: this.jwtService.sign(
+        { sub: admin.id, type: 'refresh', scope: 'platform' },
+        { expiresIn: '7d' },
+      ),
+      role: 'SUPER_ADMIN',
+    };
   }
 
   private async findTenant(tenantSlug: string): Promise<any> {
@@ -428,7 +478,7 @@ export class AuthService {
     return {
       access_token: this.jwtService.sign(payload),
       refresh_token: this.jwtService.sign(
-        { sub: admin.id, type: 'refresh' },
+        { sub: admin.id, type: 'refresh', scope: 'platform' },
         { expiresIn: '7d' },
       ),
       role: 'SUPER_ADMIN',
@@ -682,10 +732,26 @@ export class AuthService {
     return { id: userId, email: '', fullName: '', phone: '', status: 'ACTIVE', role: 'TENANT_USER' };
   }
 
-  async listTenantSlugs(): Promise<Array<{ slug: string; name: string }>> {
+  /**
+   * Tìm tenant theo tên hoặc slug, phục vụ ô chọn tenant ở trang đăng nhập.
+   * Giới hạn 5 kết quả để endpoint công khai không bị dùng làm công cụ liệt kê.
+   */
+  async listTenantSlugs(query: string): Promise<Array<{ slug: string; name: string }>> {
+    const q = (query || '').trim();
+    if (q.length < 2) {
+      return [];
+    }
+
     const tenants = await this.prisma.tenant.findMany({
-      where: { status: 'ACTIVE' },
+      where: {
+        status: 'ACTIVE',
+        OR: [
+          { name: { contains: q, mode: 'insensitive' } },
+          { slug: { contains: q, mode: 'insensitive' } },
+        ],
+      },
       select: { slug: true, name: true },
+      take: 5,
     });
     return tenants.map(t => ({ slug: t.slug, name: t.name }));
   }

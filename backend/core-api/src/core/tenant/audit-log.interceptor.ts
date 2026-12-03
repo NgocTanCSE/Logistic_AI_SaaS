@@ -58,6 +58,8 @@ export class AuditLogInterceptor implements NestInterceptor {
       tap(() => {
         prisma.systemAuditLog.create({
           data: {
+            // Audit gắn tenant để tenant portal chỉ đọc được log của mình.
+            tenantId: user?.tenant_id ?? null,
             actorId,
             actorEmail,
             action,
@@ -71,6 +73,7 @@ export class AuditLogInterceptor implements NestInterceptor {
       catchError((error) => {
         prisma.systemAuditLog.create({
           data: {
+            tenantId: user?.tenant_id ?? null,
             actorId,
             actorEmail,
             action,

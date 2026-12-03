@@ -1,4 +1,5 @@
-﻿import { Body, Controller, Get, Param, Post, Request, UseGuards, Logger, InternalServerErrorException, NotFoundException, BadRequestException } from "@nestjs/common"
+﻿import { Body, Controller, Get, Param, Post, Request, UseGuards, Logger, InternalServerErrorException, NotFoundException, BadRequestException, ConflictException } from "@nestjs/common"
+import * as crypto from "crypto"
 import { Permissions, PermissionsGuard, RequirePermissions } from "shared-types"
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard"
 import { PrismaService } from "../../../core/prisma/prisma.service"
@@ -11,6 +12,18 @@ export class ClientReturnsController {
   private readonly logger = new Logger("ClientReturnsController")
 
   constructor(private readonly prisma: PrismaService) {}
+
+  /** RMA-YYYYMMDD-XXXXXXXX với hậu tố hex 8 ký tự từ CSPRNG (không dùng Math.random). */
+  private generateReturnCode(): string {
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "")
+    const randomSuffix = crypto.randomBytes(4).toString("hex")
+    return `RMA-${dateStr}-${randomSuffix}`
+  }
+
+  /** Prisma unique violation (P2002) trên returnCode → sinh mã khác và thử lại. */
+  private isReturnCodeCollision(error: any): boolean {
+    return error?.code === "P2002"
+  }
 
   private async getClientId(req: any): Promise<string> {
     const email = req.user?.email
@@ -87,42 +100,57 @@ export class ClientReturnsController {
         throw new BadRequestException("Return request must have at least one item")
       }
 
-      const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "")
-      const randomSuffix = Math.floor(Math.random() * 100000).toString().padStart(5, "0")
-      const returnCode = `RMA-${dateStr}-${randomSuffix}`
+      // Tối đa 3 lần: hậu tố ngẫu nhiên có thể trùng unique [tenantId, returnCode].
+      // Chỉ retry khi đúng lỗi P2002; lỗi khác thoát ngay để không che sự cố.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          return await this.prisma.getTenantDb().$transaction(async (tx: any) => {
+            const returnCode = this.generateReturnCode()
 
-      return await this.prisma.getTenantDb().$transaction(async (tx: any) => {
-        const returnRequest = await tx.returnRequest.create({
-          data: {
-            returnCode,
-            orderId: body.orderId,
-            clientId,
-            reasonId: body.reasonId,
-            reasonNote: body.reasonNote,
-            status: "PENDING",
-            returnType: "REFUND",
-            items: {
-              create: body.items.map((item: any) => ({
-                productId: item.productId,
-                quantityRequested: item.quantity,
-              }))
-            }
-          },
-          include: { items: true }
-        })
+            const returnRequest = await tx.returnRequest.create({
+              data: {
+                returnCode,
+                orderId: body.orderId,
+                clientId,
+                reasonId: body.reasonId,
+                reasonNote: body.reasonNote,
+                status: "PENDING",
+                returnType: "REFUND",
+                items: {
+                  create: body.items.map((item: any) => ({
+                    productId: item.productId,
+                    quantityRequested: item.quantity,
+                  }))
+                }
+              },
+              include: { items: true }
+            })
 
-        await tx.orderTrackingEvent.create({
-          data: {
-            orderId: body.orderId,
-            status: "RETURN_REQUESTED",
-            description: `Return request ${returnCode} created by client`
+            await tx.orderTrackingEvent.create({
+              data: {
+                orderId: body.orderId,
+                status: "RETURN_REQUESTED",
+                description: `Return request ${returnCode} created by client`
+              }
+            })
+
+            return returnRequest
+          })
+        } catch (error) {
+          if (this.isReturnCodeCollision(error) && attempt < 3) {
+            this.logger.warn(`Return code collision, retrying (attempt ${attempt})`)
+            continue
           }
-        })
+          throw error
+        }
+      }
 
-        return returnRequest
-      })
+      throw new ConflictException("Could not allocate a unique return code")
     } catch (error) {
-      if (error instanceof NotFoundException || error instanceof BadRequestException) throw error
+      if (error instanceof NotFoundException || error instanceof BadRequestException || error instanceof ConflictException) throw error
+      if (this.isReturnCodeCollision(error)) {
+        throw new ConflictException("Could not allocate a unique return code")
+      }
       this.logger.error(`Failed to create return: ${error instanceof Error ? error.message : "Unknown"}`)
       throw new InternalServerErrorException("Failed to create return request")
     }

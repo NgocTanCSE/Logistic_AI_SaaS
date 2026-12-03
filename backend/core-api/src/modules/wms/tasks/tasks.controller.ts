@@ -76,7 +76,7 @@ export class TasksController {
         SET quantity_on_hand = quantity_on_hand - $1,
             quantity_allocated = quantity_allocated - $2,
             version = version + 1
-        WHERE id = $3::uuid AND version = $4`,
+        WHERE id = $3 AND version = $4`,
         body.actualQty, task.quantityRequested, inv.id, inv.version
       );
 
@@ -97,5 +97,16 @@ export class TasksController {
 
       return { ok: true, taskId: task.id };
     });
+  }
+
+  @Get(":id")
+  @RequirePermissions(Permissions.TasksRead)
+  async detail(@Param("id") id: string) {
+    const task = await this.prisma.getTenantDb().task.findUnique({
+      where: { id },
+      include: { product: true, assignee: true, wave: true },
+    });
+    if (!task) throw new NotFoundException(`Task ${id} not found`);
+    return task;
   }
 }

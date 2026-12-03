@@ -49,7 +49,8 @@ impl ApiError {
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
             Self::NotImplemented => "not_implemented",
-            Self::Database(_) | Self::Internal(_) => "internal_error",        }
+            Self::Database(_) | Self::Internal(_) => "internal_error",
+        }
     }
 
     fn status(&self) -> StatusCode {
@@ -80,7 +81,7 @@ impl IntoResponse for ApiError {
                 "Lỗi máy chủ. Vui lòng thử lại sau.".to_string()
             }
             Self::NotImplemented => {
-                "Route đã được khai báo nhưng module này chưa chuyển sang Rust.".to_string()
+                "route chưa port sang rust-api; dùng core-api /api/v1 trong thời gian chuyển đổi".to_string()
             }
             other => other.to_string(),
         };

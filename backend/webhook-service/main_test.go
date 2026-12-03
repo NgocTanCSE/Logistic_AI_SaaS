@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,74 @@ func setupTest() {
 	processed = sync.Map{}
 	redisClient = nil
 	dbPool = nil
+	webhookAuthToken = "test-token"
+	allowInsecureWebhooks = true
+	// httptest chạy trên loopback; nới riêng cho test, production vẫn chặn.
+	webhookURLValidator = func(raw string) error {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return err
+		}
+		switch u.Hostname() {
+		case "127.0.0.1", "::1", "localhost":
+			return nil
+		}
+		return validateWebhookURL(raw)
+	}
+}
+
+func TestValidateWebhookURL_BlocksInternal(t *testing.T) {
+	allowInsecureWebhooks = true
+	blocked := []string{
+		"http://127.0.0.1/hook",
+		"http://localhost/hook",
+		"http://169.254.169.254/latest/meta-data",
+		"http://10.1.2.3/hook",
+		"http://172.16.0.5/hook",
+		"http://192.168.1.10/hook",
+		"http://2130706433/hook",
+		"http://0x7f000001/hook",
+		"http://0.0.0.0/hook",
+		"http://[::1]/hook",
+		"http://[fc00::1]/hook",
+	}
+	for _, raw := range blocked {
+		if err := validateWebhookURL(raw); err == nil {
+			t.Errorf("expected %s to be rejected", raw)
+		}
+	}
+}
+
+func TestValidateWebhookURL_BlocksBadScheme(t *testing.T) {
+	allowInsecureWebhooks = true
+	if err := validateWebhookURL("ftp://example.com/hook"); err == nil {
+		t.Fatal("expected ftp scheme to be rejected")
+	}
+	if err := validateWebhookURL("http:///hook"); err == nil {
+		t.Fatal("expected empty host to be rejected")
+	}
+}
+
+func TestValidateWebhookURL_HTTPRequiresOptIn(t *testing.T) {
+	allowInsecureWebhooks = false
+	defer func() { allowInsecureWebhooks = true }()
+	if err := validateWebhookURL("http://example.com/hook"); err == nil {
+		t.Fatal("expected http to be rejected when ALLOW_INSECURE_WEBHOOKS is off")
+	}
+}
+
+func TestAuthOK_ConstantTime(t *testing.T) {
+	webhookAuthToken = "test-token"
+	if !authOK("Bearer test-token") {
+		t.Fatal("expected valid token to pass")
+	}
+	if authOK("Bearer wrong") {
+		t.Fatal("expected wrong token to fail")
+	}
+	webhookAuthToken = ""
+	if authOK("Bearer ") {
+		t.Fatal("expected empty configured token to reject everything")
+	}
 	webhookAuthToken = "test-token"
 }
 
@@ -219,13 +288,26 @@ func TestDeliverEndpoint(t *testing.T) {
 
 	mux.ServeHTTP(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
+	// URL trỏ vào loopback bị chặn SSRF nên trả 400, không xếp hàng gửi.
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for loopback url, got %d", w.Code)
 	}
+}
 
-	var resp map[string]interface{}
-	json.Unmarshal(w.Body.Bytes(), &resp)
-	if resp["ok"] != true {
-		t.Fatalf("expected ok: true")
+func TestDeliverEndpoint_Unauthorized(t *testing.T) {
+	setupTest()
+	mux := setupRoutes()
+
+	body := DeliveryRequest{Url: "https://example.com/hook", Event: "test"}
+	bodyBytes, _ := json.Marshal(body)
+
+	req, _ := http.NewRequest("POST", "/deliver", bytes.NewBuffer(bodyBytes))
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	w := httptest.NewRecorder()
+
+	mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", w.Code)
 	}
 }

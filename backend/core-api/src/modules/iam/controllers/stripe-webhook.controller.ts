@@ -61,10 +61,13 @@ export class StripeWebhookController {
     if (!invoiceId) return;
 
     try {
-      await (this.prisma as any).getTenantDb().invoice.update({
-        where: { id: invoiceId },
-        data: { status: "PAID", paidAt: new Date() },
-      });
+      // Webhook chạy ngoài HTTP request: phải mở platform context tường minh.
+      await this.prisma.runAsPlatform((db) =>
+        db.invoice.update({
+          where: { id: invoiceId },
+          data: { status: "PAID", paidAt: new Date() },
+        }),
+      );
       this.logger.log(`Invoice ${invoiceId} marked as PAID`);
     } catch (error: any) {
       this.logger.error(`Failed to update invoice ${invoiceId}: ${error.message}`);

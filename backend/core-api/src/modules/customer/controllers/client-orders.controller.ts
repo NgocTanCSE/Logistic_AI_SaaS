@@ -37,6 +37,12 @@ export class ClientOrdersController {
       where: { clientId },
       orderBy: { createdAt: 'desc' },
       take: 50,
+      // Portal khách hiển thị số kiện/khối lượng nên cần items + product.
+      include: {
+        items: {
+          include: { product: { select: { sku: true, name: true, weightKg: true, volumeCbm: true } } },
+        },
+      },
     });
   }
 
@@ -47,7 +53,12 @@ export class ClientOrdersController {
 
     const order = await this.prisma.getTenantDb().order.findFirst({
       where: { id, clientId },
-      include: { items: true, events: { orderBy: { timestamp: 'desc' } } },
+      include: {
+        items: {
+          include: { product: { select: { sku: true, name: true, weightKg: true, volumeCbm: true } } },
+        },
+        events: { orderBy: { timestamp: 'desc' } },
+      },
     });
 
     if (!order) throw new NotFoundException("Order not found");

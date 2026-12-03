@@ -20,6 +20,7 @@ import { CodRemittancesController } from './controllers/cod-remittances.controll
 import { LogisticsController } from './controllers/logistics.controller';
 import { ReturnsController } from './controllers/returns.controller';
 import { UploadController } from './controllers/upload.controller';
+import { SosController } from './controllers/sos.controller';
 
 import { LogisticsService } from './services/logistics.service';
 import { GeocodingService } from './services/geocoding.service';
@@ -84,6 +85,7 @@ if (isRedisEnabled) {
     LogisticsController,
     ReturnsController,
     UploadController,
+    SosController,
   ],
   providers: providersArr,
   exports: [LogisticsService, GeocodingService, S3Service],

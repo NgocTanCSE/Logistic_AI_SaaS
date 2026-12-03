@@ -21,7 +21,7 @@ export class TripsController {
       return await this.prisma.getTenantDb().trip.create({
         data: {
           tripCode: `TRIP-${Date.now()}`,
-          status: "DRAFT",
+          status: "PLANNED",
           totalWeightKg: body.totalWeightKg,
           totalVolumeCbm: body.totalVolumeCbm,
         }
@@ -49,7 +49,24 @@ export class TripsController {
           where,
           skip,
           take,
-          include: { driver: { include: { user: true } }, vehicle: true, stops: true },
+          include: {
+            driver: { include: { user: true } },
+            vehicle: true,
+            stops: {
+              orderBy: { sequence: "asc" },
+              include: {
+                order: {
+                  select: {
+                    trackingCode: true,
+                    recipientName: true,
+                    lat: true,
+                    lng: true,
+                    codAmount: true,
+                  },
+                },
+              },
+            },
+          },
           orderBy: { createdAt: "desc" },
         }),
         this.prisma.getTenantDb().trip.count({ where }),
@@ -73,7 +90,20 @@ export class TripsController {
         include: {
           driver: { include: { user: true } },
           vehicle: true,
-          stops: { orderBy: { sequence: "asc" } },
+          stops: {
+            orderBy: { sequence: "asc" },
+            include: {
+              order: {
+                select: {
+                  trackingCode: true,
+                  recipientName: true,
+                  lat: true,
+                  lng: true,
+                  codAmount: true,
+                },
+              },
+            },
+          },
           deliveries: true,
         },
       });
@@ -168,7 +198,7 @@ export class TripsController {
   @RequirePermissions(Permissions.TripsDispatch)
   async assignTrip(@Param("id") id: string, @Body() body: { driverId: string, vehicleId: string }) {
     try {
-      return await this.logisticsService.dispatchTrip(id, body.driverId, body.vehicleId, "ASSIGNED");
+      return await this.logisticsService.dispatchTrip(id, body.driverId, body.vehicleId, "DISPATCHED");
     } catch (error) {
       throw new InternalServerErrorException("Failed to assign trip");
     }

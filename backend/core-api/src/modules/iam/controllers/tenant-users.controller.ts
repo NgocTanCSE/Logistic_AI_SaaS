@@ -1,4 +1,5 @@
 ﻿import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards, ForbiddenException, Request, NotFoundException, InternalServerErrorException } from "@nestjs/common";
+import * as crypto from "crypto";
 import { PrismaService } from "../../../core/prisma/prisma.service";
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard";
 import { PermissionsGuard, RequirePermissions, Permissions } from "../../../core/types/shared-types";
@@ -19,6 +20,7 @@ export class TenantUsersController {
         id: true,
         email: true,
         fullName: true,
+        phone: true,
         status: true,
         lastLogin: true,
         roles: {
@@ -38,6 +40,7 @@ export class TenantUsersController {
         id: true,
         email: true,
         fullName: true,
+        phone: true,
         status: true,
         lastLogin: true,
         roles: {
@@ -53,7 +56,7 @@ export class TenantUsersController {
 
   @Post()
   @RequirePermissions(Permissions.UsersInvite)
-  async create(@Request() req: any, @Body() body: { email: string, fullName: string, roleId: string, password: string }) {
+  async create(@Request() req: any, @Body() body: { email: string, fullName: string, roleId?: string, password?: string }) {
     // 1. Kiá»ƒm tra giá»›i háº¡n subscription
     const tenantId = req.user.tenant_id;
     const tenant = await this.prisma.tenant.findUnique({
@@ -85,8 +88,14 @@ export class TenantUsersController {
       }
     }
 
-    const passwordHash = await bcrypt.hash(body.password, 10);
-    return this.prisma.getTenantDb().tenantUser.create({
+    // Nếu người mời không đặt mật khẩu, sinh mật khẩu tạm ngẫu nhiên. Trả về
+    // `temporaryPassword` đúng một lần để quản trị viên gửi cho người dùng;
+    // không lưu plaintext.
+    const temporaryPassword = body.password?.trim()
+      ? null
+      : crypto.randomBytes(9).toString('base64url');
+    const passwordHash = await bcrypt.hash(body.password?.trim() || temporaryPassword!, 10);
+    const created = await this.prisma.getTenantDb().tenantUser.create({
       data: {
         email: body.email,
         fullName: body.fullName,
@@ -97,18 +106,29 @@ export class TenantUsersController {
           }
         }
       },
-      include: {
-        roles: { include: { role: true } }
+      select: {
+        id: true,
+        email: true,
+        fullName: true,
+        phone: true,
+        status: true,
+        createdAt: true,
+        roles: { include: { role: true } },
       }
     });
+
+    return temporaryPassword ? { ...created, temporaryPassword } : created;
   }
 
   @Patch(":id")
   @RequirePermissions(Permissions.UsersInvite)
-  async update(@Param("id") id: string, @Body() body: { fullName?: string, status?: string, password?: string }) {
+  async update(@Param("id") id: string, @Body() body: { fullName?: string, phone?: string, status?: string, password?: string }) {
     try {
       const data: any = {};
       if (body.fullName) data.fullName = body.fullName;
+      // Portal sửa hồ sơ gửi `phone`; trước đây field này bị bỏ qua im lặng nên
+      // người dùng lưu xong vẫn thấy số cũ.
+      if (typeof body.phone === 'string') data.phone = body.phone.trim() || null;
       if (body.status) data.status = body.status;
       if (body.password) data.passwordHash = await bcrypt.hash(body.password, 10);
 
@@ -119,6 +139,7 @@ export class TenantUsersController {
           id: true,
           email: true,
           fullName: true,
+          phone: true,
           status: true,
           roles: { include: { role: true } },
         },

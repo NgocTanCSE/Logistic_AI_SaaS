@@ -56,17 +56,25 @@ export class ApiKeysController {
     const rawKey = crypto.randomBytes(32).toString('hex');
     const keyHash = crypto.createHash('sha256').update(rawKey).digest('hex');
 
-    await this.prisma.tenantApiKey.create({
+    const created = await this.prisma.tenantApiKey.create({
       data: {
         tenantId,
         keyHash,
         name: body.name,
         scopes: body.scopes ?? [],
       },
+      select: { id: true, name: true, scopes: true, createdAt: true },
     });
 
-    // Return the secret once; callers must store it securely.
-    return { key: rawKey };
+    // Trả secret đúng một lần (không lưu plaintext). Kèm id thật để UI thu hồi
+    // được ngay key vừa tạo, thay vì phải tải lại mới có id.
+    return {
+      key: rawKey,
+      id: created.id,
+      name: created.name,
+      scopes: created.scopes,
+      createdAt: created.createdAt,
+    };
   }
 
   @Delete(':id')

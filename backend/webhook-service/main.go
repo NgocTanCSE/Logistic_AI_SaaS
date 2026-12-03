@@ -6,14 +6,19 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +35,17 @@ var (
 	processed   sync.Map
 	ctx         = context.Background()
 	webhookAuthToken string
+	// Mặc định chỉ cho phép https; http chỉ bật khi deploy nội bộ đặt rõ cờ.
+	allowInsecureWebhooks bool
 )
+
+// maxResponseBodyBytes giới hạn số byte đọc từ response của khách hàng khi
+// ghi log, tránh một endpoint lạ trả về body vô hạn làm cạn RAM.
+const maxResponseBodyBytes = 64 * 1024
+
+// webhookURLValidator là điểm nối để test có thể bỏ qua kiểm tra địa chỉ khi
+// cần gọi server httptest trên loopback. Production luôn dùng validateWebhookURL.
+var webhookURLValidator = validateWebhookURL
 
 type Webhook struct {
     Id         string   `json:"id"`
@@ -160,6 +175,78 @@ func initAuth() {
 	if webhookAuthToken == "" {
 		log.Fatal("WEBHOOK_AUTH_TOKEN environment variable is required. Set a strong auth token for production.")
 	}
+	// Chỉ deploy nội bộ mới được gửi webhook qua http thuần.
+	allowInsecureWebhooks = strings.EqualFold(os.Getenv("ALLOW_INSECURE_WEBHOOKS"), "true")
+}
+
+// authOK so sánh header Authorization theo kiểu constant-time để không rò rỉ
+// độ dài/token qua thời gian phản hồi.
+func authOK(authHeader string) bool {
+	if webhookAuthToken == "" {
+		// Không có token cấu hình thì từ chối toàn bộ, không so với chuỗi rỗng.
+		return false
+	}
+	expected := "Bearer " + webhookAuthToken
+	return subtle.ConstantTimeCompare([]byte(authHeader), []byte(expected)) == 1
+}
+
+// validateWebhookURL chặn SSRF: chỉ cho phép URL công khai, không trỏ vào
+// loopback/link-local/private để tránh dò quét mạng nội bộ hoặc metadata cloud.
+func validateWebhookURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("url rỗng")
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("url không hợp lệ: %w", err)
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		// luôn cho phép
+	case "http":
+		if !allowInsecureWebhooks {
+			return fmt.Errorf("chỉ cho phép https (đặt ALLOW_INSECURE_WEBHOOKS=true nếu thật sự cần http)")
+		}
+	default:
+		return fmt.Errorf("scheme %q không được phép", u.Scheme)
+	}
+
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("url thiếu host")
+	}
+
+	// Dạng số thập phân/octal/hex (vd 2130706433, 0x7f000001) lách kiểm tra IP.
+	if _, err := strconv.ParseUint(host, 10, 64); err == nil {
+		return fmt.Errorf("host dạng số không được phép")
+	}
+	if _, err := strconv.ParseUint(host, 0, 64); err == nil {
+		return fmt.Errorf("host dạng số không được phép")
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil {
+		return fmt.Errorf("không phân giải được host %q: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("host %q không có địa chỉ IP", host)
+	}
+
+	for _, addr := range addrs {
+		ip := addr.IP
+		if ip == nil {
+			continue
+		}
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+			ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("địa chỉ %s không được phép (mạng nội bộ/link-local)", ip.String())
+		}
+	}
+	return nil
 }
 
 func initRedis() {
@@ -358,11 +445,38 @@ func deliverWebhook(req DeliveryRequest) {
 		return
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	// Không theo redirect: URL đích đã được validate, redirect có thể trỏ vào
+	// địa chỉ nội bộ (SSRF) mà không qua kiểm tra nào.
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	maxRetries := 5
 	for i := 1; i <= maxRetries; i++ {
-		httpReq, _ := http.NewRequest("POST", req.Url, bytes.NewBuffer(payload))
+		// Validate lại mỗi lần gửi vì URL lấy từ DB có thể đã bị sửa sau khi tạo.
+		if err := webhookURLValidator(req.Url); err != nil {
+			log.Printf("ERROR webhook %s URL bị từ chối: %v", deliveryId, err)
+			status.Status = "FAILED"
+			status.LastError = fmt.Sprintf("invalid url: %v", err)
+			now := time.Now().UTC()
+			status.CompletedAt = &now
+			saveDeliveryStatus(status)
+			return
+		}
+
+		httpReq, err := http.NewRequest("POST", req.Url, bytes.NewBuffer(payload))
+		if err != nil {
+			log.Printf("ERROR building webhook request %s: %v", deliveryId, err)
+			status.Status = "FAILED"
+			status.LastError = fmt.Sprintf("request error: %v", err)
+			now := time.Now().UTC()
+			status.CompletedAt = &now
+			saveDeliveryStatus(status)
+			return
+		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("X-Webhook-Event", req.Event)
 		httpReq.Header.Set("X-Webhook-Delivery-Id", deliveryId)
@@ -384,6 +498,7 @@ func deliverWebhook(req DeliveryRequest) {
 		status.LastAttemptedAt = time.Now().UTC()
 
 		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
 			resp.Body.Close()
 			log.Printf("Webhook %s delivered to %s (status %d)", deliveryId, req.Url, resp.StatusCode)
 
@@ -401,7 +516,12 @@ func deliverWebhook(req DeliveryRequest) {
 		if resp != nil {
 			statusStr = http.StatusText(resp.StatusCode)
 			status.LastStatusCode = resp.StatusCode
+			// Đọc tối đa 64KB để log, không đọc hết body.
+			preview, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 			resp.Body.Close()
+			if len(preview) > 0 {
+				log.Printf("Webhook %s response body: %s", deliveryId, strings.TrimSpace(string(preview)))
+			}
 		}
 
 		errMsg := ""
@@ -483,7 +603,7 @@ func setupRoutes() *http.ServeMux {
 		}
 
 		authHeader := r.Header.Get("Authorization")
-		if authHeader != "Bearer "+webhookAuthToken {
+		if !authOK(authHeader) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -500,6 +620,13 @@ func setupRoutes() *http.ServeMux {
 		}
 		if req.Event == "" {
 			http.Error(w, "event is required", http.StatusBadRequest)
+			return
+		}
+
+		// Chặn SSRF trước khi đưa URL vào hàng đợi gửi đi.
+		if err := validateWebhookURL(req.Url); err != nil {
+			log.Printf("Rejected webhook url %q: %v", req.Url, err)
+			http.Error(w, "url is not allowed", http.StatusBadRequest)
 			return
 		}
 
@@ -564,7 +691,7 @@ func setupRoutes() *http.ServeMux {
 	// --- Webhook CRUD Endpoints ---
 	mux.HandleFunc("/webhooks", func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
-		if authHeader != "Bearer "+webhookAuthToken {
+		if !authOK(authHeader) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -619,6 +746,12 @@ func setupRoutes() *http.ServeMux {
 				http.Error(w, "clientId and url are required", http.StatusBadRequest)
 				return
 			}
+			// Cùng lớp lỗi SSRF với /deliver: không lưu URL trỏ vào mạng nội bộ.
+			if err := validateWebhookURL(wb.Url); err != nil {
+				log.Printf("Rejected webhook url %q: %v", wb.Url, err)
+				http.Error(w, "url is not allowed", http.StatusBadRequest)
+				return
+			}
 			now := time.Now().UTC()
 			eventsJSON, _ := json.Marshal(wb.Events)
 			wb.CreatedAt = now
@@ -659,7 +792,7 @@ func setupRoutes() *http.ServeMux {
 
 	mux.HandleFunc("/webhooks/", func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
-		if authHeader != "Bearer "+webhookAuthToken {
+		if !authOK(authHeader) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -705,6 +838,14 @@ func setupRoutes() *http.ServeMux {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				http.Error(w, "Invalid JSON body", http.StatusBadRequest)
 				return
+			}
+			if body.Url != "" {
+				// Chặn đổi URL sang địa chỉ nội bộ (SSRF) ngay khi cập nhật.
+				if err := validateWebhookURL(body.Url); err != nil {
+					log.Printf("Rejected webhook url %q: %v", body.Url, err)
+					http.Error(w, "url is not allowed", http.StatusBadRequest)
+					return
+				}
 			}
 			now := time.Now().UTC()
 			eventsJSON, _ := json.Marshal(body.Events)

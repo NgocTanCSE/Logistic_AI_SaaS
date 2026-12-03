@@ -22,6 +22,7 @@ import { AdminAuditLogsController } from './controllers/admin-audit-logs.control
 import { TenantSettingsController } from './controllers/tenant-settings.controller';
 import { BranchesController } from './controllers/branches.controller';
 import { TenantDashboardController } from './controllers/tenant-dashboard.controller';
+import { TenantReportsController } from './controllers/tenant-reports.controller';
 import { TenantAuditLogsController } from './controllers/tenant-audit-logs.controller';
 import { TenantBillingController } from './controllers/tenant-billing.controller';
 import { AdminBillingController } from './controllers/admin-billing.controller';
@@ -51,6 +52,7 @@ import { MetricsController } from './controllers/metrics.controller';
     BranchesController,
     TenantSettingsController,
     TenantDashboardController,
+    TenantReportsController,
     TenantAuditLogsController,
     TenantBillingController,
     AdminBillingController,

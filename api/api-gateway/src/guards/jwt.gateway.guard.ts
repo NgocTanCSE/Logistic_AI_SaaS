@@ -1,104 +1,14 @@
 import { Injectable, CanActivate, ExecutionContext, UnauthorizedException, Logger } from '@nestjs/common';
 import { Request } from 'express';
 import { getJwtSecret } from '../config/services.config';
-import { Permissions } from 'shared-types';
 import { isPublicPath, verifyBearerToken } from '../auth/token-verifier';
 
-const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
-  WAREHOUSE_MANAGER: [
-    Permissions.InventoryRead,
-    Permissions.InventoryAdjust,
-    Permissions.WarehousesManage,
-    Permissions.TasksRead,
-    Permissions.TasksCreate,
-    Permissions.TasksUpdate,
-    Permissions.OrdersRead,
-    Permissions.VehiclesRead,
-    Permissions.UsersRead,
-    Permissions.NotificationsRead,
-    Permissions.PackStationScan,
-  ],
-  WAREHOUSE_STAFF: [
-    Permissions.InventoryRead,
-    Permissions.TasksRead,
-    Permissions.TasksUpdate,
-    Permissions.MobileSyncPull,
-    Permissions.MobileSyncPush,
-    Permissions.PackStationScan,
-  ],
-  LOGISTICS_MANAGER: [
-    Permissions.OrdersRead,
-    Permissions.OrdersCreate,
-    Permissions.TripsRead,
-    Permissions.TripsDispatch,
-    Permissions.VehiclesRead,
-    Permissions.VehiclesManage,
-    Permissions.DriversManage,
-    Permissions.UsersRead,
-    Permissions.NotificationsRead,
-    Permissions.ReturnsRead,
-    Permissions.ReturnsCreate,
-    Permissions.ReturnsApprove,
-  ],
-  TENANT_ADMIN: [
-    Permissions.OrdersRead,
-    Permissions.OrdersCreate,
-    Permissions.InventoryRead,
-    Permissions.InventoryAdjust,
-    Permissions.WarehousesManage,
-    Permissions.TasksRead,
-    Permissions.TasksCreate,
-    Permissions.TasksUpdate,
-    Permissions.TripsRead,
-    Permissions.TripsDispatch,
-    Permissions.VehiclesRead,
-    Permissions.VehiclesManage,
-    Permissions.DriversManage,
-    Permissions.UsersRead,
-    Permissions.UsersInvite,
-    Permissions.RolesManage,
-    Permissions.SettingsManage,
-    Permissions.AuditLogsRead,
-    Permissions.BillingRead,
-    Permissions.ApiKeysManage,
-    Permissions.NotificationsRead,
-    Permissions.MobileSyncPull,
-    Permissions.MobileSyncPush,
-    Permissions.MobileUploads,
-    Permissions.MobileGpsBatch,
-    Permissions.MobileSos,
-    Permissions.PackStationScan,
-    Permissions.ReturnsRead,
-    Permissions.ReturnsCreate,
-    Permissions.ReturnsApprove,
-    Permissions.ReturnsInspect,
-    Permissions.ReturnsRefund,
-  ],
-  TENANT_USER: [
-    Permissions.InventoryRead,
-    Permissions.OrdersRead,
-    Permissions.TasksRead,
-    Permissions.TripsRead,
-  ],
-  SUPER_ADMIN: [],
-  DRIVER: [
-    Permissions.TripsRead,
-    Permissions.MobileSyncPull,
-    Permissions.MobileSyncPush,
-    Permissions.MobileUploads,
-    Permissions.MobileGpsBatch,
-    Permissions.MobileSos,
-  ],
-  CUSTOMER_CLIENT: [
-    Permissions.OrdersRead,
-    Permissions.OrdersCreate,
-    Permissions.InventoryRead,
-    Permissions.NotificationsRead,
-    Permissions.ReturnsRead,
-    Permissions.ReturnsCreate,
-    Permissions.BillingRead,
-  ],
-};
+/**
+ * Phân quyền KHÔNG nằm ở gateway. Gateway chỉ verify chữ ký JWT rồi chuyển tiếp;
+ * quyền thật do PermissionsGuard trong core-api quyết định theo bảng
+ * `packages/shared-types/src/role-permission-map.ts`. Trước đây file này giữ
+ * một bảng quyền riêng không được dùng ở đâu, chỉ tạo thêm nguồn sai lệch.
+ */
 
 @Injectable()
 export class JwtGatewayGuard implements CanActivate {

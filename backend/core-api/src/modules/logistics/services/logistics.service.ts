@@ -46,7 +46,9 @@ export class LogisticsService {
 
   async getUnassignedOrders() {
     return this.prisma.getTenantDb().order.findMany({
-      where: { status: 'PENDING', driverId: null },
+      // Đơn mới tạo có status NEW; PENDING không tồn tại trong danh sách trạng
+      // thái của hệ thống nên filter cũ luôn trả rỗng.
+      where: { status: { in: ['NEW', 'UNASSIGNED'] }, driverId: null },
       take: 50,
     });
   }
@@ -61,8 +63,9 @@ export class LogisticsService {
     });
 
     // 2. Láº¥y thĂ´ng tin Ä‘á»™i xe
+    // Đội xe AVAILABLE|IN_USE; trước đây lọc ACTIVE không tồn tại trong hệ thống.
     const vehicles = await this.prisma.getTenantDb().vehicle.findMany({
-      where: { status: 'ACTIVE' },
+      where: { status: { in: ['AVAILABLE', 'IN_USE'] } },
       take: 10,
     });
 
@@ -70,25 +73,29 @@ export class LogisticsService {
     const locations = await Promise.all(orders.map(async (o: any) => {
       let lat = o.lat ? Number(o.lat) : null;
       let lng = o.lng ? Number(o.lng) : null;
+      let geocodeFailed = false;
 
       // Náº¿u thiáº¿u tá»a Ä‘á»™, thá»±c hiá»‡n Geocoding thá»±c táº¿
       if (!lat || !lng) {
-        this.logger.log(`đŸŒ Äang Geocoding Ä‘á»‹a chá»‰: ${o.recipientAddress} cho Ä‘Æ¡n hĂ ng ${o.trackingCode}`);
+        this.logger.log(`đŸŒ Äang Geocoding Ä‘á»‹a chá»‰: ${o.recipientAddress} cho Ä‘Æ¡n hĂ ng ${o.trackingCode}`);
         const coords = await this.geocodingService.geocode(o.recipientAddress);
         
         if (coords) {
           lat = coords.lat;
           lng = coords.lng;
-          // LÆ°u láº¡i tá»a Ä‘á»™ vĂ o DB Ä‘á»ƒ dĂ¹ng cho láº§n sau (Cache)
+          // LÆ°u láº¡i tá»a Ä‘á»™ vĂ o DB Ä‘á»ƒ dĂ¹ng cho láº§n sau (Cache)
           await this.prisma.getTenantDb().order.update({
             where: { id: o.id },
             data: { lat, lng }
           });
         } else {
-          // Fallback cuá»‘i cĂ¹ng náº¿u Geocode tháº¥t báº¡i: Ghim vá» trung tĂ¢m khu vá»±c (trĂ¡nh drift ngáº«u nhiĂªn quĂ¡ xa)
-          this.logger.warn(` KhĂ´ng thá»ƒ geocode Ä‘á»‹a chá»‰: ${o.recipientAddress}. Sá»­ dá»¥ng tá»a Ä‘á»™ máº·c Ä‘á»‹nh.`);
-          lat = 10.762622 + (Math.random() - 0.5) * 0.01; 
-          lng = 106.660172 + (Math.random() - 0.5) * 0.01;
+          // Fallback: ghim vá» trung tĂ¢m TP.HCM cá»‘ Ä‘á»‹nh, Ä‘Ă¡nh dáº¥u
+          // geocodeFailed Ä‘á»ƒ worker/UI biáº¿t Ä‘iá»ƒm nĂ y khĂ´ng chĂ­nh xĂ¡c.
+          // KhĂ´ng ghi tá»a Ä‘á»™ giả vĂ o DB.
+          this.logger.warn(` KhĂ´ng thá»ƒ geocode Ä‘á»‹a chá»‰: ${o.recipientAddress}. DĂ¹ng tá»a Ä‘á»™ trung tĂ¢m TP.HCM.`);
+          lat = 10.762622;
+          lng = 106.660172;
+          geocodeFailed = true;
         }
       }
 
@@ -97,6 +104,7 @@ export class LogisticsService {
         lat,
         lng,
         demand: 1,
+        geocodeFailed,
       };
     }));
 
@@ -149,12 +157,16 @@ export class LogisticsService {
     return this.prisma.getTenantDb().$transaction(async (tx: any) => {
       const trip = await tx.trip.findUnique({ where: { id } });
       if (!trip) throw new NotFoundException(`Trip ${id} not found`);
-      if (trip.status !== 'DISPATCHED') {
-        throw new BadRequestException(`Cannot start trip that is not DISPATCHED (current: ${trip.status})`);
+      // Portal dùng PLANNED → DISPATCHED → IN_PROGRESS → COMPLETED.
+      // Chấp nhận cả giá trị cũ (DRAFT/NEW) để chuyến đã tạo trước đó vẫn chạy.
+      if (!['PLANNED', 'DISPATCHED', 'DRAFT', 'NEW'].includes(trip.status)) {
+        throw new BadRequestException(
+          `Cannot start trip in status ${trip.status}`,
+        );
       }
       return tx.trip.update({
         where: { id },
-        data: { status: 'IN_TRANSIT', departureTime: new Date() },
+        data: { status: 'IN_PROGRESS', departureTime: new Date() },
       });
     });
   }
@@ -163,8 +175,11 @@ export class LogisticsService {
     return this.prisma.getTenantDb().$transaction(async (tx: any) => {
       const trip = await tx.trip.findUnique({ where: { id } });
       if (!trip) throw new NotFoundException(`Trip ${id} not found`);
-      if (trip.status !== 'IN_TRANSIT') {
-        throw new BadRequestException(`Cannot complete trip that is not IN_TRANSIT (current: ${trip.status})`);
+      // Chấp nhận IN_PROGRESS (giá trị portal) và IN_TRANSIT (giá trị cũ).
+      if (!['IN_PROGRESS', 'IN_TRANSIT'].includes(trip.status)) {
+        throw new BadRequestException(
+          `Cannot complete trip in status ${trip.status}`,
+        );
       }
       return tx.trip.update({
         where: { id },
@@ -175,10 +190,9 @@ export class LogisticsService {
 
   async updateTripStatus(id: string, status: string) {
     const allowedTransitions: Record<string, string[]> = {
-      'DRAFT': ['NEW', 'CANCELLED'],
-      'NEW': ['DISPATCHED', 'CANCELLED'],
-      'DISPATCHED': ['IN_TRANSIT', 'CANCELLED'],
-      'IN_TRANSIT': ['COMPLETED', 'CANCELLED'],
+      'PLANNED': ['DISPATCHED', 'CANCELLED'],
+      'DISPATCHED': ['IN_PROGRESS', 'CANCELLED'],
+      'IN_PROGRESS': ['COMPLETED', 'CANCELLED'],
       'COMPLETED': [],
       'CANCELLED': [],
     };
@@ -204,7 +218,8 @@ export class LogisticsService {
         throw new NotFoundException(`Trip with ID ${id} not found`);
       }
 
-      if (trip.status !== 'NEW' && trip.status !== 'PENDING' && trip.status !== 'DRAFT') {
+      // Trip mới tạo có status PLANNED (hoặc DRAFT/NEW ở dữ liệu cũ).
+      if (!['PLANNED', 'DRAFT', 'NEW'].includes(trip.status)) {
         throw new BadRequestException(`Trip is already in status ${trip.status} and cannot be dispatched again`);
       }
 
@@ -212,7 +227,7 @@ export class LogisticsService {
         const driver = await tx.driver.findUnique({ where: { id: driverId } });
         if (!driver) throw new NotFoundException(`Driver ${driverId} not found`);
         
-        if (driver.status !== 'ACTIVE' && driver.status !== 'ONLINE') {
+        if (driver.status !== 'AVAILABLE') {
           throw new BadRequestException(`Driver is not ACTIVE/ONLINE. Current status: ${driver.status}`);
         }
 
@@ -235,7 +250,7 @@ export class LogisticsService {
         const vehicle = await tx.vehicle.findUnique({ where: { id: vehicleId } });
         if (!vehicle) throw new NotFoundException(`Vehicle ${vehicleId} not found`);
 
-        if (vehicle.status !== 'ACTIVE') {
+        if (vehicle.status !== 'AVAILABLE') {
           throw new BadRequestException(`Vehicle is not ACTIVE. Current status: ${vehicle.status}`);
         }
 
@@ -530,7 +545,7 @@ export class LogisticsService {
     const [total, completed, inTransit, cancelled] = await Promise.all([
       this.prisma.getTenantDb().trip.count({ where: { createdAt: { gte: since } } }),
       this.prisma.getTenantDb().trip.count({ where: { status: 'COMPLETED', createdAt: { gte: since } } }),
-      this.prisma.getTenantDb().trip.count({ where: { status: 'IN_TRANSIT', createdAt: { gte: since } } }),
+      this.prisma.getTenantDb().trip.count({ where: { status: { in: ['IN_PROGRESS', 'IN_TRANSIT'] }, createdAt: { gte: since } } }),
       this.prisma.getTenantDb().trip.count({ where: { status: 'CANCELLED', createdAt: { gte: since } } }),
     ]);
 
@@ -550,9 +565,9 @@ export class LogisticsService {
 
     const [totalDrivers, activeDrivers, totalVehicles, activeVehicles, trips] = await Promise.all([
       this.prisma.getTenantDb().driver.count(),
-      this.prisma.getTenantDb().driver.count({ where: { status: { in: ['ACTIVE', 'ONLINE' ] } } }),
+      this.prisma.getTenantDb().driver.count({ where: { status: 'AVAILABLE' } }),
       this.prisma.getTenantDb().vehicle.count(),
-      this.prisma.getTenantDb().vehicle.count({ where: { status: 'ACTIVE' } }),
+      this.prisma.getTenantDb().vehicle.count({ where: { status: { in: ['AVAILABLE', 'IN_USE'] } } }),
       this.prisma.getTenantDb().trip.findMany({
         where: { createdAt: { gte: since } },
         select: { actualDistanceKm: true, totalWeightKg: true },
@@ -678,11 +693,14 @@ export class LogisticsService {
     return { ok: true, reconciled: results.length, results };
   }
 
-  async getDriverExpenses(driverId: string) {
+  async getDriverExpenses(driverId?: string) {
+    // `driverId` không truyền = xem toàn bộ phiếu chi của tenant (portal quản lý).
+    const where: any = {};
+    if (driverId) where.driverId = driverId;
     return this.prisma.getTenantDb().driverExpense.findMany({
-      where: { driverId },
+      where,
       orderBy: { createdAt: 'desc' },
-      include: { driver: { include: { user: true } } },
+      include: { driver: { include: { user: true } }, trip: true },
     });
   }
 }

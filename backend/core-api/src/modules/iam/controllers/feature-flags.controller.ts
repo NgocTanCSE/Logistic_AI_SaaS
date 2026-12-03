@@ -34,6 +34,7 @@ export class FeatureFlagsController {
   }
 
   @Get('check/:key')
+  @RequirePermissions(Permissions.FeatureFlagsRead)
   async checkFlag(@Request() req: any, @Param('key') key: string) {
     const tenantId = req.tenantId ?? req.user?.tenant_id;
     const userId = req.user?.sub;

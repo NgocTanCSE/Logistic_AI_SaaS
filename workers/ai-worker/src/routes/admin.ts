@@ -95,13 +95,21 @@ export function registerAdminRoutes(app: App) {
     return c.json(r);
   });
 
-  // POST /ai/v1/train/{type}  (enqueue stub — training is now analysis-driven)
+  // POST /ai/v1/train/{type}
+  //
+  // Chưa có pipeline huấn luyện trên Cloudflare Worker: không có nơi lưu trọng
+  // số, không có vòng lặp huấn luyện, không có GPU. Trả 501 thay vì "queued"
+  // để client không tưởng là model đã được huấn luyện.
   app.post('/v1/train/:type', async (c) => {
-    const type = c.req.param('type');
-    return c.json({
-      ok: true,
-      message: `Training job for '${type}' queued. On Cloudflare this is analysis-driven; register models via POST /ai/v1/models.`,
-    });
+    return c.json(
+      {
+        ok: false,
+        error: 'not_implemented',
+        message:
+          'Chưa có pipeline huấn luyện trên Cloudflare Worker. Đăng ký model qua POST /ai/v1/models; feedback dùng cho huấn luyện ngoài Worker.',
+      },
+      501
+    );
   });
 }
 

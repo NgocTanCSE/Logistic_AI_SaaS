@@ -1,4 +1,4 @@
-﻿import { Controller, Get, Post, Put, Delete, Param, Query, Body, UseGuards, NotFoundException, BadRequestException } from "@nestjs/common";
+﻿import { Controller, Get, Post, Put, Delete, Param, Query, Body, Request, UseGuards, NotFoundException, BadRequestException, ForbiddenException } from "@nestjs/common";
 import { IsString, IsNumber, IsOptional, IsArray, ValidateNested, Min } from "class-validator";
 import { Type } from "class-transformer";
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard";
@@ -93,6 +93,7 @@ export class AdminBillingController {
   @Get()
   @RequirePermissions(Permissions.BillingRead)
   async listInvoicesPaginated(
+    @Request() req: any,
     @Query("page") page: number = 1,
     @Query("limit") limit: number = 15,
   ) {
@@ -100,14 +101,24 @@ export class AdminBillingController {
       const skip = (Number(page || 1) - 1) * Number(limit || 20)
       const take = Number(limit || 20)
 
+      // Super admin xem toàn bộ; mọi role khác chỉ xem hoá đơn của tenant mình.
+      const where: any = {}
+      if (req.user?.role !== 'SUPER_ADMIN') {
+        if (!req.user?.tenant_id) {
+          throw new ForbiddenException('Tenant context is required')
+        }
+        where.tenantId = req.user.tenant_id
+      }
+
       const [data, total] = await Promise.all([
         this.prisma.invoice.findMany({
+          where,
           skip,
           take,
           include: { items: true, tenant: { select: { id: true, name: true } }, client: { select: { id: true, name: true } } },
           orderBy: { issuedAt: "desc" },
         }),
-        this.prisma.invoice.count(),
+        this.prisma.invoice.count({ where }),
       ])
 
       const totalAmount = data.reduce((sum, inv) => sum + Number(inv.totalAmount), 0)
@@ -130,6 +141,7 @@ export class AdminBillingController {
         },
       }
     } catch (error) {
+      if (error instanceof ForbiddenException) throw error
       throw new BadRequestException("Failed to fetch invoices")
     }
   }

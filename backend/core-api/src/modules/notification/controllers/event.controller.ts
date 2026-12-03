@@ -26,7 +26,9 @@ export class EventController {
     await this.notificationService.sendEmail(
       data.recipientEmail,
       'Order Created Successfully',
-      `Your tracking code is: ${data.trackingCode}`
+      `Your tracking code is: ${data.trackingCode}`,
+      undefined,
+      data.tenantId
     );
   }
 
@@ -42,7 +44,8 @@ export class EventController {
     await this.notificationService.sendPush(
       data.driverId,
       'Trip Completed',
-      'You have completed the trip. Please remit COD at the counter.'
+      'You have completed the trip. Please remit COD at the counter.',
+      data.tenantId
     );
   }
 

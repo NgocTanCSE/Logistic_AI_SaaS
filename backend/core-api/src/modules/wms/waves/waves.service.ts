@@ -1,4 +1,4 @@
-﻿import { Injectable, BadRequestException } from '@nestjs/common';
+﻿import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { WmsAllocationEngine, AllocationStrategy, InventoryItem } from 'wms-engine';
 
@@ -15,7 +15,12 @@ export class WavesService {
     }
 
     if (!orderIds || orderIds.length === 0) {
-      const orders = await this.prisma.getTenantDb().order.findMany({ where: { status: 'PENDING' }, take: 10 });
+      // Đơn chờ soạn nằm ở NEW/UNASSIGNED/PENDING_PICKUP; không có status
+      // 'PENDING' trong hệ thống nên cũ điều kiện cũ không chọn được đơn nào.
+      const orders = await this.prisma.getTenantDb().order.findMany({
+        where: { status: { in: ['NEW', 'UNASSIGNED', 'PENDING_PICKUP'] } },
+        take: 10,
+      });
       orderIds = orders.map((o: any) => o.id);
     }
     if (orderIds.length === 0) {
@@ -80,7 +85,7 @@ export class WavesService {
               `UPDATE inventory 
               SET quantity_allocated = quantity_allocated + $1,
                   version = version + 1
-              WHERE id = $2::uuid AND version = $3`,
+              WHERE id = $2 AND version = $3`,
               alloc.allocatedQuantity, alloc.inventoryId, inv.version
             );
 
@@ -103,8 +108,20 @@ export class WavesService {
 
   async listWaves() {
     return this.prisma.getTenantDb().wavePicking.findMany({
-      include: { tasks: true },
+      // Portal hiển thị mã kho trên bảng wave, nên phải kèm warehouse.
+      include: { tasks: true, warehouse: { select: { code: true, name: true } } },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  async getWave(id: string) {
+    const wave = await this.prisma.getTenantDb().wavePicking.findUnique({
+      where: { id },
+      include: { tasks: true, warehouse: true },
+    });
+    if (!wave) {
+      throw new NotFoundException(`Wave ${id} not found`);
+    }
+    return wave;
   }
 }

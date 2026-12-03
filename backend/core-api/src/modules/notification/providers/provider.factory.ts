@@ -19,6 +19,23 @@ export class ProviderFactory {
     const smsType = process.env.SMS_PROVIDER || 'console';
     const pushType = process.env.PUSH_PROVIDER || 'console';
 
+    // Production mà vẫn dùng provider console nghĩa là không có email/SMS/push
+    // nào thực sự được gửi. Phải ồn ào thay vì im lặng cho qua.
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_CONSOLE_NOTIFICATIONS !== 'true') {
+      const consoleKinds = [
+        emailType === 'console' ? 'EMAIL_PROVIDER' : null,
+        smsType === 'console' ? 'SMS_PROVIDER' : null,
+        pushType === 'console' ? 'PUSH_PROVIDER' : null,
+      ].filter(Boolean);
+
+      if (consoleKinds.length > 0) {
+        throw new Error(
+          `Notification provider đang là "console" ở môi trường production (${consoleKinds.join(', ')}). ` +
+            'Đặt provider thật (sendgrid/twilio/fcm) hoặc ALLOW_CONSOLE_NOTIFICATIONS=true nếu chấp nhận không gửi thật.',
+        );
+      }
+    }
+
     this.emailProvider = this.createEmailProvider(emailType);
     this.smsProvider = this.createSmsProvider(smsType);
     this.pushProvider = this.createPushProvider(pushType);
@@ -48,6 +65,17 @@ export class ProviderFactory {
 
   getPushProvider(): PushProvider {
     return this.pushProvider;
+  }
+
+  /** Cho biết provider đã cấu hình thật hay chỉ log ra console (simulated). */
+  isConfigured(kind: 'email' | 'sms' | 'push'): boolean {
+    const configured = {
+      email: process.env.EMAIL_PROVIDER,
+      sms: process.env.SMS_PROVIDER,
+      push: process.env.PUSH_PROVIDER,
+    }[kind];
+
+    return !!configured && configured !== 'console';
   }
 
   private createEmailProvider(type: string): EmailProvider {

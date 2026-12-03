@@ -7,6 +7,11 @@ interface TenantStore {
   schemaName?: string;
   /** Transaction client bound to the current request, when one is active. */
   tx?: any;
+  /**
+   * Đánh dấu ngữ cảnh platform (super-admin, job nền). Chỉ khi cờ này bật thì
+   * getTenantDb() mới được trả client gốc mà không có transaction.
+   */
+  platform?: boolean;
 }
 
 export const tenantContext = new AsyncLocalStorage<TenantStore>();
@@ -72,7 +77,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     callback: () => Promise<T>,
   ): Promise<T> {
     if (PrismaService.isSqlite) {
-      return this.runWithTenant({ tenantId, schemaName: 'public' }, callback);
+      // SQLite không có transaction/RLS theo tenant: đánh dấu platform để
+      // getTenantDb() trả client gốc.
+      return this.runWithTenant({ tenantId, schemaName: 'public', platform: true }, callback);
     }
 
     const safeSchema =
@@ -104,7 +111,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     const target = schemaName || 'public';
 
     if (PrismaService.isSqlite) {
-      return this.runWithTenant({ schemaName: 'public' }, callback);
+      // SQLite không có RLS: đánh dấu platform để getTenantDb() trả client gốc.
+      return this.runWithTenant({ schemaName: 'public', platform: true }, callback);
     }
 
     const ambient = tenantContext.getStore();
@@ -142,7 +150,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    */
   public async runAsPlatform<T>(callback: (db: any) => Promise<T>): Promise<T> {
     if (PrismaService.isSqlite) {
-      return callback(this);
+      // SQLite không có RLS: vẫn đánh dấu cờ platform để getTenantDb() cho
+      // phép chạy ngoài transaction thay vì ném lỗi.
+      return this.runWithTenant({ platform: true }, () => callback(this));
     }
 
     const ambient = tenantContext.getStore();
@@ -155,7 +165,10 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       const previousValue = previous[0]?.value ?? '';
       await ambient.tx.$executeRawUnsafe(`SELECT set_config('app.bypass_rls', 'on', true)`);
       try {
-        return await callback(this.asAmbientClient(ambient.tx));
+        return await this.runWithTenant(
+          { ...ambient, platform: true },
+          () => callback(this.asAmbientClient(ambient.tx)),
+        );
       } finally {
         try {
           await ambient.tx.$executeRawUnsafe(
@@ -171,7 +184,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     return this.$transaction(
       async (tx) => {
         await tx.$executeRawUnsafe(`SELECT set_config('app.bypass_rls', 'on', true)`);
-        return this.runWithTenant({ schemaName: 'public', tx }, () =>
+        return this.runWithTenant({ schemaName: 'public', platform: true, tx }, () =>
           callback(this.asAmbientClient(tx)),
         );
       },
@@ -227,15 +240,23 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   }
 
   /**
-   * Returns the request transaction client, or the base client when called
-   * outside an HTTP request (seeds, queue workers).
+   * Returns the client bound to the current request/tenant context.
+   *
+   * Fail-closed: ngoài request phải dùng `runAsPlatform` hoặc
+   * `runWithTenantRequest` một cách tường minh. Trả client gốc khi thiếu
+   * context sẽ khiến truy vấn chạy ngoài `app.tenant_id` và đọc/ghi nhầm dữ liệu.
    */
   public getTenantDb(): TenantDb {
     const store = tenantContext.getStore();
     if (store?.tx) {
       return this.asAmbientClient(store.tx);
     }
-    return this as unknown as TenantDb;
+    if (store?.platform) {
+      return this as unknown as TenantDb;
+    }
+    throw new Error(
+      'Tenant context missing: gọi getTenantDb() ngoài HTTP request phải bọc trong runAsPlatform() hoặc runWithTenantRequest().',
+    );
   }
 
   /** Kept for callers that switch schema explicitly (workers, tests). */

@@ -35,7 +35,7 @@ export class WarehousesController {
   constructor(private readonly prisma: PrismaService) {}
 
   @Get()
-  @RequirePermissions(Permissions.WarehousesManage)
+  @RequirePermissions(Permissions.WarehousesRead)
   async list() {
     try {
       return await this.prisma.getTenantDb().warehouse.findMany({ 
@@ -48,7 +48,7 @@ export class WarehousesController {
   }
 
   @Get(":id")
-  @RequirePermissions(Permissions.WarehousesManage)
+  @RequirePermissions(Permissions.WarehousesRead)
   async detail(@Param("id") id: string) {
     try {
       const warehouse = await this.prisma.getTenantDb().warehouse.findUnique({

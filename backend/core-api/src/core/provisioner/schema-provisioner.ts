@@ -25,6 +25,10 @@ const PLATFORM_TABLES = [
   'invoice_line_items',
   'payment_transactions',
   'notification_templates',
+  // Outbox thuộc lớp platform: dispatcher đọc xuyên tenant, không có RLS.
+  // Nếu nhân bản sang schema tenant thì event ghi trong request sẽ nằm ở
+  // schema đó và dispatcher (đọc public) không bao giờ thấy.
+  'outbox_events',
 ];
 
 export class SchemaProvisioner {

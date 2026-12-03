@@ -98,6 +98,9 @@ export const ROUTE_RULES: RouteRule[] = [
   { prefix: '/api/v1/mobile/auth', service: 'core-api' },
   { prefix: '/api/v1/client/auth', service: 'core-api' },
   { prefix: '/api/v1/tenant/auth', service: 'core-api' },
+  // Neutral refresh-token endpoint (`POST /auth/refresh-token`, orders module).
+  // `/auth/login` in iam is a 410 Gone stub, so this rule only forwards.
+  { prefix: '/api/v1/auth', service: 'core-api' },
 
   // --- Mobile: each sub-resource lives in a different service ---
   { prefix: '/api/v1/mobile/trips', service: 'core-api' },
@@ -111,6 +114,7 @@ export const ROUTE_RULES: RouteRule[] = [
   // --- IAM ---
   { prefix: '/api/v1/admin', service: 'core-api' },
   { prefix: '/api/v1/tenant', service: 'core-api' },
+  { prefix: '/api/v1/branches', service: 'core-api' },
   { prefix: '/api/v1/api-keys', service: 'core-api' },
   { prefix: '/api/v1/metrics', service: 'core-api' },
 
@@ -119,8 +123,16 @@ export const ROUTE_RULES: RouteRule[] = [
   { prefix: '/api/v1/clients', service: 'core-api' },
   { prefix: '/api/v1/tracking', service: 'core-api' },
   { prefix: '/api/v1/webhooks', service: 'core-api' },
+  // RMA controller is declared with an empty `@Controller()` and puts the
+  // resource in the method path (`return-requests/:id/...`, `return-reasons`).
+  // Without these two rules the requests never matched any prefix and fell
+  // through the proxy, so the tenant portal saw a 404 on every RMA action.
+  { prefix: '/api/v1/return-requests', service: 'core-api' },
+  { prefix: '/api/v1/return-reasons', service: 'core-api' },
 
   // --- Inventory / WMS ---
+  // `inventory/putaway-suggestion` nằm dưới `/api/v1/inventory` (core-api WMS).
+  // Không có route putaway riêng ở path gốc, nên không thêm rule mới.
   { prefix: '/api/v1/inventory', service: 'core-api' },
   { prefix: '/api/v1/products', service: 'core-api', timeoutMs: 120000 },
   { prefix: '/api/v1/warehouses', service: 'core-api' },
@@ -129,6 +141,10 @@ export const ROUTE_RULES: RouteRule[] = [
   { prefix: '/api/v1/tasks', service: 'core-api' },
   { prefix: '/api/v1/waves', service: 'core-api' },
   // Legacy alias used by the tenant portal sidebar (`/wms/*`).
+  // Rule này chỉ khớp đúng segment `/api/v1/wms` (và con của nó) rồi bỏ tiền tố;
+  // `/api/v1/wmsx` không khớp vì matchRoute yêu cầu ranh giới segment. Vì vậy
+  // nó không thể nuốt `/api/v1/waves`, `/api/v1/bins`... — những path đó có rule
+  // riêng dưới đây.
   {
     prefix: '/api/v1/wms',
     service: 'core-api',
@@ -136,6 +152,9 @@ export const ROUTE_RULES: RouteRule[] = [
   },
 
   // --- Logistics ---
+  // `/api/v1/logistics/finance/*` (chi phí, SOS góc nhìn tài chính) và
+  // `/api/v1/logistics/sos`, `/api/v1/logistics/returns` đều nằm dưới rule cha
+  // `/api/v1/logistics`, nên không khai báo rule riêng cho chúng.
   { prefix: '/api/v1/logistics', service: 'core-api' },
   { prefix: '/api/v1/finance', service: 'core-api' },
   { prefix: '/api/v1/trips', service: 'core-api' },
@@ -193,6 +212,13 @@ export const PUBLIC_PATHS = [
   '/api/v1/admin/auth',
   '/api/v1/client/auth',
   '/api/v1/mobile/auth',
+  // `POST /api/v1/auth/refresh-token` is reached *because* the access token
+  // expired, so it cannot require one; core-api verifies the refresh token with
+  // the separate refresh secret. `POST /api/v1/auth/login` stays reachable too
+  // so the deprecated endpoint can answer with its 410 Gone hint instead of a
+  // misleading 401. No other path under `/api/v1/auth` exists.
+  '/api/v1/auth/refresh-token',
+  '/api/v1/auth/login',
 ];
 
 /**

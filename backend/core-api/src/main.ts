@@ -6,8 +6,6 @@ import { Transport, MicroserviceOptions } from '@nestjs/microservices';
 import helmet from 'helmet';
 import * as Sentry from '@sentry/node';
 import { AppModule } from './app.module';
-import { HttpExceptionFilter } from './core/http/http-exception.filter';
-import { RequestLoggingInterceptor } from './core/http/request-logging.interceptor';
 
 const logger = new Logger('CoreAPI-Bootstrap');
 
@@ -37,8 +35,8 @@ async function bootstrap() {
 
   app.use(helmet());
 
-  app.useGlobalFilters(new HttpExceptionFilter());
-  app.useGlobalInterceptors(new RequestLoggingInterceptor());
+  // Filter/interceptor đăng ký trong AppModule qua APP_FILTER/APP_INTERCEPTOR
+  // để có DI (MetricsService), không `new` ở đây nữa.
 
   app.useGlobalPipes(new ValidationPipe({
     whitelist: true,

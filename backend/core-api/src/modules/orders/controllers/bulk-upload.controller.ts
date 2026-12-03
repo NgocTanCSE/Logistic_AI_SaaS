@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as fs from 'fs';
 import * as ExcelJS from 'exceljs';
 import { JwtAuthGuard } from '../../../core/auth/jwt-auth.guard';
+import { Permissions, PermissionsGuard, RequirePermissions } from 'shared-types';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { OutboxService } from '../../../core/outbox/outbox.service';
 import { ApiTags } from '@nestjs/swagger';
@@ -20,7 +21,7 @@ const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 
 @ApiTags('Bulk Upload')
 @Controller('orders/bulk')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 export class BulkUploadController {
   private readonly logger = new Logger('BulkUploadController');
 
@@ -30,6 +31,9 @@ export class BulkUploadController {
   ) {}
 
   @Post('upload')
+  // Trước đây route chỉ có JwtAuthGuard: mọi tài khoản đã đăng nhập (kể cả
+  // DRIVER/CUSTOMER_CLIENT) đều tạo được đơn hàng loạt.
+  @RequirePermissions(Permissions.OrdersCreate)
   @UseInterceptors(FileInterceptor('file', { 
     storage: diskStorage({ destination: os.tmpdir() }),
     limits: { fileSize: MAX_FILE_SIZE },

@@ -2,8 +2,11 @@ use axum::{routing::any, Router};
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-/// Báo cáo tenant: tổng hợp, đúng hạn, chi phí, đội xe. Chỉ yêu cầu người gọi
-/// đã xác thực, không cần quyền cụ thể vì dữ liệu bó tenant.
+/// Báo cáo tenant — KHUNG CHỜ PORT: tổng hợp, đúng hạn, chi phí, đội xe.
+///
+/// Handler CHỈ kiểm người gọi đã xác thực, KHÔNG kiểm quyền `report:read` (khác
+/// với các module khác), rồi trả 501; số liệu thật ở `backend/core-api` — nơi
+/// có kiểm quyền đầy đủ.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/reports/summary", any(guard))

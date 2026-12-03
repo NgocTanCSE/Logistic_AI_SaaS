@@ -1,4 +1,5 @@
-﻿import { Controller, Get, Post, Patch, Body, Param, UseGuards, Logger, InternalServerErrorException, NotFoundException, BadRequestException, ForbiddenException } from "@nestjs/common"
+﻿import { Controller, Get, Post, Patch, Body, Param, UseGuards, Logger, InternalServerErrorException, NotFoundException, BadRequestException, ConflictException } from "@nestjs/common"
+import * as crypto from "crypto"
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard"
 import { PermissionsGuard, RequirePermissions, Permissions } from "shared-types"
 import { PrismaService } from "../../../core/prisma/prisma.service"
@@ -16,10 +17,16 @@ export class ReturnsController {
     private readonly outbox: OutboxService,
   ) {}
 
+  /** RMA-YYYYMMDD-XXXXXXXX với hậu tố hex 8 ký tự từ CSPRNG (không dùng Math.random). */
   private generateReturnCode(): string {
     const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "")
-    const randomSuffix = Math.floor(Math.random() * 100000).toString().padStart(5, "0")
+    const randomSuffix = crypto.randomBytes(4).toString("hex")
     return `RMA-${dateStr}-${randomSuffix}`
+  }
+
+  /** Prisma unique violation (P2002) trên returnCode → sinh mã khác và thử lại. */
+  private isReturnCodeCollision(error: any): boolean {
+    return error?.code === "P2002"
   }
 
   @Post("orders/:orderId/return-requests")
@@ -42,43 +49,62 @@ export class ReturnsController {
         throw new BadRequestException("Return request must have at least one item")
       }
 
-      return await this.prisma.getTenantDb().$transaction(async (tx: any) => {
-        const returnRequest = await tx.returnRequest.create({
-          data: {
-            returnCode: this.generateReturnCode(),
-            orderId,
-            reasonId: body.reasonId,
-            reasonNote: body.reasonNote,
-            returnType: body.returnType || "REFUND",
-            status: "PENDING",
-            items: {
-              create: body.items.map((item: any) => ({
-                productId: item.productId,
-                quantityRequested: item.quantity,
-              }))
-            }
-          },
-          include: { items: true }
-        })
+      // Tối đa 3 lần: hậu tố ngẫu nhiên có thể trùng unique [tenantId, returnCode].
+      // Chỉ retry khi đúng lỗi P2002; lỗi khác thoát ngay để không che sự cố.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          return await this.prisma.getTenantDb().$transaction(async (tx: any) => {
+            const returnRequest = await tx.returnRequest.create({
+              data: {
+                returnCode: this.generateReturnCode(),
+                orderId,
+                reasonId: body.reasonId,
+                reasonNote: body.reasonNote,
+                returnType: body.returnType || "REFUND",
+                status: "PENDING",
+                items: {
+                  create: body.items.map((item: any) => ({
+                    productId: item.productId,
+                    quantityRequested: item.quantity,
+                  }))
+                }
+              },
+              include: { items: true }
+            })
 
-        await tx.orderTrackingEvent.create({
-          data: {
-            orderId,
-            status: "RETURN_REQUESTED",
-            description: `Return request ${returnRequest.returnCode} created`
+            await tx.orderTrackingEvent.create({
+              data: {
+                orderId,
+                status: "RETURN_REQUESTED",
+                description: `Return request ${returnRequest.returnCode} created`
+              }
+            })
+
+            // Outbox: ghi event trong cùng transaction với yêu cầu trả hàng.
+            await this.outbox.enqueue(
+              { channel: 'KAFKA', topic: 'return.requested', payload: returnRequest },
+              tx,
+            )
+
+            return returnRequest
+          })
+        } catch (error) {
+          if (this.isReturnCodeCollision(error) && attempt < 3) {
+            this.logger.warn(`Return code collision, retrying (attempt ${attempt})`)
+            continue
           }
-        })
+          throw error
+        }
+      }
 
-        // Outbox: ghi event trong cùng transaction với yêu cầu trả hàng.
-        await this.outbox.enqueue(
-          { channel: 'KAFKA', topic: 'return.requested', payload: returnRequest },
-          tx,
-        )
-
-        return returnRequest
-      })
+      // Không tới được đây trong luồng bình thường; giữ để TypeScript thấy
+      // hàm luôn trả về hoặc ném lỗi.
+      throw new ConflictException("Could not allocate a unique return code")
     } catch (error) {
-      if (error instanceof NotFoundException || error instanceof BadRequestException) throw error
+      if (error instanceof NotFoundException || error instanceof BadRequestException || error instanceof ConflictException) throw error
+      if (this.isReturnCodeCollision(error)) {
+        throw new ConflictException("Could not allocate a unique return code")
+      }
       this.logger.error(`Failed to create return request: ${error instanceof Error ? error.message : "Unknown"}`)
       throw new InternalServerErrorException("Failed to create return request")
     }

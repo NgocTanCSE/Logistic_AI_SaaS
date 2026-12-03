@@ -115,7 +115,11 @@ services:
       - DATABASE_URL=postgresql://${POSTGRES_USER:-root}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-smartlogi}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       - APP_DB_USER=${APP_DB_USER:-smartlogi_app}
-      - SEED_ON_START=${SEED_ON_START:-true}
+      - SEED_ON_START=${SEED_ON_START:-false}
+      # Seeding is opt-in; when enabled, SEED_SUPER_ADMIN_PASSWORD and
+      # SEED_TENANT_PASSWORD must be set (production aborts without them).
+      - SEED_SUPER_ADMIN_PASSWORD=${SEED_SUPER_ADMIN_PASSWORD:-}
+      - SEED_TENANT_PASSWORD=${SEED_TENANT_PASSWORD:-}
       # Destructive: only set to true when you explicitly want a clean reseed.
       - FORCE_RESEED=${FORCE_RESEED:-false}
     depends_on:
@@ -125,9 +129,8 @@ services:
       - smartlogi-net
 
   # --- Core API (modular monolith: IAM / WMS / Orders / Logistics / Customer) ---
-  # 3B: core-api gom dần các service NestJS vào một ứng dụng. Bật từng
-  # nhóm route bằng CORE_API_ENABLED=true ở api-gateway (mặc định false cho
-  # tới khi đã kiểm chứng runtime).
+  # Toàn bộ API NestJS nằm trong một ứng dụng duy nhất, global prefix `api/v1`;
+  # api-gateway chuyển tiếp mọi route nghiệp vụ xuống đây qua CORE_API_URL.
   core-api:
     build:
       context: .
@@ -146,8 +149,6 @@ services:
       # --- module Orders (Kafka producer) ---
       - KAFKA_BROKERS=${KAFKA_BROKERS:-kafka:29092}
       # --- module Logistics (BullMQ, AI worker, S3) ---
-      - REDIS_HOST=${REDIS_HOST:-redis}
-      - REDIS_PORT=${REDIS_PORT:-6379}
       - AI_WORKER_URL=${AI_WORKER_URL:-http://host.docker.internal:8787}
       - AI_API_KEY=${AI_API_KEY:-}
       - S3_ENDPOINT=${S3_ENDPOINT:-http://s3:4566}
@@ -278,7 +279,7 @@ services:
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       - GOOGLE_CALLBACK_URL=${GOOGLE_CALLBACK_URL:-http://localhost:8081/api/v1/admin/auth/google/callback}
-      - CORE_API_URL=http://core-api:8081
+      - CORE_API_URL=${CORE_API_URL:-http://core-api:8081}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:4001,http://localhost:4002,http://localhost:4003,http://localhost:4004}
       - GATEWAY_RATE_LIMIT=${GATEWAY_RATE_LIMIT:-1000}
       - SENTRY_DSN=${SENTRY_DSN:-}
@@ -314,11 +315,12 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
         NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+        NEXT_PUBLIC_DATA_SOURCE: ${NEXT_PUBLIC_DATA_SOURCE:-mock}
     ports:
       - "4002:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=/api/v1
-      - NEXT_PUBLIC_GOOGLE_CLIENT_ID=${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+      # NEXT_PUBLIC_* được nhúng vào bundle lúc build — xem build.args ở trên.
+      # Đặt ở runtime không có tác dụng với trình duyệt.
       - API_INTERNAL_URL=http://api-gateway:3000/api/v1
     depends_on:
       api-gateway:
@@ -333,11 +335,11 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
         NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+        NEXT_PUBLIC_DATA_SOURCE: ${NEXT_PUBLIC_DATA_SOURCE:-mock}
     ports:
       - "4001:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=/api/v1
-      - NEXT_PUBLIC_GOOGLE_CLIENT_ID=${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+      # NEXT_PUBLIC_* được nhúng vào bundle lúc build — xem build.args ở trên.
       - API_INTERNAL_URL=http://api-gateway:3000/api/v1
     depends_on:
       api-gateway:
@@ -352,11 +354,11 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
         NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+        NEXT_PUBLIC_DATA_SOURCE: ${NEXT_PUBLIC_DATA_SOURCE:-mock}
     ports:
       - "4003:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=/api/v1
-      - NEXT_PUBLIC_GOOGLE_CLIENT_ID=${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+      # NEXT_PUBLIC_* được nhúng vào bundle lúc build — xem build.args ở trên.
       - API_INTERNAL_URL=http://api-gateway:3000/api/v1
     depends_on:
       api-gateway:
@@ -371,11 +373,11 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
         NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+        NEXT_PUBLIC_DATA_SOURCE: ${NEXT_PUBLIC_DATA_SOURCE:-mock}
     ports:
       - "4004:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=/api/v1
-      - NEXT_PUBLIC_GOOGLE_CLIENT_ID=${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+      # NEXT_PUBLIC_* được nhúng vào bundle lúc build — xem build.args ở trên.
       - API_INTERNAL_URL=http://api-gateway:3000/api/v1
     depends_on:
       api-gateway:

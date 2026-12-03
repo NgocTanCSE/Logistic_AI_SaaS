@@ -3,9 +3,12 @@ use domain::Permission;
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-/// Logistics: trips, drivers, vehicles, geofences, SOS, returns. Hai path
-/// `_optimize`-thứ (optimal) và `fuel/predict` đã có sẵn ở `ai.rs`, nên không
-/// đăng lại ở đây, kẻo matchit báo xung đột node wildcard.
+/// Logistics — KHUNG CHỜ PORT: trips, drivers, vehicles, geofences, SOS, returns.
+///
+/// Hai path `optimize` và `fuel/predict` đã có ở `ai.rs` nên không đăng lại,
+/// kẻo matchit báo xung đột node wildcard. Mọi handler ở đây chỉ kiểm một cổng
+/// quyền read chung (thêm `trip:self` cho tài xế) rồi trả 501; chưa tách quyền
+/// theo từng nhóm. Hành vi thật vẫn ở `backend/core-api`.
 pub fn router() -> Router<AppState> {
     Router::new()
         // chuyến

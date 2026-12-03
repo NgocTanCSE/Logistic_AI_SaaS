@@ -1,12 +1,16 @@
-// Cloudflare-safe replacement for the old OR-Tools VRP solver.
-// OR-Tools (native CP-SAT) cannot run inside a Worker, so this implements a
-// nearest-neighbour + capacity-feasible insertion heuristic followed by a
-// 2-opt local search. The output shape matches the old `sync_solve_routing`
-// contract exactly:
+// Heuristic VRP solver that runs inside a Cloudflare Worker.
+//
+// Đây KHÔNG phải OR-Tools và cũng không phải VRPTW: Cloudflare Worker không chạy
+// được solver native, nên file này cài nearest-neighbour + capacity-feasible
+// insertion rồi tinh chỉnh bằng 2-opt. Output giữ đúng hợp đồng cũ
+// `sync_solve_routing`:
 //   { ok, routes: [{ vehicle_id, route:[{id,lat,lng}], distance_meters, stops }],
 //     total_distance_meters, total_vehicles }
-// Route distances use haversine * 1.41 (int) to stay byte-compatible with the
-// legacy solver's distance matrix.
+//
+// Giới hạn cần biết (đừng gọi đây là "VRPTW"): KHÔNG có time window, KHÔNG có
+// ma trận đường thật. Khoảng cách là haversine * 1.41 (hệ số đường vòng) làm
+// tròn xuống, `capacity` tính bằng đơn vị nhu cầu (demand) chứ không phải kg
+// hay m3. `meta` trong kết quả ghi rõ những giới hạn này.
 
 export interface Location {
   id: string;
@@ -29,6 +33,25 @@ export interface RoutingResult {
   total_distance_meters?: number;
   total_vehicles?: number;
   error?: string;
+  /** Mô tả thuật toán thực sự đã chạy, để client không hiểu nhầm là OR-Tools. */
+  meta?: {
+    solver: string;
+    time_windows: boolean;
+    road_matrix: boolean;
+    distance_model: string;
+    capacity_unit: string;
+  };
+}
+
+/** Giới hạn của heuristic — luôn kèm trong response để không quảng cáo quá khả năng. */
+function solverMeta(): NonNullable<RoutingResult['meta']> {
+  return {
+    solver: 'nearest-neighbour+2-opt',
+    time_windows: false,
+    road_matrix: false,
+    distance_model: 'haversine*1.41',
+    capacity_unit: 'demand_units',
+  };
 }
 
 const EARTH_R = 6371000; // metres
@@ -86,9 +109,13 @@ export function solveRouting(
   vehicles: Vehicle[],
   depotIndex: number
 ): RoutingResult {
-  if (!locations || !vehicles) return { ok: false, error: 'Missing locations or vehicles' };
+  if (!locations || !vehicles) return { ok: false, error: 'Missing locations or vehicles', meta: solverMeta() };
   if (depotIndex < 0 || depotIndex >= locations.length)
-    return { ok: false, error: `Depot index ${depotIndex} out of range (0-${locations.length - 1})` };
+    return {
+      ok: false,
+      error: `Depot index ${depotIndex} out of range (0-${locations.length - 1})`,
+      meta: solverMeta(),
+    };
 
   // Precompute distance matrix (symmetric).
   const n = locations.length;
@@ -137,7 +164,8 @@ export function solveRouting(
     const optimized = twoOpt(locations, order);
     const distance = routeDistance(locations, optimized);
 
-    // Build the emitted route (drop the repeated closing depot to mirror OR-Tools output).
+    // Build the emitted route (drop the repeated closing depot so stop count
+    // giống hợp đồng cũ: depot đóng vòng không bị tính hai lần).
     const route = optimized.slice(0, -1).map((idx) => ({
       id: locations[idx].id,
       lat: locations[idx].lat,
@@ -148,7 +176,7 @@ export function solveRouting(
       vehicle_id: vehicle.id,
       route,
       distance_meters: distance,
-      stops: route.length - 2, // exclude depot start/end (matches legacy)
+      stops: route.length - 2, // chỉ đếm điểm giao, không tính depot đầu/cuối
     });
     totalDistance += distance;
   }
@@ -164,6 +192,7 @@ export function solveRouting(
       total_distance_meters: totalDistance,
       total_vehicles: valid.length,
       error: `No feasible solution: ${unassigned.size} location(s) unassigned`,
+      meta: solverMeta(),
     };
   }
 
@@ -172,5 +201,6 @@ export function solveRouting(
     routes: valid,
     total_distance_meters: totalDistance,
     total_vehicles: valid.length,
+    meta: solverMeta(),
   };
 }

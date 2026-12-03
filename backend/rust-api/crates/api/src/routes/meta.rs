@@ -8,13 +8,24 @@ use crate::state::AppState;
 struct RouteInfo {
     service: &'static str,
     contract: &'static str,
+    /// Route trả dữ liệu thật (hiện chỉ health và meta; các route AI tổng hợp
+    /// nằm riêng trong `synthetic`).
     implemented: Vec<&'static str>,
+    /// Route AI trả dữ liệu tổng hợp tất định — KHÔNG gọi model, không đọc DB.
+    synthetic: Vec<&'static str>,
+    /// Route đã khai báo nhưng handler hiện trả 501.
     pending: Vec<&'static str>,
+    /// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
+    notes: Vec<&'static str>,
 }
 
 const IMPLEMENTED: &[&str] = &[
     "GET /api/v1/health",
     "GET /api/v1/meta/routes",
+];
+
+/// AI routes trả dữ liệu tổng hợp tất định, không có model thật phía sau.
+const SYNTHETIC: &[&str] = &[
     "POST /api/v1/logistics/trips/optimize",
     "POST /api/v1/logistics/trips/:id/optimize",
     "GET /api/v1/logistics/drivers/ranking",
@@ -24,6 +35,11 @@ const IMPLEMENTED: &[&str] = &[
     "GET /api/v1/anomalies",
     "POST /api/v1/ai-insights/decide",
     "POST /api/v1/admin/ai-insights/:id/decision",
+];
+
+const NOTES: &[&str] = &[
+    "Phần lớn route trả 501 not_implemented; chỉ health, meta và nhóm AI tổng hợp trả dữ liệu.",
+    "Nhóm AI trả dữ liệu tổng hợp tất định (synthetic), không gọi model, không đọc dữ liệu tenant.",
 ];
 
 const PENDING: &[&str] = &[
@@ -334,6 +350,8 @@ async fn routes() -> Json<Envelope<RouteInfo>> {
         service: "smartlogi-rust-api",
         contract: "/api/v1 (shared with backend/core-api)",
         implemented: IMPLEMENTED.to_vec(),
+        synthetic: SYNTHETIC.to_vec(),
         pending: PENDING.to_vec(),
+        notes: NOTES.to_vec(),
     }))
 }

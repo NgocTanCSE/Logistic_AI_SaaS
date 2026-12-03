@@ -2,8 +2,8 @@ use axum::{routing::any, Router};
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-/// Platform administration. Only `SUPER_ADMIN` passes, matching the
-/// `admin-portal` scope.
+/// Platform administration — KHUNG CHỜ PORT. Chỉ `SUPER_ADMIN` qua được cổng
+/// quyền, sau đó handler trả 501. Hành vi thật ở `backend/core-api`.
 pub fn router() -> Router<AppState> {
     Router::new()
         // khách hàng doanh nghiệp

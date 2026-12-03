@@ -1,17 +1,18 @@
 import { Injectable, Inject, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { ClientKafka } from '@nestjs/microservices';
+import { lastValueFrom } from 'rxjs';
 
 /**
  * Producer Kafka dùng chung (module Orders + outbox dispatcher).
  *
- * Nếu Kafka chưa kết nối được, event được đẩy vào buffer bộ nhớ để không
- * làm hỏng luồng nghiệp vụ.
+ * `ClientKafka.emit` trả Observable: nếu không subscribe/await thì message
+ * KHÔNG được gửi đi. Vì vậy emit là async và ném lỗi khi Kafka chưa kết nối —
+ * outbox sẽ giữ event và retry, thay vì buffer im lặng trong RAM.
  */
 @Injectable()
 export class KafkaEventService implements OnModuleInit {
   private readonly logger = new Logger('KafkaEventService');
   private connected = false;
-  private eventBuffer: { topic: string; message: string }[] = [];
 
   constructor(
     @Optional() @Inject('KAFKA_SERVICE') private readonly kafkaClient: ClientKafka | null,
@@ -19,40 +20,31 @@ export class KafkaEventService implements OnModuleInit {
 
   async onModuleInit() {
     if (!this.kafkaClient) {
-      this.logger.warn('Kafka client not registered. Events will be buffered in memory.');
+      this.logger.warn('Kafka client not registered. Events will fail and be retried by outbox.');
       return;
     }
     try {
       await this.kafkaClient.connect();
       this.connected = true;
       this.logger.log('Kafka producer connected');
-      if (this.eventBuffer.length > 0) {
-        const buffered = this.eventBuffer;
-        this.eventBuffer = [];
-        for (const evt of buffered) {
-          this.kafkaClient.emit(evt.topic, evt.message);
-        }
-      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Unknown error';
-      this.logger.warn(`Failed to connect to Kafka: ${msg}. Events will be buffered in memory.`);
+      this.logger.warn(`Failed to connect to Kafka: ${msg}. Events will be retried by outbox.`);
     }
   }
 
-  emit(topic: string, message: any): void {
-    const payload = JSON.stringify(message);
+  async emit(topic: string, message: any): Promise<void> {
     if (!this.kafkaClient || !this.connected) {
-      this.eventBuffer.push({ topic, message: payload });
-      this.logger.warn(`Kafka not connected — buffered event: ${topic}`);
-      return;
+      throw new Error('Kafka not connected');
     }
+
+    const payload = JSON.stringify(message);
     try {
-      this.kafkaClient.emit(topic, payload);
+      await lastValueFrom(this.kafkaClient.emit(topic, payload));
     } catch (e) {
-      this.logger.error(
-        `Kafka emit failed for topic ${topic}: ${e instanceof Error ? e.message : 'Unknown'}`,
-      );
-      this.eventBuffer.push({ topic, message: payload });
+      const msg = e instanceof Error ? e.message : 'Unknown error';
+      this.logger.error(`Kafka emit failed for topic ${topic}: ${msg}`);
+      throw e;
     }
   }
 

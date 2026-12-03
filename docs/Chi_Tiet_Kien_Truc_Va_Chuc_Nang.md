@@ -1,7 +1,7 @@
 # Bóc Tách Chi Tiết Kiến Trúc 4 Tầng (BE, FE, API, Data) & Danh Mục Chức Năng Hệ Thống SmartLogi AI SaaS
 
 > **Dự án**: Nền tảng Quản lý Kho bãi & Điều vận Thông minh Đa Khách thuê (SmartLogi AI SaaS WMS/TMS)  
-> **Kiến trúc**: Microservices Hướng Sự Kiện (Event-Driven) + Multi-Tenancy Dynamic Schema + Go Ingestion + Python OR-Tools VRP  
+> **Kiến trúc**: NestJS modular monolith (`backend/core-api`) + Multi-Tenancy (schema + RLS) + Go Ingestion + VRP heuristic JS (không có time window)  
 > **Cập nhật ngày**: 06/09/2026
 
 ---
@@ -10,7 +10,7 @@
 1. [Tổng Quan Kiến Trúc Kỹ Thuật Hệ Thống](#1-tổng-quan-kiến-trúc-kỹ-thuật-hệ-thống)
 2. [Bóc Tách Tầng Backend (BE Layer)](#2-bóc-tách-tầng-backend-be-layer)
 3. [Bóc Tách Tầng Frontend & Thiết Bị (FE Layer)](#3-bóc-tách-tầng-frontend--thiết-bị-fe-layer)
-4. [Bóc Tách Tầng Giao Tiếp API & Event Mesh (API Layer)](#4-bóc-tách-tầng-giao-tiếp-api--event-mesh-api-layer)
+4. [Bóc Tách Tầng Giao Tiếp API & Sự Kiện Bất Đồng Bộ (API Layer)](#4-bóc-tách-tầng-giao-tiếp-api--sự-kiện-bất-đồng-bộ-api-layer)
 5. [Bóc Tách Tầng Dữ Liệu & Multi-Tenancy (Data Layer)](#5-bóc-tách-tầng-dữ-liệu--multi-tenancy-data-layer)
 6. [Đặc Tả Chi Tiết Từng Chức Năng Nghiệp Vụ](#6-đặc-tả-chi-tiết-từng-chức-năng-nghiệp-vụ)
 
@@ -24,186 +24,281 @@ SmartLogi AI SaaS là nền tảng quản lý chuỗi cung ứng khép kín tíc
 [Khách hàng / Quản lý Kho / Điều phối viên / Tài xế]
                          │
                          ▼
-        [Lớp Giao Diện Đa Cổng (5 Next.js Apps)]
-(Admin Portal, Tenant Portal, Pack Station Web, Driver PWA)
+        [Lớp Giao Diện Đa Cổng (4 Next.js portal + 1 Expo app)]
+(Admin Portal, Tenant Portal, Customer Portal, Pack Station Web, Driver App)
                          │
                          ▼
-             [Kong API Gateway / Ingress]
-     (Tenant Header Filter, Rate Limit, SSL Term)
+              [api-gateway — NestJS (:3000)]
+      (verify JWT ở edge, rate limit, proxy longest-prefix)
+                         │
+                         ▼
+      [core-api — NestJS modular monolith (:8081)]
+      (iam, wms, orders, logistics, customer, notification)
                          │
      ┌───────────────────┼───────────────────┐
      ▼                   ▼                   ▼
-[IAM Service]    [Inventory WMS]     [Logistics TMS]
-  (:3001)            (:3002)             (:3003)
-     │                   │                   │
-     └─────────────┬─────┴─────────────┬─────┘
-                   ▼                   ▼
-     [Go GPS Ingestion - :8080]  [AI VRP Engine - :5000]
-     (Goroutines, WebSocket)     (Google OR-Tools, OSRM)
-                   │                   │
-                   └─────────┬─────────┘
-                             ▼
-              [Apache Kafka Event Mesh Cluster]
-           (Topics: orders.events, gps.telemetry)
-                             │
-     ┌───────────────────────┼───────────────────────┐
-     ▼                       ▼                       ▼
-[PostgreSQL Multi-Schema] [Redis 7 + Redis GEO]  [MinIO S3 ePOD]
- (Dynamic search_path)     (Geohash, Latency<2ms) (Ảnh giao hàng)
+[gps-ingestion]     [webhook-service]    [ai-worker]
+ (Go, UDP :8091)      (Go, :8092)      (Cloudflare Worker:
+       │                   │            VRP heuristic + LLM)
+       └─────────┬─────────┘
+                 ▼
+   [PostgreSQL + PostGIS — schema-per-tenant + RLS]
+   [Redis (rate limit, webhook queue)]  [S3/LocalStack: ảnh ePOD]
 ```
+
+Không có Kong, không có OR-Tools/OSRM, không có service Python. `backend/rust-api`
+(axum) đang được port dần và hiện trả `501` ở hầu hết route.
 
 ---
 
 ## 2. Bóc Tách Tầng Backend (BE Layer)
 
-### 2.1. Ngăn Xếp Công Nghệ Đa Ngôn Ngữ (Polyglot Backend)
-- **Dịch vụ Lõi Nghiệp vụ**: Node.js 20 LTS, NestJS 10.x, TypeScript 5.4.
-- **Dịch vụ Nạp Tọa độ Siêu Tốc**: Go (Golang 1.22), Goroutines xử lý đồng thời 50,000 kết nối GPS Socket, memory footprint cực thấp (<30MB).
-- **Động cơ Trí tuệ Nhân tạo**: Python 3.11, Google OR-Tools 9.8, FastAPI, NumPy, SciPy giải bài toán quy hoạch tuyến xe vận tải đa ràng buộc (VRPTW).
-- **Thông điệp & Sự kiện**: Apache Kafka 3.6 (Strimzi Operator), Zookeeper, KafkaJS.
-- **Bộ đệm & Chỉ mục Địa lý**: Redis 7 Cluster, Redis GEO (`GEOADD`, `GEORADIUS`).
+### 2.1. Ngăn Xếp Công Nghệ (Polyglot)
 
-### 2.2. Danh Mục Các Vi Dịch Vụ Độc Lập (`services/`)
+- **Dịch vụ Lõi Nghiệp vụ**: Node.js 20 LTS, NestJS, TypeScript. Một ứng dụng duy
+  nhất `backend/core-api`, chia module trong nội bộ (`iam`, `wms`, `orders`,
+  `logistics`, `customer`, `notification`), global prefix `api/v1`.
+- **Dịch vụ Nạp Tọa độ**: Go 1.21 (`backend/gps-ingestion-service`), chỉ dùng
+  `pgx/v5` + PostgreSQL/PostGIS, nhận bản tin qua UDP `:8091` và expose health
+  `:8090`. Không có Redis, không có Kafka.
+- **Phát webhook**: Go 1.21 (`backend/webhook-service`, `:8092`), dùng Redis cho
+  retry/queue.
+- **Động cơ AI**: Cloudflare Worker (`workers/ai-worker`, Hono). VRP là heuristic
+  JS (nearest-neighbour + capacity insertion + 2-opt, khoảng cách haversine × 1.41,
+  **không có ràng buộc khung giờ**). Dự báo gọi LLM qua Workers AI (`AI` binding),
+  fallback OpenAI nếu có `OPENAI_API_KEY`, cuối cùng là hàm tất định. Không có model
+  ML tự huấn luyện.
+- **Bộ đệm**: Redis 7 dùng cho rate limit ở gateway và hàng đợi webhook. Không dùng
+  Redis GEO cho lộ trình.
+- **Định vị địa chỉ**: `GeocodingService` gọi Nominatim (OpenStreetMap) trước, rồi
+  Google Geocoding nếu có `GOOGLE_GEOCODING_API_KEY`; không có service nội bộ và
+  không có dữ liệu đường đi thật.
+- **Backend thay thế**: `backend/rust-api` (axum) — đang port dần, hiện trả `501`
+  ở hầu hết route.
 
-| Vi Dịch Vụ | Cổng | Ngôn Ngữ / Framework | Trách Nhiệm & Vai Trò Nghiệp Vụ |
+### 2.2. Danh Mục Thành Phần Backend
+
+| Thành Phần | Cổng | Ngôn Ngữ / Framework | Trách Nhiệm & Vai Trò Nghiệp Vụ |
 |---|:---:|---|---|
-| `api-gateway` | `8000` | Kong / Express Gateway | Định tuyến lưu lượng, xác thực token JWT, trích xuất Header `x-tenant-id` |
-| `iam-service` | `3001` | NestJS / TypeScript | Quản lý định danh tổ chức khách thuê (Tenants), người dùng, phân quyền RBAC |
-| `inventory-service` | `3002` | NestJS / TypeScript | Quản trị kho (WMS): Quản lý sơ đồ Bin, nhập hàng ASN, Wave picking, kiểm kê |
-| `logistics-service` | `3003` | NestJS / TypeScript | Quản trị vận tải (TMS): Quản lý đội xe, lộ trình chuyến xe, điểm dừng, COD |
-| `order-service` | `3004` | NestJS / TypeScript | Tiếp nhận đơn hàng, xác thực địa chỉ, chuyển trạng thái vòng đời đơn |
-| `customer-api` | `3005` | NestJS / TypeScript | Cổng API dành riêng cho khách hàng tạo đơn và theo dõi vị trí kiện hàng |
-| `notification-service` | `3006` | NestJS / TypeScript | Gửi thông báo SMS, Email và Webhook trạng thái giao hàng cho đối tác |
-| `webhook-service` | `3007` | NestJS / TypeScript | Bắn sự kiện ra hệ thống ERP ngoại vi (SAP, Odoo, Shopee, TikTok Shop) |
-| `gps-ingestion-service`| `8080` | Go (Golang) | Nhận dòng dữ liệu telemetry tọa độ GPS từ xe, nạp vào Kafka và Redis GEO |
-| `ai-service` | `5000` | Python / FastAPI | Lõi giải thuật VRP: Tối ưu tuyến giao hàng đa phương tiện thời gian thực |
+| `api/api-gateway` | `3000` | NestJS / Express middleware | Định tuyến longest-prefix, verify JWT ở edge, rate limit, chuyển tiếp xuống core-api/Go/Worker |
+| `backend/core-api` — module `iam` | `8081` | NestJS / TypeScript | Tenant, người dùng, vai trò, phân quyền RBAC, billing, audit log |
+| `backend/core-api` — module `wms` | `8081` | NestJS / TypeScript | Bin/zone, nhập kho, putaway, wave picking, kiểm kê, điều chỉnh tồn |
+| `backend/core-api` — module `logistics` | `8081` | NestJS / TypeScript | Chuyến xe, điểm dừng, đội xe, tài xế, geofence, GPS batch, COD, chi phí |
+| `backend/core-api` — module `orders` | `8081` | NestJS / TypeScript | Tiếp nhận đơn, vòng đời trạng thái, gán chuyến, tracking code |
+| `backend/core-api` — module `customer` | `8081` | NestJS / TypeScript | API cho customer portal: đơn, tồn, hoá đơn, đổi trả, webhook khách |
+| `backend/core-api` — module `notification` | `8081` | NestJS / TypeScript | Email/SMS/push (provider `console` nếu chưa cấu hình), webhook ra ngoài |
+| `backend/gps-ingestion-service` | `8090` / `8091` | Go | Nhận bản tin UDP từ thiết bị, ghi toạ độ vào PostgreSQL/PostGIS |
+| `backend/webhook-service` | `8092` | Go | Gửi webhook ra hệ thống ngoài (SAP, Odoo, sàn TMĐT), retry qua Redis |
+| `workers/ai-worker` | — | Cloudflare Worker (Hono) | VRP heuristic, dự báo/churn qua LLM, fallback tất định |
 
 ---
 
 ## 3. Bóc Tách Tầng Frontend & Thiết Bị (FE Layer)
 
-Hệ thống cung cấp 5 ứng dụng giao diện chuyên biệt cho từng đối tượng người dùng:
+Hệ thống cung cấp 5 ứng dụng giao diện riêng cho từng nhóm người dùng (4 portal
+Next.js và 1 app Expo), tất cả đọc/ghi qua lớp data của portal mình.
 
-### 3.1. Danh Mục 5 Ứng Dụng Frontend (`apps/`)
-1. **`apps/admin-portal`**: Cổng quản trị dành cho Super Admin (theo dõi doanh thu nền tảng, tạo mới tenant, giám sát tài nguyên cụm máy chủ).
-2. **`apps/tenant-portal`**: Bảng điều khiển trung tâm của từng công ty logistics:
-   - *WMS Module*: Sơ đồ kho 2D/3D trực quan, định vị hàng hóa trên từng ô kệ (Bin), tạo đợt lấy hàng (Wave).
-   - *TMS Control Tower*: Bản đồ số thời gian thực (Leaflet / Mapbox), hiển thị vị trí toàn bộ phương tiện đang di chuyển trên đường.
-3. **`apps/pack-station-web`**: Màn hình dành riêng cho bàn đóng gói tại kho:
-   - Tích hợp trực tiếp với **Cân điện tử qua Web Serial API** (đọc số cân tự động không cần nhập tay).
-   - Tích hợp **Máy quét mã vạch laser PDA** (bắt sự kiện quét bàn phím tốc độ cao, xác thực đúng SKU và số lượng).
-4. **`apps/driver-app`**: Ứng dụng PWA di động dành cho tài xế:
-   - Nhận danh sách đơn hàng trong chuyến xe, chỉ đường qua Google Maps.
-   - Chụp ảnh chứng từ giao hàng thành công (e-POD), thu tiền mặt COD.
-   - Nút bấm **Kích hoạt Báo động Khẩn cấp SOS** một chạm khi gặp nạn hoặc sự cố xe.
-5. **`apps/customer-portal`**: Cổng tra cứu hành trình kiện hàng công khai theo mã vận đơn (`Tracking Code`).
+### 3.1. Danh Mục 4 Portal Next.js + 1 App Expo
+
+Thư mục thật: `frontend/reporting/*`, `frontend/feature-test/admin-portal`,
+`frontend/mobile/driver-app`.
+
+1. **`frontend/feature-test/admin-portal`**: Cổng quản trị nền tảng (Super Admin):
+   tenant, billing, audit log, api key, dashboard tổng.
+2. **`frontend/reporting/tenant-portal`**: Bảng điều khiển của từng công ty logistics:
+   - *WMS*: bin/zone, tồn kho, nhập kho, wave picking, kiểm kê, đóng gói.
+   - *TMS*: chuyến xe, đội xe, tài xế, geofence, COD, chi phí; bản đồ Leaflet.
+   - *Vận hành*: tài chính, báo cáo, người dùng/vai trò, cài đặt tenant.
+3. **`frontend/reporting/pack-station-web`**: Bàn đóng gói tại kho — đọc cân qua
+   Web Serial API (khi trình duyệt/thiết bị hỗ trợ) và bắt sự kiện quét mã vạch.
+4. **`frontend/mobile/driver-app`**: App Expo cho tài xế — danh sách đơn trong
+   chuyến, e-POD, thu COD, nút SOS.
+5. **`frontend/reporting/customer-portal`**: Cổng B2B self-service cho khách hàng —
+   tạo đơn, theo dõi, tồn kho, hoá đơn, đổi trả.
+
+Cả 4 portal Next.js mặc định chạy với lớp mock (`NEXT_PUBLIC_DATA_SOURCE=mock`);
+chỉ khi build với `api` mới gọi `/api/v1` qua gateway. Admin portal là ngoại lệ: dữ
+liệu đọc từ `src/lib/local-store.ts` (localStorage), cờ `NEXT_PUBLIC_DATA_SOURCE` đã
+được truyền vào build nhưng mã chưa dùng cờ này.
 
 ---
 
-## 4. Bóc Tách Tầng Giao Tiếp API & Event Mesh (API Layer)
+## 4. Bóc Tách Tầng Giao Tiếp API & Sự Kiện Bất Đồng Bộ (API Layer)
 
-### 4.1. Ma Trận API Endpoints Phân Hệ WMS & TMS
+### 4.1. Ma Trận API Endpoints Tiêu Biểu (đúng route hiện có)
+
+Controller thật trong `backend/core-api/src/modules`, tất cả dưới prefix `api/v1`.
+Có hai điểm dễ đọc sai: controller RMA (`orders/controllers/returns.controller.ts`)
+khai báo `@Controller()` **rỗng** nên path thật là `/return-requests/*`,
+`/return-reasons` (không nằm dưới `/orders`); gateway có alias `/wms/*` →
+`/api/v1/*` nhưng core-api **không** có controller `/wms` hay `/packing-sessions`.
 
 | Phân Hệ | Method | Endpoint Path | Quyền Hạn (Guards) | Mục Đích Xử Lý & Dữ Liệu |
 |---|---|---|---|---|
-| **Kho bãi (WMS)** | `POST` | `/api/v1/wms/inbound/asn` | `Roles(WH_STAFF)` | Tạo lệnh nhập kho trước hạn (Advance Shipping Notice) |
-| | `POST` | `/api/v1/wms/waves/generate` | `Roles(DISPATCHER)`| Tự động gom đơn hàng và sinh đợt lấy hàng (Wave Picking) |
-| | `PATCH`| `/api/v1/wms/bins/:id/lock` | `Roles(WH_MANAGER)`| Khóa ô kệ để kiểm kê hoặc xử lý hàng hỏng |
-| | `POST` | `/api/v1/wms/cycle-count` | `Roles(WH_STAFF)` | Gửi số liệu kiểm đếm thực tế đối soát tồn kho |
-| **Vận chuyển (TMS)**| `POST` | `/api/v1/tms/vrp/optimize` | `Roles(DISPATCHER)`| Đẩy danh sách đơn và đội xe sang Python AI giải bài toán VRP |
-| | `POST` | `/api/v1/tms/trips` | `Roles(DISPATCHER)`| Tạo chuyến xe chính thức từ kết quả tối ưu của AI |
-| | `PATCH`| `/api/v1/tms/trips/:id/start`| `Roles(DRIVER)` | Tài xế kích hoạt bắt đầu xuất phát chuyến xe |
-| **Đổi trả (RMA)** | `POST` | `/api/v1/returns/rma` | Public / Customer | Tạo yêu cầu hoàn trả đơn hàng kèm hình ảnh lỗi |
-| | `POST` | `/api/v1/returns/inspect` | `Roles(QC_STAFF)` | Nhập kết quả giám định (Tái nhập / Phế liệu / Từ chối) |
-| **Tài xế & Khẩn cấp**|`POST`| `/api/v1/driver/cod/remit` | `Roles(DRIVER)` | Kê khai tiền mặt COD nộp về quỹ kèm biên lai chuyển khoản |
-| | `POST` | `/api/v1/driver/sos` | `Roles(DRIVER)` | Phát tín hiệu SOS khẩn cấp kèm tọa độ GPS và âm thanh cảnh báo |
+| **Kho bãi (WMS)** | `GET` | `/api/v1/inventory/summary` | JWT + Permission | Tổng hợp tồn kho theo bin/SKU |
+| | `POST` | `/api/v1/inventory/receive` | JWT + Permission | Nhập kho, sinh movement |
+| | `POST` | `/api/v1/waves/generate` | JWT + Permission | Gom đơn thành wave picking |
+| | `GET` | `/api/v1/bins` | JWT + Permission | Danh sách ô kệ |
+| | `POST` | `/api/v1/inventory/cycle-counts` | JWT + Permission | Tạo phiếu kiểm kê |
+| | `PATCH` | `/api/v1/inventory/cycle-counts/:id/status` | JWT + Permission | Duyệt / đóng phiếu |
+| **Vận chuyển (TMS)**| `POST` | `/api/v1/logistics/routing/optimize-async` | JWT + Permission | Xếp hàng đợi job xếp tuyến (heuristic trong ai-worker) |
+| | `GET` | `/api/v1/logistics/routing/jobs/:jobId` | JWT + Permission | Lấy kết quả job xếp tuyến |
+| | `POST` | `/api/v1/logistics/routing/jobs/:jobId/apply` | JWT + Permission | Tạo `Trip` + `Delivery` từ kết quả |
+| | `GET` | `/api/v1/trips` | JWT + Permission | Danh sách chuyến |
+| | `POST` | `/api/v1/logistics/trips/:id/dispatch` | JWT + Permission | Điều chuyến |
+| | `GET` | `/api/v1/drivers`, `/api/v1/vehicles` | JWT + Permission | Đội xe và tài xế |
+| | `GET` | `/api/v1/logistics/reports/fleet` | JWT + Permission | Báo cáo đội xe |
+| **Đổi trả (RMA)** | `POST` | `/api/v1/orders/:orderId/return-requests` | JWT + Permission | Tạo yêu cầu hoàn trả |
+| | `POST` | `/api/v1/return-requests/:id/inspect` | JWT + Permission | Giám định hàng trả |
+| **Tài xế & Khẩn cấp**|`POST`| `/api/v1/driver-app/remittance` | JWT + Permission | Kê khai COD nộp về quỹ |
+| | `POST` | `/api/v1/driver-app/sos` | JWT + Permission | Ghi `SosAlert` (`status = OPEN`, suy ra tài xế từ JWT) |
 
-### 4.2. Lưới Sự Kiện Bất Đồng Bộ Apache Kafka
-- `orders.lifecycle`: Phát các sự kiện `OrderCreated`, `InventoryAllocated`, `Packed`, `PickedUp`, `Delivered`.
-- `gps.telemetry`: Luồng tọa độ gửi từ Go Ingestion với tần suất 2 giây/bản tin (`driverId`, `lat`, `lng`, `speed`, `heading`, `battery`).
-- `alerts.emergency`: Phát sóng sự kiện `SOS_TRIGGERED` đến bảng điều khiển trung tâm trong vòng dưới 100 mili-giây.
+> Các path kiểu `/api/v1/wms/*`, `/api/v1/tms/*`, `/api/v1/returns/*` từng được
+> ghi trong tài liệu cũ **không tồn tại** trong core-api. Gateway có alias
+> `/api/v1/wms` → `/api/v1` nhưng `/api/v1/tms` và `/api/v1/returns` thì không.
+
+### 4.2. Bất Đồng Bộ: Outbox + Webhook
+
+- Sự kiện nghiệp vụ đi qua bảng `OutboxEvent` (migration
+  `20240617000000_outbox_events`) và `outbox-dispatcher.service`, chạy bằng `@Cron`
+  trong tiến trình core-api (không phải worker/cron bên ngoài). Mỗi vòng lấy tối đa
+  20 event bằng `FOR UPDATE SKIP LOCKED`, lỗi thì tăng `attempts` và lùi
+  `available_at` (tối đa 5 lần).
+- core-api có producer Kafka **tuỳ chọn**: nếu đặt `KAFKA_BROKERS` thì dispatcher
+  phát event lên Kafka; nếu không, event nằm trong outbox và được retry. Không có
+  consumer/event mesh đầy đủ trong repo.
+- `webhook-service` (Go) nhận `POST /deliver` từ core-api (kèm `WEBHOOK_AUTH_TOKEN`),
+  gửi HTTP ra hệ thống ngoài và retry qua Redis. Đăng ký webhook của khách nằm ở
+  core-api (`ClientWebhook`, controller `/api/v1/webhooks`).
+- GPS: Thiết bị gửi bản tin UDP tới `gps-ingestion-service`, ghi trực tiếp vào
+  PostgreSQL/PostGIS; app tài xế gửi batch qua `POST /api/v1/mobile/gps-batch`
+  (core-api).
 
 ---
 
 ## 5. Bóc Tách Tầng Dữ Liệu & Multi-Tenancy (Data Layer)
 
-### 5.1. Cơ Chế Cô Lập Đa Khách Thuê (Dynamic Schema Isolation)
-Hệ thống áp dụng mô hình **Single Database - Multiple Schemas** trong PostgreSQL 16:
-- Mỗi công ty khách thuê (Tenant) được cấp một PostgreSQL Schema vật lý riêng biệt (ví dụ: `tenant_lazada`, `tenant_shopee`, `tenant_ghn`).
-- Cấu hình Prisma Client qua kỹ thuật `$extends` tự động chèn lệnh:
-  ```sql
-  SET search_path TO tenant_xxx, public;
-  ```
-- **Lợi ích**: Bảo mật tuyệt đối, ngăn chặn triệt để rủi ro rò rỉ dữ liệu chéo giữa các doanh nghiệp đối thủ, đồng thời cho phép backup hoặc khôi phục độc lập từng khách hàng.
+### 5.1. Cơ Chế Cô Lập Đa Khách Thuê (Schema + RLS)
+Hệ thống chạy PostgreSQL (image `postgis/postgis:15-3.3`), mô hình **một CSDL, nhiều
+schema**:
+- Mỗi tenant có schema vật lý riêng; tên sinh tự động theo mẫu
+  `tenant_<slug>_<base36 timestamp>` (`admin-tenants.controller.ts`), tenant demo dùng `public`.
+- `prisma.service.ts` mở transaction và chạy `SET LOCAL search_path TO "<schema>", public`
+  cùng `SELECT set_config('app.tenant_id', $1, true)`.
+- Migration `20240616000000_enable_tenant_rls` bật row-level-security trên các bảng
+  nghiệp vụ; role `smartlogi_app` là `NOSUPERUSER NOBYPASSRLS` nên policy có hiệu lực.
+  Role migrator (`POSTGRES_USER`) vẫn bypass RLS để chạy migration/seed.
+- **Giới hạn**: cách ly phụ thuộc việc mọi truy vấn đi qua `PrismaService` với tenant
+  context. Truy vấn thô dùng connection khác sẽ không được bảo vệ.
 
-### 5.2. Danh Mục Hơn 25 Thực Thể CSDL (`packages/prisma-schemas`)
-1. **Phân Hệ Tổ Chức**: `Tenant`, `User`, `Role`, `Warehouse`, `Zone`, `Location`, `Bin`.
-2. **Phân Hệ Hàng Hóa & Tồn Kho (WMS)**:
-   - `Product`, `SKU`, `InventoryItem`, `LotNumber`, `StockMovement`, `Wave`, `PickingTask`.
-3. **Phân Hệ Vận Tải & Phương Tiện (TMS)**:
-   - `Order`, `OrderItem`, `Trip`, `RouteLeg`, `StopPoint`, `Vehicle`, `Driver`, `GPSTrack`, `PODRecord`.
-4. **Phân Hệ Đổi Trả & Tài Chính Hiện Trường**:
-   - `RmaRequest`: Quản lý hồ sơ đổi trả hàng từ khách.
-   - `ReturnInspection`: Biên bản giám định chất lượng hàng trả về.
-   - `CodTransaction`: Giao dịch thu và nộp tiền mặt COD của tài xế.
-   - `DriverExpense`: Các chi phí phát sinh (xăng xe, vé cầu đường BOT, phí bến bãi).
-   - `SosAlert`: Bản ghi sự cố khẩn cấp (tọa độ, thời gian, trạng thái xử lý).
+### 5.2. Danh Mục Thực Thể CSDL Thật (`packages/prisma-schemas`)
+Schema có **66 model**. Nhóm theo nghiệp vụ (tên đúng như trong `schema.prisma`):
+1. **Tổ chức & IAM**: `Tenant`, `TenantUser`, `SystemAdmin`, `CustomRole`, `RolePermission`,
+   `UserRole`, `Branch`, `TenantSetting`, `SystemSetting`, `FeatureFlag`, `TenantApiKey`,
+   `ClientApiKey`, `ApiUsageDaily`.
+2. **Kho & tồn (WMS)**: `Warehouse`, `Zone`, `Rack`, `Bin`, `Category`, `Product`,
+   `Inventory`, `StockMovement`, `WavePicking`, `Task`, `TaskItem`, `CycleCount`,
+   `Adjustment`, `ScanLog`, `PackStationLog`, `StaffShift`, `EquipmentCheckout`.
+3. **Vận tải (TMS)**: `Order`, `OrderItem`, `OrderTrackingEvent`, `Trip`, `TripStop`,
+   `Delivery`, `Vehicle`, `Driver`, `GpsTrackingLog`, `Geofence`, `RouteOptimizationJob`,
+   `DriverExpense`, `CodRemittance`, `SosAlert`.
+4. **Đổi trả & tài chính**: `ReturnRequest`, `ReturnItem`, `ReturnReason`,
+   `ReturnInspection`, `Refund`, `Invoice`, `InvoiceLineItem`, `PaymentTransaction`,
+   `ShippingRate`.
+5. **Khách hàng, thông báo, AI**: `Client`, `ClientUser`, `ClientWebhook`, `Notification`,
+   `NotificationTemplate`, `AiModel`, `AiFeedback`, `DemandForecast`, `FileAttachment`,
+   `TenantUiConfig`, `OutboxEvent`, `SystemAuditLog`, `SubscriptionPlan`.
+
+> Không có bảng `SKU`, `InventoryItem`, `LotNumber`, `Wave`, `PickingTask`, `RouteLeg`,
+> `StopPoint`, `GPSTrack`, `PODRecord`, `RmaRequest` hay `CodTransaction`; tài liệu cũ
+> dùng các tên này nhưng mã nguồn dùng tên ở trên.
 
 ---
 
 ## 6. Đặc Tả Chi Tiết Từng Chức Năng Nghiệp Vụ
 
-### Chức Năng 1: Tối Ưu Hóa Tuyến Đường Giao Hàng AI VRP
+### Chức Năng 1: Xếp Tuyến Giao Hàng Bằng Heuristic (không phải VRP solver)
 - **Tác nhân**: Điều phối viên vận tải (Dispatcher).
-- **Luồng hoạt động qua 4 tầng**:
-  1. *FE*: Điều phối viên chọn 120 đơn hàng cần giao trong buổi chiều và 6 xe tải có sẵn trên giao diện TMS.
-  2. *API*: Gọi `POST /api/v1/tms/vrp/optimize`.
-  3. *BE (NestJS)*: Trích xuất tọa độ các điểm giao, gửi yêu cầu sang `Python AI Service` (:5000).
-  4. *AI Service*:
-     - Gọi OSRM trích xuất ma trận khoảng cách và thời gian di chuyển 121x121 điểm.
-     - Khởi tạo mô hình định tuyến `pywrapcp.RoutingModel` của Google OR-Tools.
-     - Thiết lập ràng buộc: Tải trọng tối đa mỗi xe (không vượt quá 1.5 tấn), khung giờ giao hàng của từng khách hàng (Time Windows).
-     - Thuật toán Guided Local Search chạy trong 8 giây, tìm ra giải pháp tối ưu giảm 23% tổng quãng đường di chuyển.
-  5. *Data*: Lưu các lộ trình dự kiến vào bảng `Trip` và `StopPoint`.
-  6. *FE hiển thị*: Bản đồ Leaflet vẽ 6 tuyến đường có màu sắc khác nhau, hiển thị thứ tự giao hàng tối ưu cho từng xe.
+- **Luồng thật trong mã nguồn**:
+  1. *FE*: Dispatcher chọn tập điểm giao và danh sách xe có sức chứa trên giao diện
+     TMS, rồi gọi job xếp tuyến.
+  2. *API*: `POST /api/v1/logistics/routing/optimize-async` → trả `jobId`;
+     `GET /api/v1/logistics/routing/jobs/:jobId` để lấy kết quả;
+     `POST /api/v1/logistics/routing/jobs/:jobId/apply` để ghi vào chuyến.
+  3. *BE (core-api)*: Trích toạ độ điểm giao và gửi sang `workers/ai-worker`
+     (Cloudflare Worker) qua `AI_WORKER_URL`.
+  4. *Worker (`src/lib/vrp.ts`)*:
+     - Không có OSRM, không có ma trận đường đi thật: khoảng cách là
+       `haversine(a, b) * 1.41` (hệ số đường vòng) làm tròn xuống.
+     - Khởi tạo lời giải bằng nearest-neighbour, chèn điểm còn lại nếu còn sức chứa
+       (capacity insertion), rồi cải thiện bằng 2-opt.
+     - `demand` của mỗi điểm mặc định 0 nếu không truyền (`locations[j].demand || 0`),
+       nên chỉ điểm có demand > 0 mới thực sự chiếm sức chứa; không có ràng buộc
+       khung giờ (time window), không có ràng buộc loại đường/cấm tải.
+     - Không chạy mô hình tối ưu toàn cục và không chạy guided local search; kết quả
+       là *xấp xỉ*, không tối ưu. Response luôn kèm `meta` ghi rõ
+       `time_windows: false`, `road_matrix: false`, `distance_model: 'haversine*1.41'`.
+  5. *Data*: Khi apply, kết quả tạo `Trip` và `Delivery` (stop) trong một transaction,
+     đồng thời chuyển đơn sang `DISPATCHED`.
+  6. *FE hiển thị*: Bản đồ Leaflet vẽ tuyến theo thứ tự điểm đã sắp.
 
-### Chức Năng 2: Đóng Gói Tự Động Kết Hợp Cân Điện Tử Web Serial
+> Tài liệu cũ mô tả OR-Tools + OSRM + time window + guided local search 8 giây và
+> "giảm 23% quãng đường": **không có trong mã nguồn**.
+
+### Chức Năng 2: Đóng Gói Kết Hợp Cân Điện Tử Web Serial
 - **Tác nhân**: Nhân viên đóng gói tại kho (Packer).
-- **Luồng hoạt động qua 4 tầng**:
-  1. *Thiết bị ngoại vi*: Cân bàn điện tử kết nối cổng COM/USB của máy tính đóng gói.
-  2. *FE (`pack-station-web`)*: Nhân viên mở trình duyệt, cấp quyền Web Serial API (`navigator.serial.requestPort`). Hook `useWebSerialScale` liên tục lắng nghe luồng dữ liệu byte RS-232, tự động giải mã ra trọng lượng thực tế (ví dụ: `1.45 kg`).
-  3. *Thao tác quét*: Nhân viên quét mã vận đơn bằng máy quét laser.
-  4. *API*: Gửi `POST /api/v1/wms/orders/:id/pack` kèm `{ actualWeight: 1.45 }`.
-  5. *BE*: `InventoryService` đối chiếu:
-     - Tính tổng trọng lượng lý thuyết của các sản phẩm trong đơn (1.42 kg).
-     - Kiểm tra sai số: $\Delta = |1.45 - 1.42| = 0.03\text{ kg} \le 2\%$ (nằm trong ngưỡng dung sai cho phép).
-     - Cập nhật trạng thái đơn thành `PACKED` và kích hoạt lệnh in tem vận chuyển mã vạch tự động.
-  6. *Data*: Ghi nhận trọng lượng thực tế và lịch sử đóng gói vào bảng `Order`.
+- **Luồng thật**:
+  1. *Thiết bị ngoại vi*: Cân bàn điện tử nối cổng COM/USB của máy đóng gói.
+  2. *FE (`pack-station-web`)*: Nhân viên cấp quyền Web Serial API
+     (`navigator.serial.requestPort`); hook đọc luồng byte RS-232 và giải mã trọng
+     lượng. Trình duyệt không hỗ trợ Web Serial thì phải nhập tay.
+  3. *Thao tác quét*: Nhân viên quét mã vận đơn bằng máy quét (bắt sự kiện bàn phím).
+  4. *API*: core-api chỉ có `GET/POST /api/v1/inventory/ops/pack-log` (`PackStationLog`)
+     để ghi log đóng gói. Adapter của pack-station-web ánh xạ luồng đóng gói sang
+     `inventory/ops/pack-log` (và `inventory/ops/*`), nhưng một số màn vẫn dùng
+     `/wms/packing-sessions*`; gateway rewrite `/api/v1/wms/*` → `/api/v1/*` nên
+     chúng thành `/api/v1/packing-sessions*` — **route này chưa có trong core-api**
+     (schema không có bảng phiên đóng gói), nên phần đó chỉ chạy ở chế độ mock.
+  5. *BE*: core-api **không** đối chiếu trọng lượng với dung sai và **không** tự
+     chuyển đơn sang `PACKED`; `createPackLog` chỉ ghi `PackStationLog` (đã resolve
+     `orderId`/`warehouseId`). Việc so khớp trọng lượng hiện chỉ có trong lớp mock
+     của pack-station-web. Trạng thái `PICKING → PACKED` là một bước chuyển trạng
+     thái đơn thủ công (`POST /api/v1/orders/:id/status`), không do cân kích hoạt.
+  6. *Data*: Ghi `weightGrams`, `dimensionCm`, `deviceId` vào `PackStationLog`.
 
 ### Chức Năng 3: Giám Định Hàng Đổi Trả Khách Hàng (RMA Reverse Logistics)
 - **Tác nhân**: Khách hàng (yêu cầu trả) và Nhân viên QC Kho (giám định).
-- **Luồng hoạt động qua 4 tầng**:
-  1. *FE*: Khách hàng tạo phiếu đổi trả trên ứng dụng vì hàng bị vỡ nắp hộp.
-  2. *API*: Gửi `POST /api/v1/returns/rma`.
-  3. *BE*: Chuyển trạng thái đơn sang `RMA_REQUESTED`, sinh mã vận đơn thu hồi cho shipper.
-  4. *Tại kho*: Khi hàng về, nhân viên QC mở `/wms/returns`, quét mã kiện hàng và kiểm tra ngoại quan.
-  5. *Quyết định phân loại*:
-     - Nếu còn nguyên seal $\rightarrow$ Tái nhập ô kệ khả dụng (`RESTOCKED`).
-     - Nếu lỗi nhà sản xuất $\rightarrow$ Chuyển khu vực bảo hành nhà cung cấp.
-     - Nếu vỡ hỏng hoàn toàn $\rightarrow$ Xuất bản ghi phế liệu tiêu hủy (`SCRAPPED`).
-  6. *Data*: Cập nhật bảng `ReturnInspection` và điều chỉnh lại số lượng tồn kho tự động.
+- **Luồng thật**:
+  1. *FE*: Khách tạo yêu cầu đổi trả trên customer portal.
+  2. *API*: `POST /api/v1/orders/:orderId/return-requests`.
+  3. *BE*: Tạo hồ sơ trả hàng, sinh mã vận đơn thu hồi.
+  4. *Tại kho*: QC mở trang đổi trả, quét kiện và kiểm tra ngoại quan.
+  5. *Quyết định phân loại*: `condition` (chuỗi tự do) được lưu vào
+     `ReturnInspection` qua `POST /api/v1/return-requests/:id/inspect`; controller
+     **không** có nhánh `RESTOCKED`/bảo hành/`SCRAPPED`, cũng **không** tự điều
+     chỉnh tồn kho. Chỉ khi yêu cầu đang ở `PICKED_UP`/`IN_TRANSIT` mới giám định
+     được; sau đó trạng thái là `INSPECTED`.
+  6. *Data*: Ghi `ReturnInspection` và `OrderTrackingEvent`; hoàn tiền là bước riêng
+     (`POST /api/v1/return-requests/:id/refund`), số tiền bị chặn theo `items`.
 
-### Chức Năng 4: Tiếp Nhận & Phản Ứng Khẩn Cấp Báo Động SOS Tài Xế
-- **Tác nhân**: Tài xế ngoài hiện trường và Điều phối viên tại trung tâm điều hành.
-- **Luồng hoạt động qua 4 tầng**:
-  1. *FE Mobile*: Xe tải gặp sự cố hỏng phanh trên đèo, tài xế nhấn giữ nút SOS 3 giây trên `driver-app`.
-  2. *API*: Thiết bị gửi gói tin khẩn cấp `POST /api/v1/driver/sos` qua mạng 4G chứa `{ tripId, lat, lng, speed, battery: 45% }`.
-  3. *BE (Go Ingestion & NestJS)*:
-     - Ghi nhận bản ghi `SosAlert` với trạng thái `CRITICAL`.
-     - Đẩy ngay lập tức vào Kafka topic `alerts.emergency`.
-  4. *Notification Push*:
-     - Server bắn tín hiệu WebSocket khẩn cấp tới toàn bộ màn hình điều phối TMS.
-  5. *FE Control Tower*: Màn hình trung tâm phát chuông báo động âm lượng lớn, tự động phóng to bản đồ đến vị trí xe gặp sự cố, nhấp nháy đèn đỏ và hiển thị danh sách các xe gần nhất để điều động hỗ trợ.
+### Chức Năng 4: Tiếp Nhận Báo Động SOS Tài Xế
+- **Tác nhân**: Tài xế hiện trường và Điều phối viên trung tâm.
+- **Luồng thật**:
+  1. *FE Mobile*: Tài xế nhấn giữ nút SOS trên `driver-app`.
+  2. *API*: `POST /api/v1/driver-app/sos` với `{ tripId, message }`. Tài xế được
+     suy ra từ JWT (`req.user.sub` → `Driver`), không nhận `driverId` từ body; body
+     cũng không có `lat/lng/speed/battery`.
+  3. *BE (core-api)*: Ghi bản ghi `SosAlert` với `status` mặc định `OPEN` (schema
+     không có mức `CRITICAL`). Hiện **không** phát outbox/webhook và **không** có
+     WebSocket đẩy cảnh báo tới dispatcher. Có `NotificationGateway` (socket.io)
+     trong module notification nhưng chỉ dùng cho thông báo email/SMS/push, SOS
+     không gọi tới.
+  4. *FE Control Tower*: Dispatcher thấy cảnh báo bằng cách đọc danh sách SOS qua
+     `GET /api/v1/logistics/sos` (controller `SosController`) hoặc
+     `GET /api/v1/logistics/finance/sos` (góc nhìn tài chính của cùng module
+     logistics); bản đồ hiển thị vị trí nếu có dữ liệu GPS. Đây là polling, không
+     phải push.
 
 ---
-*Tài liệu được biên soạn và bảo chứng bởi Ban Kiến Trúc Kỹ Thuật Dự Án SmartLogi AI SaaS.*
+*Tài liệu mô tả trạng thái mã nguồn tại thời điểm cập nhật; không có số liệu benchmark
+hay coverage. Đọc kèm `docs/Tien_Do_Va_Do_Hoan_Thien_Chi_Tiet.md` để biết phần còn thiếu.*

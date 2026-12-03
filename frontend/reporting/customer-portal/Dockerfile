@@ -20,8 +20,11 @@ RUN pnpm install --no-frozen-lockfile --filter customer-portal...
 # so they must be build args (runtime env has no effect on the browser bundle).
 ARG NEXT_PUBLIC_API_URL=http://localhost:3000/api/v1
 ARG NEXT_PUBLIC_GOOGLE_CLIENT_ID
+# mock | api — quyết định lớp dữ liệu (mock localStorage hay adapter REST).
+ARG NEXT_PUBLIC_DATA_SOURCE=mock
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 ENV NEXT_PUBLIC_GOOGLE_CLIENT_ID=$NEXT_PUBLIC_GOOGLE_CLIENT_ID
+ENV NEXT_PUBLIC_DATA_SOURCE=$NEXT_PUBLIC_DATA_SOURCE
 
 RUN pnpm --filter ui-components build
 RUN pnpm --filter ui-kit build

@@ -1,11 +1,32 @@
 import { PrismaClient } from '@prisma/client';
 import { fakerVI as faker } from '@faker-js/faker';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
+
+/**
+ * Resolves a seed password from an env var. Never falls back to a hardcoded
+ * literal: in production a missing value aborts the seed, in development it
+ * generates a random temporary password and prints it once.
+ */
+function resolveSeedPassword(envVar: string): string {
+  const fromEnv = process.env[envVar];
+  if (fromEnv && fromEnv.trim().length > 0) return fromEnv;
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(`${envVar} is required`);
+  }
+
+  const generated = crypto.randomBytes(9).toString('base64url');
+  console.log(
+    `[seed] ${envVar} chưa được đặt — dùng mật khẩu tạm cho tài khoản seed: ${generated} (mật khẩu tạm, đổi ngay)`,
+  );
+  return generated;
+}
 
 export async function seedUsers(prisma: PrismaClient, roleIds: Record<string, string>) {
   console.log('--- Seeding Users (approx. 400) ---');
 
-  const tenantAdminPassword = await bcrypt.hash('Tenant@123', 10);
+  const tenantAdminPassword = await bcrypt.hash(resolveSeedPassword('SEED_TENANT_PASSWORD'), 10);
 
   // 1. Core Demo Users (Always available for Quick Login UI)
   const demoUsers = [

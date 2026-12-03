@@ -31,7 +31,10 @@ export class ClientsController {
   }
 
   @Get()
-  @RequirePermissions(Permissions.ClientsManage)
+  // Đọc danh sách khách hàng cần cho ô chọn khi tạo đơn; quyền ghi vẫn là
+  // ClientsManage. Trước đây dùng ClientsManage cho cả GET nên điều phối và
+  // quản lý kho (không có quyền quản lý khách) mở trang đơn là 403.
+  @RequirePermissions(Permissions.ClientsRead)
   async listClients() {
     try {
       return await this.prisma.getTenantDb().client.findMany({ include: { users: true } });

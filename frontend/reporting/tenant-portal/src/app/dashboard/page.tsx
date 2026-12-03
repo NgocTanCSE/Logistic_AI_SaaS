@@ -109,19 +109,6 @@ function readTotal(payload: any): number {
   return list.length;
 }
 
-function readPercent(payload: any, keys: string[]): string {
-  const root = payload?.data ?? payload;
-  const nested = root?.data ?? root;
-  for (const key of keys) {
-    const raw = nested?.[key] ?? root?.[key] ?? payload?.[key];
-    if (typeof raw === 'number' && Number.isFinite(raw)) {
-      return `${Math.round(raw <= 1 ? raw * 100 : raw)}%`;
-    }
-    if (typeof raw === 'string' && raw.trim()) return raw;
-  }
-  return '—';
-}
-
 export default function DashboardPage() {
   const { user } = useAuth();
   const role = user?.role || 'TENANT_USER';
@@ -196,105 +183,44 @@ export default function DashboardPage() {
       return;
     }
 
-    const requests: Array<{ key: string; request: Promise<any>; optional?: boolean }> = [];
-    const add = (key: string, request: Promise<any>, optional = false) =>
-      requests.push({ key, request, optional });
-
+    // Chế độ api: một request duy nhất tới /tenant/dashboard/stats — endpoint đã
+    // trả đúng DashboardSummary. Trước đây trang gọi 5 endpoint rời
+    // (/orders, /inventory/summary, /users...) nên mỗi thẻ một nguồn và dễ lệch.
     try {
-      if (role === 'TENANT_ADMIN') {
-        add('users', api.get('/tenant/users'));
-        add('health', api.get('/health'));
-        add('orders', api.get('/orders', { params: { limit: 1 } }));
-        add('openOrders', api.get('/orders', { params: { status: 'NEW', limit: 1 } }));
-        add('summary', api.get('/inventory/summary'));
-      } else if (role === 'WAREHOUSE_MANAGER' || role === 'WAREHOUSE_STAFF') {
-        add('openOrders', api.get('/orders', { params: { status: 'NEW', limit: 1 } }));
-        add('orders', api.get('/orders', { params: { limit: 1 } }));
-        add('summary', api.get('/inventory/summary'));
-        add('waves', api.get('/wms/waves', { params: { status: 'ACTIVE' } }), true);
-      } else if (role === 'LOGISTICS_MANAGER') {
-        add('trips', api.get('/logistics/trips', { params: { status: 'ACTIVE' } }));
-        add('fleet', api.get('/logistics/vehicles/fleet'), true);
-        add('unassigned', api.get('/orders', { params: { status: 'UNASSIGNED', limit: 1 } }));
-        add('orders', api.get('/orders', { params: { limit: 1 } }));
-      } else {
-        add('orders', api.get('/orders', { params: { limit: 1 } }));
-        add('summary', api.get('/inventory/summary'));
-      }
+      const response = await api.get('/tenant/dashboard/stats');
+      const summary = response.data?.data ?? response.data ?? {};
+      const userResponse = role === 'TENANT_ADMIN' ? await api.get('/tenant/users') : null;
+      const users = userResponse ? readList(userResponse.data) : [];
 
-      const results = await Promise.allSettled(requests.map((item) => item.request));
-      const next: DashboardStats = { ...INITIAL_STATS };
-      let failed = 0;
-
-      results.forEach((result, index) => {
-        if (result.status === 'rejected') {
-          if (!requests[index].optional) failed += 1;
-          return;
-        }
-
-        const key = requests[index].key;
-        const payload = result.value?.data;
-
-        switch (key) {
-          case 'users': {
-            const list = readList(payload);
-            next.activeUsers = readTotal(payload);
-            next.pendingInvites = list.filter(
-              (item: any) => item?.status === 'INVITED' || item?.status === 'PENDING',
-            ).length;
-            break;
-          }
-          case 'health':
-            next.health = 'operational';
-            break;
-          case 'orders':
-            next.totalOrders = readTotal(payload);
-            break;
-          case 'openOrders':
-            next.openOrders = readTotal(payload);
-            break;
-          case 'summary': {
-            const summary = payload?.data ?? payload;
-            next.totalSkus = Number(summary?.totalSkus ?? 0) || 0;
-            next.outOfStockSkus = Number(summary?.outOfStockSkus ?? 0) || 0;
-            next.warehouseCount =
-              Number(summary?.warehouses ?? summary?.warehouseCount ?? 0) || 0;
-            break;
-          }
-          case 'waves':
-            next.activeWaves = readTotal(payload);
-            break;
-          case 'trips':
-            next.activeTrips = readTotal(payload);
-            break;
-          case 'unassigned':
-            next.unassignedOrders = readTotal(payload);
-            break;
-          case 'fleet':
-            next.fleetUtilization = readPercent(payload, [
-              'utilization',
-              'utilizationRate',
-              'fleetUtilization',
-            ]);
-            next.onTimeDelivery = readPercent(payload, [
-              'onTimeDelivery',
-              'onTimeRate',
-              'onTimeDeliveryRate',
-            ]);
-            break;
-          default:
-            break;
-        }
+      setStats({
+        ...INITIAL_STATS,
+        activeUsers: role === 'TENANT_ADMIN' ? readTotal(userResponse?.data) : 0,
+        pendingInvites: users.filter(
+          (item: any) => item?.status === 'INVITED' || item?.status === 'PENDING',
+        ).length,
+        totalOrders: Number(summary.totalOrders ?? summary.totalDeliveries ?? 0) || 0,
+        openOrders: Number(summary.openOrders ?? 0) || 0,
+        totalSkus: Number(summary.totalSkus ?? 0) || 0,
+        outOfStockSkus: Number(summary.outOfStockSkus ?? 0) || 0,
+        warehouseCount: Number(summary.warehouses ?? summary.warehouseCount ?? 0) || 0,
+        activeWaves: Number(summary.activeWaves ?? 0) || 0,
+        activeTrips: Number(summary.activeTrips ?? summary.activeVehicles ?? 0) || 0,
+        unassignedOrders: Number(summary.unassignedOrders ?? 0) || 0,
+        lateOrders: Number(summary.lateOrders ?? summary.delayedTrips ?? 0) || 0,
+        sosOpen: Number(summary.sosOpen ?? 0) || 0,
+        disputedCod: 0,
+        cycleCountDue: 0,
+        fleetUtilization:
+          summary.fleetUtilization !== undefined ? `${summary.fleetUtilization}%` : '—',
+        onTimeDelivery: summary.onTimeRate !== undefined ? `${summary.onTimeRate}%` : '—',
+        // Chưa có mẫu kiểm kê để tính; để '—' thay vì 0% gây hiểu nhầm.
+        inventoryAccuracy: '—',
+        health: 'operational',
       });
-
-      setStats(next);
       setHasLoaded(true);
       setLastUpdated(
         new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit' }).format(new Date()),
       );
-      if (failed > 0) {
-        setError('Một số chỉ số chưa tải được. Các số còn lại vẫn được cập nhật từ API.');
-      }
     } catch {
       setError('Không tải được số liệu vận hành. Vui lòng thử lại.');
       setStats(INITIAL_STATS);

@@ -3,6 +3,8 @@ use domain::Permission;
 
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
+/// Tồn kho — KHUNG CHỜ PORT. Mọi handler trả 501 sau khi kiểm quyền; hành vi
+/// thật vẫn ở `backend/core-api`.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/inventory", any(guard))
@@ -18,6 +20,7 @@ pub fn router() -> Router<AppState> {
         .route("/inventory/cycle-counts/:id/approve", any(guard))
 }
 
+/// Gate: kiểm quyền read rồi trả 501.
 async fn guard(user: AuthUser) -> ApiError {
     match user.require(Permission::InventoryRead) {
         Ok(()) => ApiError::NotImplemented,

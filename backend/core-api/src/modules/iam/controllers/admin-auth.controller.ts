@@ -1,4 +1,4 @@
-import { Body, Controller, Post, Get, Patch, UseGuards, Req, Res, UnauthorizedException, HttpException } from "@nestjs/common";
+import { Body, Controller, Post, Get, Patch, UseGuards, Req, UnauthorizedException, HttpException } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import { LoginResponse } from "../../../core/types/shared-types";
 import { LoginRequestDto } from "../dtos/login.dto";
@@ -22,11 +22,29 @@ export class AdminAuthController {
       return {
         ok: true,
         accessToken: result.access_token,
+        refreshToken: result.refresh_token,
         role: result.role,
       } as any;
     } catch (error: any) {
       if (error instanceof HttpException) throw error;
       throw new UnauthorizedException(error.message || "Invalid credentials");
+    }
+  }
+
+  @Post("refresh")
+  @Throttle({ auth: { limit: 10, ttl: 60000 } })
+  async refresh(@Body() body: { refreshToken: string }) {
+    try {
+      const result = await this.authService.refreshAdminSession(body.refreshToken);
+      return {
+        ok: true,
+        accessToken: result.access_token,
+        refreshToken: result.refresh_token,
+        role: result.role,
+      };
+    } catch (error: any) {
+      if (error instanceof HttpException) throw error;
+      throw new UnauthorizedException(error.message || "Invalid refresh token");
     }
   }
 

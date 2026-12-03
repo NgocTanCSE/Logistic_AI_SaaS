@@ -12,7 +12,7 @@ export class DriversController {
   constructor(private readonly prisma: PrismaService) {}
 
   @Post()
-  @RequirePermissions(Permissions.TenantsManage)
+  @RequirePermissions(Permissions.DriversManage)
   async createDriver(@Body() body: any) {
     let { userId, licenseClass, licenseExpiry } = body;
     if (!userId) {
@@ -42,7 +42,9 @@ export class DriversController {
         userId,
         licenseClass,
         licenseExpiry: expiryDate,
-        status: "OFFLINE",
+        // Portal quản lý tài xế hiển thị AVAILABLE|ON_TRIP|OFF_DUTY|SUSPENDED;
+        // 'OFFLINE' không thuộc bộ này nên tài xế mới sẽ không hiện đúng.
+        status: "AVAILABLE",
       }
     });
   }
@@ -105,7 +107,7 @@ export class DriversController {
   }
 
   @Patch(":id")
-  @RequirePermissions(Permissions.TenantsManage)
+  @RequirePermissions(Permissions.DriversManage)
   async updateDriver(@Param("id") id: string, @Body() body: { licenseClass?: string; licenseExpiry?: string; status?: string }) {
     try {
       const driver = await this.prisma.getTenantDb().driver.findUnique({ where: { id } });

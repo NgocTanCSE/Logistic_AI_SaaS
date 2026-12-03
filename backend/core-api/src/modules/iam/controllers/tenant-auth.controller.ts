@@ -1,4 +1,4 @@
-import { Body, Controller, Post, Get, Patch, UseGuards, Req, Headers, UnauthorizedException, BadRequestException, HttpException } from "@nestjs/common";
+import { Body, Controller, Post, Get, Patch, Query, UseGuards, Req, Headers, UnauthorizedException, BadRequestException, HttpException } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import { LoginResponse } from "../../../core/types/shared-types";
 import { LoginRequestDto } from "../dtos/login.dto";
@@ -132,8 +132,15 @@ export class TenantAuthController {
   }
 
   @Get("tenants")
-  async listTenants(): Promise<{ ok: boolean; data: Array<{ slug: string; name: string }> }> {
-    const tenants = await this.authService.listTenantSlugs();
+  async listTenants(
+    @Query("q") q: string,
+  ): Promise<{ ok: boolean; data: Array<{ slug: string; name: string }> }> {
+    // Ô chọn tenant ở trang đăng nhập: chỉ tìm khi có ít nhất 2 ký tự, để
+    // endpoint công khai không liệt kê toàn bộ khách hàng của nền tảng.
+    if (!q || q.trim().length < 2) {
+      return { ok: true, data: [] };
+    }
+    const tenants = await this.authService.listTenantSlugs(q.trim());
     return { ok: true, data: tenants };
   }
 }

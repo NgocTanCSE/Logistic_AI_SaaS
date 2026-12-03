@@ -1,74 +1,63 @@
 /**
- * Local role-switch utility for the admin portal.
- * This is a development/testing helper that swaps the active role in
- * localStorage without hitting the backend. It updates the stored user
- * object so that role-gated UI sections react immediately.
+ * Công cụ XEM TRƯỚC giao diện của admin portal — KHÔNG phải phân quyền.
+ *
+ * `switchRole()` chỉ đổi vai trò đang hiển thị trong localStorage và ghi cờ
+ * `smartlogi_admin_role_preview` để các thành phần UI biết đang ở chế độ xem
+ * trước. Token không bao giờ bị sửa: chữ ký JWT do backend cấp, mọi thay đổi
+ * client-side sẽ tạo ra token không hợp lệ.
+ *
+ * Quyền thật do backend quyết định (JWT + guard trong core-api). Giao diện chỉ
+ * ẩn/hiện thành phần theo vai trò xem trước, không cấp thêm quyền.
+ *
+ * Lưu ý: giá trị `user.role` ghi ở đây là trạng thái xem trước cục bộ. Khi gọi
+ * máy chủ, đừng gửi kèm vai trò này dưới danh nghĩa quyền hạn; máy chủ luôn đọc
+ * vai trò từ token đã ký.
  */
 const USER_KEY = 'smartlogi_admin_user';
 const TOKEN_KEY = 'smartlogi_admin_token';
+const PREVIEW_KEY = 'smartlogi_admin_role_preview';
 
 /**
- * Decode a JWT token's payload without verifying the signature (browser-only).
+ * Đọc payload JWT (chỉ đọc, không xác thực chữ ký, không ghi lại token).
+ * Dùng để khôi phục vai trò thật khi thoát chế độ xem trước.
  */
-function decodeJwtPayload(token: string): Record<string, unknown> | null {
+function readTokenRole(token: string | null): string | null {
+  if (!token) return null;
   try {
     const payload = token.split('.')[1];
-    const normalized = payload.replace(/-/g, '+').replace(/_/g, '/');
-    const decoded = atob(normalized);
-    return JSON.parse(decoded);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Re-encode a JWT payload into a base64url string (header.payload.signature).
- * We keep the original signature — this is intentionally a client-only
- * shim so the mock role-switch works without a backend round-trip.
- */
-function reEncodeToken(token: string, role: string): string | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length < 2) return null;
-    const payload = decodeJwtPayload(token);
     if (!payload) return null;
-    payload.role = role;
-    const newPayload = btoa(JSON.stringify(payload))
-      .replace(/\+/g, '-')
-      .replace(/\//g, '_')
-      .replace(/=+$/, '');
-    // Keep original signature — signature won't match, but the frontend
-    // reads the user object from localStorage, not the token, for display.
-    return `${parts[0]}.${newPayload}.${parts[2] || ''}`;
+    // JWT dùng base64url và có thể thiếu padding: chuẩn hoá trước khi atob.
+    const normalized = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+    const decoded = atob(padded);
+    const parsed = JSON.parse(decoded) as Record<string, unknown>;
+    const role = parsed?.role;
+    return typeof role === 'string' && role ? role : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Switch the current user's role.
- * Updates both the stored token payload and the localStorage user object.
- * Returns `true` on success, `false` on failure.
+ * Đổi vai trò HIỂN THỊ (chế độ xem trước giao diện).
+ *
+ * - Ghi cờ `smartlogi_admin_role_preview`.
+ * - Cập nhật `user.role` trong localStorage để UI phản ánh ngay.
+ * - Không sửa token, không gọi mạng.
+ *
+ * Trả về `true` nếu đã ghi được cờ xem trước.
  */
 export async function switchRole(newRole: string): Promise<boolean> {
   if (typeof window === 'undefined') return false;
 
   const userRaw = window.localStorage.getItem(USER_KEY);
-  const token = window.localStorage.getItem(TOKEN_KEY);
-
   if (!userRaw) return false;
 
   try {
     const user = JSON.parse(userRaw);
     user.role = newRole;
     window.localStorage.setItem(USER_KEY, JSON.stringify(user));
-
-    if (token) {
-      const newToken = reEncodeToken(token, newRole);
-      if (newToken) {
-        window.localStorage.setItem(TOKEN_KEY, newToken);
-      }
-    }
+    window.localStorage.setItem(PREVIEW_KEY, newRole);
 
     // Dispatch a storage event so other tabs/components can react.
     window.dispatchEvent(new StorageEvent('storage', {
@@ -82,8 +71,45 @@ export async function switchRole(newRole: string): Promise<boolean> {
   }
 }
 
+/** Có đang ở chế độ xem trước giao diện hay không. */
+export function isRolePreview(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.localStorage.getItem(PREVIEW_KEY) !== null;
+}
+
 /**
- * Get the current role from localStorage (client-only).
+ * Thoát chế độ xem trước: xoá cờ và khôi phục `user.role` từ payload token
+ * thật (chỉ đọc). Token giữ nguyên, không ghi lại.
+ */
+export function clearRolePreview(): boolean {
+  if (typeof window === 'undefined') return false;
+
+  try {
+    const wasPreview = window.localStorage.getItem(PREVIEW_KEY) !== null;
+    window.localStorage.removeItem(PREVIEW_KEY);
+
+    const tokenRole = readTokenRole(window.localStorage.getItem(TOKEN_KEY));
+    const userRaw = window.localStorage.getItem(USER_KEY);
+    if (userRaw) {
+      const user = JSON.parse(userRaw);
+      if (tokenRole) {
+        user.role = tokenRole;
+      }
+      window.localStorage.setItem(USER_KEY, JSON.stringify(user));
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: USER_KEY,
+        newValue: JSON.stringify(user),
+      }));
+    }
+
+    return wasPreview || tokenRole !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Vai trò đang hiển thị (có thể là vai trò xem trước, client-only).
  */
 export function getCurrentRole(): string | null {
   if (typeof window === 'undefined') return null;
@@ -95,4 +121,14 @@ export function getCurrentRole(): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Vai trò thật trong phiên đăng nhập, đọc từ payload token (chỉ đọc).
+ * Không phụ thuộc vào `user.role` trong localStorage vì giá trị đó có thể đang
+ * bị đổi bởi chế độ xem trước.
+ */
+export function getSessionRole(): string | null {
+  if (typeof window === 'undefined') return null;
+  return readTokenRole(window.localStorage.getItem(TOKEN_KEY));
 }

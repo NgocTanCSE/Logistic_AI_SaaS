@@ -1,4 +1,4 @@
-﻿import { Controller, Get, Post, Body, UseGuards, Request } from "@nestjs/common"
+﻿import { Controller, Get, Post, Body, Param, UseGuards } from "@nestjs/common"
 import { ApiTags } from "@nestjs/swagger"
 import { JwtAuthGuard } from "../../../core/auth/jwt-auth.guard"
 import { PermissionsGuard, RequirePermissions, Permissions } from "shared-types"
@@ -21,5 +21,11 @@ export class WavesController {
   @RequirePermissions(Permissions.TasksRead)
   async listWaves() {
     return this.wavesService.listWaves();
+  }
+
+  @Get(":id")
+  @RequirePermissions(Permissions.TasksRead)
+  async getWave(@Param("id") id: string) {
+    return this.wavesService.getWave(id);
   }
 }

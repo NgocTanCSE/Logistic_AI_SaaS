@@ -79,7 +79,7 @@ export class InventoryService {
         UPDATE inventory
         SET quantity_on_hand = quantity_on_hand + ${qtyChange},
             version = version + 1
-        WHERE id = ${inventoryId}::uuid
+        WHERE id = ${inventoryId}
           AND version = ${inv.version}
       `;
 
@@ -149,7 +149,7 @@ export class InventoryService {
           UPDATE inventory
           SET quantity_on_hand = quantity_on_hand + ${data.quantity},
               version = version + 1
-          WHERE id = ${inv.id}::uuid
+          WHERE id = ${inv.id}
             AND version = ${inv.version}
         `;
         if (result === 0) {
@@ -190,7 +190,7 @@ export class InventoryService {
         UPDATE inventory
         SET quantity_on_hand = quantity_on_hand - ${data.quantity},
             version = version + 1
-        WHERE id = ${sourceInv.id}::uuid
+        WHERE id = ${sourceInv.id}
           AND version = ${sourceInv.version}
       `;
       if (sourceResult === 0) {
@@ -226,7 +226,7 @@ export class InventoryService {
           UPDATE inventory
           SET quantity_on_hand = quantity_on_hand + ${data.quantity},
               version = version + 1
-          WHERE id = ${targetInv.id}::uuid
+          WHERE id = ${targetInv.id}
             AND version = ${targetInv.version}
         `;
         if (targetResult === 0) {
@@ -479,7 +479,7 @@ export class InventoryService {
         UPDATE inventory
         SET quantity_allocated = quantity_allocated + ${quantity},
             version = version + 1
-        WHERE id = ${inventoryId}::uuid
+        WHERE id = ${inventoryId}
           AND version = ${inv.version}
       `;
 
@@ -506,7 +506,7 @@ export class InventoryService {
         UPDATE inventory
         SET quantity_allocated = quantity_allocated - ${quantity},
             version = version + 1
-        WHERE id = ${inventoryId}::uuid
+        WHERE id = ${inventoryId}
           AND version = ${inv.version}
       `;
 

@@ -58,11 +58,12 @@ echo "[db] applying migrations"
 ensure_app_role
 pnpm exec prisma migrate deploy --schema "$SCHEMA"
 
-if [ "${SEED_ON_START:-true}" = "true" ]; then
+# Seeding is opt-in: it must be enabled explicitly with SEED_ON_START=true.
+if [ "${SEED_ON_START:-false}" = "true" ]; then
   echo "[db] seeding (skipped automatically when data already exists)"
   pnpm exec prisma db seed --schema "$SCHEMA"
 else
-  echo "[db] SEED_ON_START=false — skipping seed"
+  echo "[db] SEED_ON_START is not true — skipping seed (bật tường minh bằng SEED_ON_START=true)"
 fi
 
 echo "[db] database ready"

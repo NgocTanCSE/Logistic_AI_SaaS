@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"runtime"
 	"strconv"
 	"sync"
@@ -95,12 +97,35 @@ func nullIfEmpty(s string) interface{} {
 	return s
 }
 
+// uuidFallbackCounter đảm bảo tính duy nhất khi crypto/rand lỗi.
+var uuidFallbackCounter uint64
+
 func generateUUID() string {
 	b := make([]byte, 16)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand lỗi (rất hiếm): không dùng 16 byte 0 (khoá trùng hàng loạt,
+		// insert GPS hỏng âm thầm), ghép giây hiện tại + bộ đếm để vẫn duy nhất.
+		seq := atomic.AddUint64(&uuidFallbackCounter, 1)
+		id := (uint64(time.Now().Unix())&0xffff)<<32 | (seq & 0xffffffff)
+		return fmt.Sprintf("00000000-0000-4000-8000-%012x", id)
+	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// schemaNamePattern là allowlist cho tên schema: chữ thường, số, gạch dưới,
+// không bắt đầu bằng số, tối đa 63 ký tự (giới hạn identifier của PostgreSQL).
+var schemaNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// validateSchemaName kiểm tra DB_SCHEMA trước khi nội suy vào SQL.
+// Tên schema không thể truyền bằng tham số $1 trong PostgreSQL nên bắt buộc
+// phải validate allowlist ở đây, nếu không là lỗ hổng SQL injection.
+func validateSchemaName(name string) error {
+	if !schemaNamePattern.MatchString(name) {
+		return fmt.Errorf(`phải khớp ^[a-z_][a-z0-9_]{0,62}$, nhận được %q`, name)
+	}
+	return nil
 }
 
 type GPSPoint struct {
@@ -130,6 +155,12 @@ func initDB() {
 		// GPS insert failed. Multi-tenant deployments must set DB_SCHEMA to
 		// the schema of the tenant that owns the device.
 		schemaName = "public"
+	}
+
+	// Fail-closed: tên schema được ghép thẳng vào câu SQL (không tham số hoá
+	// được identifier), nên phải validate allowlist trước khi service khởi động.
+	if err := validateSchemaName(schemaName); err != nil {
+		log.Fatalf("DB_SCHEMA không hợp lệ: %q (%v)", schemaName, err)
 	}
 
 	gpsAuthToken = os.Getenv("GPS_AUTH_TOKEN")
@@ -305,7 +336,7 @@ func checkGeofence(ctx context.Context, driverId string, tripId string, lng, lat
 
 func handleGPSBatch(w http.ResponseWriter, r *http.Request) {
 	authHeader := r.Header.Get("Authorization")
-	if authHeader != "Bearer "+gpsAuthToken {
+	if gpsAuthToken == "" || subtle.ConstantTimeCompare([]byte(authHeader), []byte("Bearer "+gpsAuthToken)) != 1 {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
