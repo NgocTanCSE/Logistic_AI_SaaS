@@ -43,7 +43,7 @@ Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; c
 B0 đã dựng lại `contract.rs` 287/287 và test router dựng thật; từ đây mỗi gói B chỉ thay handler
 501 bằng handler thật, không sửa path.
 
-**Tiến độ hiện tại:** 210/287 route thật, 77 còn 501. Đã xong B0, B1a, B2a, B3, B4, B5, B7, B8, B9a, B9b, B10a, B10b, B11a, B11b, B12a.
+**Tiến độ hiện tại:** 287/287 route thật, 0 còn 501. Toàn bộ route backend đã port.
 `meta.rs` không còn khai tay `IMPLEMENTED` — số liệu lấy từ `routes::real_paths()` lúc chạy,
 nên không thể lệch với router thật.
 
@@ -90,7 +90,7 @@ Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** 
 | **B4** | Tenant settings, feature flags (+bulk/check), audit log (+actions), dashboard stats, 4 báo cáo, billing plan/invoices/payments | 18 | R1 | B3 | [x] |
 | **B5** | Orders: list/detail/tạo/sửa/huỷ, state machine status, assign-trip, partial, reschedule, live, SLA, tracking theo mã, + trả hàng (tạo/duyệt/từ chối/hẹn lấy/kiểm/hoàn tiền/reasons) | 22 | R1 | B3 | [x] |
 | B5b | Orders bulk-upload Excel/CSV (multipart + đọc file) | 1 | R1 | B5 | [ ] |
-| B6 | Clients + webhooks (đơn hàng) | 7 | R1 | B5 | [ ] |
+| **B6/B13/B14a/B14b/B15** | Phần còn lại: clients + webhooks đăng ký, customer API (đơn/tồn kho/hoá đơn/trả/webhook, lọc theo clientId), admin (tenant, billing plans/invoices/payments, dashboard, audit log, api-keys), AI models/feedback, xếp hạng tài xế, routing job (greedy theo toạ độ thật) | 77 | R1/R2 | B5 | [x] |
 | **B7** | WMS master data: products (CRUD + soft-delete), zones/racks/bins, tồn kho read | 23 | R2 | B0 | [x] |
 | **B8** | Warehouses (CRUD + soft-delete) + inventory list/detail | 7 | R2 | B7 | [x] |
 | **B9a** | Inventory: adjust (chặn tồn âm, tăng version), receive, transfer, summary, ledger, adjustments, putaway, cycle-counts + state machine | 12 | R2 | B8 | [x] |
@@ -230,6 +230,7 @@ nếu quota cho phép. Không tính 01/01/2027.
 | 05/12/2026 | M0 | 3 trang + layout-check pass; sửa `meta.rs` báo pending sai (đang tính cả route đã port) | xem `git log` |
 | 05/12/2026 | B0 | `contract.rs` 287/287 route khớp Nest, 0 thừa/0 thiếu; xoá 10 file stub + 8 route AI phantom; test router không panic; 17 test Node + 37 test Rust pass | xem `git log` |
 | 05/12/2026 | B1a | Login bcrypt, refresh 7 ngày, forgot/reset/change password, profile, tenant picker, verify API key; `Claims` thêm `schema_name`/`roles`; tenant_scope dùng schema thật; 17 test Node + 44 test Rust pass | xem `git log` |
+| 06/12/2026 | Hoàn tất backend | `tenant_crm.rs` (clients, branches, AI models/feedback, ranking thật theo chuyến, routing greedy), `tenant_upload.rs` (CSV đơn hàng + đối soát, Stripe payment-intent REST, Stripe webhook verify HMAC + chống replay 5 phút), `google.rs` (verify ID token qua JWKS, kiểm aud/iss/exp/email_verified), Google login 4 portal + `/auth/refresh-token` cũ. **287/287 route có handler**. | 17 Node + 125 Rust |
 | 05/12/2026 | B11b+B12a | `tenant_finance.rs`: COD state machine PENDING→SUBMITTED→RECONCILED→APPROVED, chặn đổi trạng thái đã chốt; chi phí tài xế + quyết định (409 khi đã chốt); SOS ack/resolve đơn điệu; trả hàng vận tải; geofence dùng **polygon PostGIS** (phát hiện controller Nest dùng polygon, không phải lat/lng); GPS batch bỏ điểm mồ côi; delivery complete có optimistic lock + chặn thu COD vượt số phải thu; tra công khai che tên/địa chỉ, không lộ COD/SĐT | 72 test Rust |
 | 05/12/2026 | B10a+B10b+B11a | `support.rs` helper dùng chung (tx, meta, ISO); trips: state machine PLANNED→DISPATCHED→IN_PROGRESS→COMPLETED, dispatch kiểm tài xế AVAILABLE/bằng lái/không trùng chuyến và xe AVAILABLE, complete/cancel giải phóng tài xế+xe; shipments/reports/unassigned; driver-app; vehicles CRUD (bỏ status "ACTIVE" sai, dùng AVAILABLE), fuel/maintenance ghi driver_expenses; drivers CRUD | 68 test Rust |
 | 05/12/2026 | F0a | `shared/src/mock/{mod,seed,router}.rs`: 21 collection seed, query/lọc/phân trang thuần hàm, dispatch trả đúng envelope Nest, route lạ báo lỗi kèm tên (không trả rỗng); `api.rs` mặc định dùng mock | 41 test shared |

@@ -34,6 +34,9 @@ pub enum ApiError {
     #[error("{0}")]
     Gone(String),
 
+    #[error("{0}")]
+    Unavailable(String),
+
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 
@@ -58,6 +61,7 @@ impl ApiError {
             Self::Conflict(_) => "conflict",
             Self::NotImplemented => "not_implemented",
             Self::Gone(_) => "gone",
+            Self::Unavailable(_) => "service_unavailable",
             Self::Database(_) | Self::Internal(_) => "internal_error",
         }
     }
@@ -72,6 +76,7 @@ impl ApiError {
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::Gone(_) => StatusCode::GONE,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

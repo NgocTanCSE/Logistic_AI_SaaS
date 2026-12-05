@@ -135,6 +135,9 @@ mod tests {
                 jwt_refresh_secret: secret.to_string(),
                 allowed_origins: vec![],
                 request_timeout_secs: 30,
+                google_client_id: None,
+                stripe_secret_key: None,
+                stripe_webhook_secret: None,
             }),
             rate_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new()),
         }

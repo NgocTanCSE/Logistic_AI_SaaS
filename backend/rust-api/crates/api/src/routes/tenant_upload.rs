@@ -1,0 +1,672 @@
+//! Upload nhiều đơn (CSV), đối soát sao kê ngân hàng (CSV), Stripe payment-intent
+//! và Stripe webhook.
+//!
+//! **Vì sao chỉ CSV:** Nest đọc `.xlsx` bằng `exceljs`/`xlsx`. Rust chưa có
+//! crate đọc Excel trong workspace và thêm crate mới phải được duyệt, nên route
+//! nhận CSV và từ chối `.xlsx` bằng 400 kèm hướng dẫn ("xuất CSV"). Không âm
+//! thầm coi file Excel là CSV rỗng — người dùng sẽ tưởng đã import thành công.
+//!
+//! **Stripe:** dùng REST API qua `reqwest` (không cần SDK). Webhook verify chữ
+//! ký HMAC-SHA256 đúng chuẩn `v1=` của Stripe trên chuỗi `timestamp.payload`.
+
+use axum::{
+    body::Bytes,
+    extract::{Multipart, State},
+    http::HeaderMap,
+    routing::post,
+    Json, Router,
+};
+use chrono::Utc;
+use domain::Permission;
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use sqlx::Postgres;
+
+use crate::{
+    auth::AuthUser,
+    error::ApiError,
+    routes::support::{guard, tx_of},
+    state::AppState,
+};
+
+use infra::TenantTx;
+
+pub const PUBLIC_PATHS: &[&str] = &["POST /api/v1/webhooks/stripe"];
+
+pub const PROTECTED_PATHS: &[&str] = &[
+    "POST /api/v1/orders/bulk/upload",
+    "POST /api/v1/logistics/finance/reconcile",
+    "POST /api/v1/tenant/billing/payment-intent",
+];
+
+pub fn public_router() -> Router<AppState> {
+    Router::new().route("/webhooks/stripe", post(stripe_webhook))
+}
+
+pub fn protected_router() -> Router<AppState> {
+    Router::new()
+        .route("/orders/bulk/upload", post(upload_orders))
+        .route("/logistics/finance/reconcile", post(reconcile_statement))
+        .route("/tenant/billing/payment-intent", post(payment_intent))
+}
+
+const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+
+/// Đọc một file từ multipart, giới hạn 10MB (như Nest `MAX_FILE_SIZE`).
+async fn read_file(multipart: &mut Multipart, field: &str) -> Result<(String, Vec<u8>), ApiError> {
+    while let Some(part) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("multipart không hợp lệ.".to_string()))?
+    {
+        if part.name() != Some(field) {
+            continue;
+        }
+
+        let file_name = part.file_name().unwrap_or_default().to_string();
+        let bytes = part
+            .bytes()
+            .await
+            .map_err(|_| ApiError::BadRequest("không đọc được file.".to_string()))?;
+
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(ApiError::BadRequest("File vượt quá 10MB.".to_string()));
+        }
+
+        return Ok((file_name, bytes.to_vec()));
+    }
+
+    Err(ApiError::BadRequest("Thiếu file tải lên.".to_string()))
+}
+
+fn reject_excel(file_name: &str) -> Result<(), ApiError> {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".xlsx") || lower.ends_with(".xls") {
+        return Err(ApiError::BadRequest(
+            "rust-api chưa đọc được Excel; xuất file CSV rồi tải lại.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Tách CSV có hỗ trợ dấu nháy kép (RFC 4180) và BOM. Không kéo crate `csv`:
+/// file ngân hàng và file đơn chỉ dùng trường đơn giản, nhưng dấu phẩy trong
+/// địa chỉ vẫn phải đúng.
+pub fn parse_csv(input: &[u8]) -> Result<Vec<Vec<String>>, ApiError> {
+    let text = String::from_utf8_lossy(input);
+    let text = text.trim_start_matches('\u{feff}');
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted => {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            }
+            '"' if field.is_empty() => quoted = true,
+            ',' if !quoted => {
+                row.push(std::mem::take(&mut field));
+            }
+            '\r' if !quoted => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            other => field.push(other),
+        }
+    }
+
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+
+    rows.retain(|row| !row.iter().all(|value| value.trim().is_empty()));
+    Ok(rows)
+}
+
+/// Bản đồ tên cột → chỉ số, không phân biệt hoa thường, bỏ khoảng trắng đầu.
+fn header_index(header: &[String]) -> std::collections::BTreeMap<String, usize> {
+    header
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.trim().to_ascii_lowercase(), index))
+        .collect()
+}
+
+fn cell(row: &[String], index: Option<usize>) -> &str {
+    index
+        .and_then(|index| row.get(index))
+        .map(String::as_str)
+        .unwrap_or_default()
+        .trim()
+}
+
+async fn ctx(
+    tx: &TenantTx,
+) -> Result<tokio::sync::MutexGuard<'_, Option<sqlx::Transaction<'static, Postgres>>>, ApiError> {
+    guard(tx).await
+}
+
+/// `POST /orders/bulk/upload` — CSV với cột `recipientName, recipientPhone,
+/// recipientAddress, clientOrderRef?, codAmount?, shippingFee?`.
+async fn upload_orders(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::OrdersCreate)?;
+
+    let (file_name, bytes) = read_file(&mut multipart, "file").await?;
+    reject_excel(&file_name)?;
+
+    let rows = parse_csv(&bytes)?;
+    if rows.len() < 2 {
+        return Err(ApiError::BadRequest(
+            "CSV phải có dòng tiêu đề và ít nhất một đơn.".to_string(),
+        ));
+    }
+    if rows.len() > 1_001 {
+        return Err(ApiError::BadRequest(
+            "Tối đa 1.000 đơn mỗi lần tải lên.".to_string(),
+        ));
+    }
+
+    let header = header_index(&rows[0]);
+    let name_idx = header.get("recipientname").copied();
+    let phone_idx = header.get("recipientphone").copied();
+    let address_idx = header.get("recipientaddress").copied();
+    if name_idx.is_none() || phone_idx.is_none() || address_idx.is_none() {
+        return Err(ApiError::BadRequest(
+            "CSV thiếu cột recipientName, recipientPhone hoặc recipientAddress.".to_string(),
+        ));
+    }
+
+    let ref_idx = header.get("clientorderref").copied();
+    let cod_idx = header.get("codamount").copied();
+    let fee_idx = header.get("shippingfee").copied();
+
+    let mut errors: Vec<Value> = Vec::new();
+    let mut parsed: Vec<(String, String, String, Option<String>, f64, f64)> = Vec::new();
+
+    for (index, row) in rows.iter().enumerate().skip(1) {
+        let line = index + 1;
+        let name = cell(row, name_idx);
+        let phone = cell(row, phone_idx);
+        let address = cell(row, address_idx);
+
+        if name.is_empty() || phone.is_empty() || address.is_empty() {
+            errors.push(json!({ "row": line, "message": "Thiếu thông tin người nhận." }));
+            continue;
+        }
+
+        let cod = match cell(row, cod_idx).parse::<f64>() {
+            Ok(value) if value.is_finite() && value >= 0.0 => value,
+            Ok(_) => {
+                errors.push(json!({ "row": line, "message": "codAmount không hợp lệ." }));
+                continue;
+            }
+            Err(_) => 0.0,
+        };
+        let fee = match cell(row, fee_idx).parse::<f64>() {
+            Ok(value) if value.is_finite() && value >= 0.0 => value,
+            Ok(_) => {
+                errors.push(json!({ "row": line, "message": "shippingFee không hợp lệ." }));
+                continue;
+            }
+            Err(_) => 0.0,
+        };
+
+        let reference = Some(cell(row, ref_idx).to_string()).filter(|value| !value.is_empty());
+        parsed.push((
+            name.to_string(),
+            phone.to_string(),
+            address.to_string(),
+            reference,
+            cod,
+            fee,
+        ));
+    }
+
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+    let mut created = 0;
+    for (name, phone, address, reference, cod, fee) in &parsed {
+        let code = format!(
+            "SLG-{}-{}",
+            Utc::now().format("%Y%m%d"),
+            &uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+        );
+        let row: (String,) = sqlx::query_as(
+            "INSERT INTO orders (tracking_code, client_order_ref, status, recipient_name, \
+                 recipient_phone, recipient_address, cod_amount, shipping_fee) \
+             VALUES ($1, $2, 'NEW', $3, $4, $5, $6, $7) RETURNING id",
+        )
+        .bind(&code)
+        .bind(reference.as_deref())
+        .bind(name)
+        .bind(phone)
+        .bind(address)
+        .bind(cod)
+        .bind(fee)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO order_tracking_events (order_id, status, location, description) \
+             VALUES ($1, 'NEW', 'System', 'Order created via CSV upload')",
+        )
+        .bind(&row.0)
+        .execute(&mut **tx)
+        .await?;
+
+        created += 1;
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "total": rows.len() - 1,
+        "success": created,
+        "failed": errors.len(),
+        "errors": errors,
+    })))
+}
+
+/// `POST /logistics/finance/reconcile` — CSV với cột `Reference, Amount, Date`.
+/// Trả số dòng khớp/không khớp; **không** tự đánh dấu PAID để tránh ghi nhận
+/// tiền chưa về.
+async fn reconcile_statement(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TripsDispatch)?;
+
+    let (file_name, bytes) = read_file(&mut multipart, "file").await?;
+    reject_excel(&file_name)?;
+
+    let rows = parse_csv(&bytes)?;
+    if rows.len() < 2 {
+        return Err(ApiError::BadRequest(
+            "Sao kê phải có dòng tiêu đề và ít nhất một giao dịch.".to_string(),
+        ));
+    }
+
+    let header = header_index(&rows[0]);
+    let reference_idx = header
+        .get("reference")
+        .or_else(|| header.get("nội dung"))
+        .or_else(|| header.get("noi dung"))
+        .copied();
+    let amount_idx = header
+        .get("amount")
+        .or_else(|| header.get("số tiền"))
+        .or_else(|| header.get("so tien"))
+        .copied();
+    if reference_idx.is_none() || amount_idx.is_none() {
+        return Err(ApiError::BadRequest(
+            "Sao kê thiếu cột Reference hoặc Amount.".to_string(),
+        ));
+    }
+
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    let mut matched = 0;
+    let mut unmatched: Vec<Value> = Vec::new();
+    let mut total_amount = 0.0;
+
+    for (index, row) in rows.iter().enumerate().skip(1) {
+        let line = index + 1;
+        let reference = cell(row, reference_idx);
+        let amount = match cell(row, amount_idx).replace(['.', ','], "").parse::<f64>() {
+            Ok(value) if value.is_finite() => value,
+            _ => {
+                unmatched.push(json!({ "row": line, "reference": reference, "reason": "Số tiền không hợp lệ." }));
+                continue;
+            }
+        };
+        total_amount += amount;
+
+        if reference.is_empty() {
+            unmatched.push(
+                json!({ "row": line, "reference": "", "reason": "Thiếu nội dung chuyển khoản." }),
+            );
+            continue;
+        }
+
+        // Khớp theo mã hoá đơn hoặc mã vận đơn xuất hiện trong nội dung.
+        let found: Option<(String, f64, String)> = sqlx::query_as(
+            "SELECT id, total_amount::float8, status FROM invoices \
+             WHERE invoice_number = $1 AND deleted_at IS NULL LIMIT 1",
+        )
+        .bind(reference)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let found = match found {
+            Some(found) => Some(found),
+            None => {
+                let order: Option<(String, f64)> = sqlx::query_as(
+                    "SELECT id, cod_amount::float8 FROM orders WHERE tracking_code = $1 LIMIT 1",
+                )
+                .bind(reference)
+                .fetch_optional(&mut **tx)
+                .await?;
+                order.map(|(id, amount)| (id, amount, "ORDER".to_string()))
+            }
+        };
+
+        match found {
+            Some((id, expected, status)) if (expected - amount).abs() <= 0.01 => {
+                matched += 1;
+                if status != "ORDER" && status != "PAID" {
+                    // Ghi nhận đối soát nhưng **không** đặt PAID: kế toán phải
+                    // xác nhận vì còn chênh lệch phí/hoàn tiền.
+                    sqlx::query(
+                        "UPDATE invoices SET status = 'PENDING', updated_at = now() WHERE id = $1",
+                    )
+                    .bind(&id)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
+            Some((_, expected, _)) => {
+                unmatched.push(json!({
+                    "row": line, "reference": reference,
+                    "reason": format!("Số tiền lệch: sao kê {amount}, chứng từ {expected}."),
+                }));
+            }
+            None => {
+                unmatched.push(json!({ "row": line, "reference": reference, "reason": "Không tìm thấy chứng từ." }));
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "total": rows.len() - 1,
+        "matched": matched,
+        "unmatched": unmatched,
+        "totalAmount": total_amount,
+    })))
+}
+
+/// `POST /tenant/billing/payment-intent` — gọi Stripe REST. Thiếu key ⇒ 503 vì
+/// route không thể hoạt động, khác 501 "chưa port".
+async fn payment_intent(
+    State(state): State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::BillingRead)?;
+
+    let Some(secret) = state.config.stripe_secret_key.as_deref() else {
+        return Err(ApiError::Unavailable(
+            "Stripe chưa cấu hình (thiếu STRIPE_SECRET_KEY).".to_string(),
+        ));
+    };
+
+    let invoice_id = body
+        .get("invoiceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("invoiceId là bắt buộc.".to_string()))?;
+
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+    let row: Option<(f64, String)> = sqlx::query_as(
+        "SELECT total_amount::float8, status FROM invoices \
+         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(invoice_id)
+    .bind(&user.0.tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (total, status) = row.ok_or(ApiError::NotFound)?;
+    if matches!(status.as_str(), "PAID" | "VOID") {
+        return Err(ApiError::Conflict(format!("Hoá đơn đã {status}.")));
+    }
+
+    let cents = (total * 100.0).round() as i64;
+    let response = reqwest::Client::new()
+        .post("https://api.stripe.com/v1/payment_intents")
+        .basic_auth(secret, Some(""))
+        .form(&[
+            ("amount", cents.to_string()),
+            ("currency", "usd".to_string()),
+            ("metadata[invoiceId]", invoice_id.to_string()),
+            ("metadata[tenantId]", user.0.tenant_id.clone()),
+        ])
+        .send()
+        .await
+        .map_err(|error| ApiError::Unavailable(format!("không gọi được Stripe: {error}")))?;
+
+    if !response.status().is_success() {
+        return Err(ApiError::Unavailable(format!(
+            "Stripe trả {}",
+            response.status()
+        )));
+    }
+
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|_| ApiError::Unavailable("Stripe trả JSON hỏng.".to_string()))?;
+    let client_secret = payload
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::Unavailable("Stripe không trả client_secret.".to_string()))?;
+
+    Ok(Json(json!({ "clientSecret": client_secret })))
+}
+
+/// Verify chữ ký Stripe: header `stripe-signature: t=...,v1=...`, HMAC-SHA256
+/// trên `"{t}.{raw body}"`, so sánh hằng thời gian.
+fn verify_stripe_signature(header: &str, payload: &[u8], secret: &str) -> bool {
+    let mut timestamp = None;
+    let mut signatures: Vec<&str> = Vec::new();
+
+    for part in header.split(',') {
+        let mut pair = part.splitn(2, '=');
+        match (pair.next(), pair.next()) {
+            (Some("t"), Some(value)) => timestamp = Some(value.trim()),
+            (Some("v1"), Some(value)) => signatures.push(value.trim()),
+            _ => {}
+        }
+    }
+
+    let Some(timestamp) = timestamp else {
+        return false;
+    };
+    if signatures.is_empty() {
+        return false;
+    }
+
+    // Chống replay: chữ ký quá 5 phút bị từ chối như khuyến nghị của Stripe.
+    if let Ok(seconds) = timestamp.parse::<i64>() {
+        if (Utc::now().timestamp() - seconds).abs() > 300 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    let mut mac = match Hmac::<Sha256>::new_from_slice(secret.as_bytes()) {
+        Ok(mac) => mac,
+        Err(_) => return false,
+    };
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(payload);
+    let expected = mac.finalize().into_bytes();
+
+    signatures.iter().any(|signature| {
+        let Ok(bytes) = hex::decode(signature) else {
+            return false;
+        };
+        bytes.len() == expected.len() && bytes.iter().zip(expected.iter()).all(|(a, b)| a == b)
+    })
+}
+
+/// Stripe webhook: verify chữ ký rồi ghi outbox. Không xử lý nghiệp vụ đồng bộ
+/// trong request — worker đọc outbox, đúng kiến trúc Nest.
+async fn stripe_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let Some(secret) = state.config.stripe_webhook_secret.as_deref() else {
+        // Không cấu hình secret thì **từ chối**, không nhận event chưa xác thực:
+        // ai cũng có thể POST payload giả để đánh dấu hoá đơn đã trả.
+        return Err(ApiError::Unavailable(
+            "Stripe webhook chưa cấu hình (thiếu STRIPE_WEBHOOK_SECRET).".to_string(),
+        ));
+    };
+
+    let signature = headers
+        .get("stripe-signature")
+        .and_then(|value| value.to_str().ok())
+        .ok_or(ApiError::Unauthorized)?;
+
+    if !verify_stripe_signature(signature, &body, secret) {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let event: Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::BadRequest("Payload không phải JSON.".to_string()))?;
+    let event_type = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        r#"INSERT INTO public."outbox_events"
+             ("id", "tenant_id", "channel", "topic", "payload", "status", "attempts", "created_at", "updated_at")
+           VALUES ($1, NULL, 'KAFKA', $2, $3, 'PENDING', 0, now(), now())"#,
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(format!("stripe.{event_type}"))
+    .bind(&event)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(json!({ "received": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_handles_quotes_and_commas() {
+        let input = "name,address\r\n\"Nguyễn\",\"12 Lê Lợi, Quận 1\"\r\n";
+        let rows = parse_csv(input.as_bytes()).expect("parse");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0], "Nguyễn");
+        assert_eq!(rows[1][1], "12 Lê Lợi, Quận 1");
+    }
+
+    #[test]
+    fn csv_handles_bom_and_trailing_newline() {
+        let input = "\u{feff}a,b\n1,2\n".as_bytes();
+        let rows = parse_csv(input).expect("parse");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "a");
+    }
+
+    #[test]
+    fn csv_keeps_empty_middle_field() {
+        let rows = parse_csv(b"a,b,c\n1,,3\n").expect("parse");
+        assert_eq!(rows[1], vec!["1", "", "3"]);
+    }
+
+    #[test]
+    fn excel_files_are_rejected_with_guidance() {
+        assert!(reject_excel("orders.xlsx").is_err());
+        assert!(reject_excel("orders.XLS").is_err());
+        assert!(reject_excel("orders.csv").is_ok());
+    }
+
+    #[test]
+    fn stripe_signature_round_trips() {
+        let secret = "whsec_test";
+        let payload = br#"{"type":"invoice.paid"}"#;
+        let timestamp = Utc::now().timestamp().to_string();
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("key");
+        mac.update(timestamp.as_bytes());
+        mac.update(b".");
+        mac.update(payload);
+        let signature = hex::encode(mac.finalize().into_bytes());
+
+        let header = format!("t={timestamp},v1={signature}");
+        assert!(verify_stripe_signature(&header, payload, secret));
+    }
+
+    #[test]
+    fn stripe_signature_rejects_tampering() {
+        let secret = "whsec_test";
+        let payload = br#"{"type":"invoice.paid"}"#;
+        let timestamp = Utc::now().timestamp().to_string();
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("key");
+        mac.update(timestamp.as_bytes());
+        mac.update(b".");
+        mac.update(payload);
+        let signature = hex::encode(mac.finalize().into_bytes());
+
+        let header = format!("t={timestamp},v1={signature}");
+        assert!(!verify_stripe_signature(
+            &header,
+            br#"{"type":"invoice.paid","amount":999}"#,
+            secret
+        ));
+        assert!(!verify_stripe_signature(&header, payload, "whsec_other"));
+    }
+
+    #[test]
+    fn stripe_signature_rejects_old_timestamp() {
+        let secret = "whsec_test";
+        let payload = br#"{"type":"invoice.paid"}"#;
+        let timestamp = (Utc::now().timestamp() - 3_600).to_string();
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("key");
+        mac.update(timestamp.as_bytes());
+        mac.update(b".");
+        mac.update(payload);
+        let signature = hex::encode(mac.finalize().into_bytes());
+
+        let header = format!("t={timestamp},v1={signature}");
+        assert!(!verify_stripe_signature(&header, payload, secret));
+    }
+
+    #[test]
+    fn stripe_signature_rejects_missing_parts() {
+        assert!(!verify_stripe_signature("", b"{}", "whsec"));
+        assert!(!verify_stripe_signature("v1=abc", b"{}", "whsec"));
+        assert!(!verify_stripe_signature("t=123", b"{}", "whsec"));
+        assert!(!verify_stripe_signature("t=abc,v1=00", b"{}", "whsec"));
+    }
+}

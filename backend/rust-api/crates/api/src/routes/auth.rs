@@ -22,7 +22,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use domain::Claims;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -39,20 +39,25 @@ const RESET_TOKEN_TTL_MINUTES: i64 = 15;
 pub const PUBLIC_PATHS: &[&str] = &[
     "POST /api/v1/auth/login",
     "POST /api/v1/tenant/auth/login",
+    "POST /api/v1/tenant/auth/google",
+    "POST /api/v1/auth/refresh-token",
     "POST /api/v1/tenant/auth/refresh",
     "POST /api/v1/tenant/auth/forgot-password",
     "POST /api/v1/tenant/auth/reset-password",
     "GET /api/v1/tenant/auth/tenants",
     "POST /api/v1/mobile/auth/login",
+    "POST /api/v1/mobile/auth/google",
     "POST /api/v1/mobile/auth/refresh",
     "POST /api/v1/mobile/auth/forgot-password",
     "POST /api/v1/mobile/auth/reset-password",
     "POST /api/v1/api-keys/verify",
     "POST /api/v1/client/auth/login",
+    "POST /api/v1/client/auth/google",
     "POST /api/v1/client/auth/refresh",
     "POST /api/v1/client/auth/forgot-password",
     "POST /api/v1/client/auth/reset-password",
     "POST /api/v1/admin/auth/login",
+    "POST /api/v1/admin/auth/google",
     "POST /api/v1/admin/auth/refresh",
     "POST /api/v1/admin/auth/forgot-password",
     "POST /api/v1/admin/auth/reset-password",
@@ -95,21 +100,26 @@ pub fn public_router() -> Router<AppState> {
     Router::new()
         .route("/auth/login", post(deprecated_login))
         .route("/tenant/auth/login", post(tenant_login))
+        .route("/tenant/auth/google", post(tenant_google))
+        .route("/auth/refresh-token", post(legacy_refresh))
         .route("/tenant/auth/refresh", post(tenant_refresh))
         .route("/tenant/auth/forgot-password", post(tenant_forgot))
         .route("/tenant/auth/reset-password", post(tenant_reset))
         .route("/tenant/auth/tenants", get(list_tenants))
         .route("/mobile/auth/login", post(mobile_login))
+        .route("/mobile/auth/google", post(mobile_google))
         .route("/mobile/auth/refresh", post(mobile_refresh))
         .route("/mobile/auth/forgot-password", post(tenant_forgot))
         .route("/mobile/auth/reset-password", post(tenant_reset))
         .route("/api-keys/verify", post(verify_api_key))
         // B2 — client + admin (Google còn 501, xem B1b/B2b).
         .route("/client/auth/login", post(client_login))
+        .route("/client/auth/google", post(client_google))
         .route("/client/auth/refresh", post(client_refresh))
         .route("/client/auth/forgot-password", post(tenant_forgot))
         .route("/client/auth/reset-password", post(tenant_reset))
         .route("/admin/auth/login", post(admin_login))
+        .route("/admin/auth/google", post(admin_google))
         .route("/admin/auth/refresh", post(admin_refresh))
         .route("/admin/auth/forgot-password", post(admin_forgot))
         .route("/admin/auth/reset-password", post(admin_reset))
@@ -692,6 +702,305 @@ async fn refresh_response(
         role: session.role,
         permissions: session.permissions,
     }))
+}
+
+/// Đăng nhập Google cho tenant portal. Tài khoản phải tồn tại; chỉ tenant
+/// portal mới tự tạo khi `GOOGLE_AUTO_PROVISION=true` (vai trò thấp nhất).
+async fn tenant_google(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    throttle(&state, peer, "tenant-google", 5)?;
+    let slug = required_slug(&headers)?;
+    let portal = normalize_portal(header_value(&headers, "x-portal"));
+    let credential = body_string(&body, "credential").unwrap_or_default();
+
+    let identity =
+        crate::routes::google::verify(&credential, state.config.google_client_id.as_deref())
+            .await?;
+    let session = login_with_google(&state, &slug, &identity, portal).await?;
+
+    Ok(Json(LoginResponse {
+        ok: true,
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        role: session.role,
+        slug: session.slug,
+    }))
+}
+
+async fn mobile_google(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<MobileLoginResponse>, ApiError> {
+    throttle(&state, peer, "mobile-google", 5)?;
+    let slug = required_slug(&headers)?;
+    let credential = body_string(&body, "credential").unwrap_or_default();
+
+    let identity =
+        crate::routes::google::verify(&credential, state.config.google_client_id.as_deref())
+            .await?;
+    let session = login_with_google(&state, &slug, &identity, "mobile").await?;
+
+    Ok(Json(MobileLoginResponse {
+        ok: true,
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        role: session.role,
+    }))
+}
+
+async fn client_google(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<MobileLoginResponse>, ApiError> {
+    throttle(&state, peer, "client-google", 5)?;
+    let slug = required_slug(&headers)?;
+    let credential = body_string(&body, "credential").unwrap_or_default();
+
+    let identity =
+        crate::routes::google::verify(&credential, state.config.google_client_id.as_deref())
+            .await?;
+    let session = login_with_google(&state, &slug, &identity, "customer").await?;
+
+    Ok(Json(MobileLoginResponse {
+        ok: true,
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        role: session.role,
+    }))
+}
+
+async fn admin_google(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<AdminLoginResponse>, ApiError> {
+    throttle(&state, peer, "admin-google", 5)?;
+    let credential = body_string(&body, "credential").unwrap_or_default();
+
+    let identity =
+        crate::routes::google::verify(&credential, state.config.google_client_id.as_deref())
+            .await?;
+
+    let admin = match find_admin_by_email(&state.db, &identity.email).await? {
+        Some(admin) => admin,
+        None => {
+            // Tài khoản Google không bao giờ tự nâng thành SUPER_ADMIN: chỉ
+            // email trong allow-list của người vận hành mới được tạo.
+            let allow_list = std::env::var("SUPER_ADMIN_GOOGLE_EMAILS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|value| value.trim().to_lowercase())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>();
+
+            if !allow_list.contains(&identity.email) {
+                return Err(ApiError::Forbidden);
+            }
+
+            let full_name = if identity.full_name.trim().is_empty() {
+                identity
+                    .email
+                    .split('@')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                identity.full_name.clone()
+            };
+
+            let row: (String, String, String, String, String) = sqlx::query_as(
+                "INSERT INTO system_admins (email, full_name, password_hash, status) \
+                 VALUES ($1, $2, '', 'ACTIVE') \
+                 RETURNING id, email, password_hash, full_name, status",
+            )
+            .bind(&identity.email)
+            .bind(&full_name)
+            .fetch_one(&state.db)
+            .await?;
+
+            SystemAdminRow {
+                id: row.0,
+                email: row.1,
+                password_hash: row.2,
+                full_name: row.3,
+                status: row.4,
+            }
+        }
+    };
+
+    if admin.status != "ACTIVE" {
+        return Err(ApiError::Forbidden);
+    }
+
+    let claims = admin_claims(&admin);
+    Ok(Json(AdminLoginResponse {
+        ok: true,
+        access_token: jwt::sign_access(&claims, &state.config.jwt_secret)
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        refresh_token: jwt::sign_platform_refresh(&admin.id, &state.config.jwt_secret)
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        role: "SUPER_ADMIN".to_string(),
+    }))
+}
+
+/// Tra tài khoản theo email trong schema tenant; tự tạo nếu được phép.
+async fn login_with_google(
+    state: &AppState,
+    slug: &str,
+    identity: &crate::routes::google::GoogleIdentity,
+    portal: &str,
+) -> Result<TenantSession, ApiError> {
+    let tenant = find_tenant(&state.db, slug)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    if tenant.status != "ACTIVE" {
+        return Err(ApiError::Forbidden);
+    }
+
+    let mut tx = open_schema_tx(&state.db, &tenant.db_schema_name, &tenant.id).await?;
+    let user = match load_user_by_email(&mut tx, &identity.email).await? {
+        Some(user) => user,
+        None => {
+            // Chỉ tenant portal được tự tạo; portal khác phải được cấp quyền
+            // trước, nếu không bất kỳ tài khoản Google nào cũng vào được.
+            let auto_provision = std::env::var("GOOGLE_AUTO_PROVISION")
+                .map(|value| value.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if portal != "tenant" || !auto_provision {
+                return Err(ApiError::Forbidden);
+            }
+
+            let default_role: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM custom_roles WHERE name = 'TENANT_USER' AND deleted_at IS NULL LIMIT 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let (role_id,) = default_role.ok_or_else(|| {
+                ApiError::BadRequest("Tenant chưa cấu hình vai trò TENANT_USER.".to_string())
+            })?;
+
+            let full_name = if identity.full_name.trim().is_empty() {
+                identity
+                    .email
+                    .split('@')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                identity.full_name.trim().to_string()
+            };
+
+            let row: (String, String, String, String, Option<String>, String) = sqlx::query_as(
+                "INSERT INTO tenant_users (email, password_hash, full_name, status) \
+                 VALUES ($1, '', $2, 'ACTIVE') \
+                 RETURNING id, email, password_hash, full_name, phone, status",
+            )
+            .bind(&identity.email)
+            .bind(&full_name)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            )
+            .bind(&row.0)
+            .bind(&role_id)
+            .execute(&mut *tx)
+            .await?;
+
+            TenantUserRow {
+                id: row.0,
+                email: row.1,
+                password_hash: row.2,
+                full_name: row.3,
+                phone: row.4,
+                status: row.5,
+            }
+        }
+    };
+
+    // Tài khoản Google-only có hash rỗng chỉ dùng được Google — không chặn ở
+    // đây vì đó chính là trường hợp hợp lệ. Nhưng tài khoản bị vô hiệu hoá thì
+    // phải chặn.
+    if user.status != "ACTIVE" {
+        return Err(ApiError::Forbidden);
+    }
+
+    let session = session_data(&mut tx, &tenant, &user, portal).await?;
+    let session = sign_session(&tenant, &user, session, &state.config.jwt_secret)?;
+    tx.commit().await?;
+    Ok(session)
+}
+
+/// Route cũ `POST /auth/refresh-token`: ký bằng `JWT_REFRESH_SECRET` và trả
+/// **snake_case** (khác 4 route refresh theo portal). Giữ đúng hợp đồng cũ.
+async fn legacy_refresh(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    throttle(&state, peer, "legacy-refresh", 10)?;
+    let token = body_string(&body, "refreshToken")
+        .filter(|token| !token.is_empty())
+        .ok_or(ApiError::Unauthorized)?;
+
+    // Token này được Nest ký bằng `jwtRefreshSecret()`, không phải secret
+    // access. Dùng nhầm secret sẽ nhận mọi token hết hạn.
+    let payload = jwt::verify_refresh(&token, &state.config.jwt_refresh_secret)
+        .map_err(|_| ApiError::Unauthorized)?;
+    if payload.typ != "refresh" || payload.sub.is_empty() {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let tenant = find_tenant_by_id(&state.db, &payload.tenant_id)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    if tenant.status != "ACTIVE" {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let mut tx = open_schema_tx(&state.db, &tenant.db_schema_name, &tenant.id).await?;
+    let user = load_user_by_id(&mut tx, &payload.sub)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    if user.status != "ACTIVE" {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let session = session_data(&mut tx, &tenant, &user, "tenant").await?;
+    let claims = Claims {
+        sub: user.id.clone(),
+        email: user.email.clone(),
+        role: session.role.clone(),
+        tenant_id: tenant.id.clone(),
+        tenant_slug: tenant.slug.clone(),
+        schema_name: tenant.db_schema_name.clone(),
+        roles: session.role_names.clone(),
+        permissions: session.permissions.clone(),
+        iat: 0,
+        exp: 0,
+    };
+
+    // Nest ký access 15 phút cho route này (khác 1 ngày của login).
+    let access = jwt::sign_access_with_ttl(&claims, &state.config.jwt_secret, 15 * 60)
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let refresh = jwt::sign_refresh(&user.id, &tenant.id, &state.config.jwt_refresh_secret)
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+
+    tx.commit().await?;
+
+    Ok(Json(json!({
+        "access_token": access,
+        "refresh_token": refresh,
+    })))
 }
 
 async fn tenant_forgot(

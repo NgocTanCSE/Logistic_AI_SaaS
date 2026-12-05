@@ -14,10 +14,20 @@ pub const REFRESH_TOKEN_TTL_SECS: i64 = 7 * 86_400;
 /// Sign access token từ claims đã xác định. `iat`/`exp` được ghi mới cho
 /// token này (domain::Claims yêu cầu cả hai).
 pub fn sign_access(claims: &Claims, secret: &str) -> anyhow::Result<String> {
+    sign_access_with_ttl(claims, secret, ACCESS_TOKEN_TTL_SECS)
+}
+
+/// Ký access token với TTL tuỳ chọn — route `refresh-token` cũ của Nest ký 15
+/// phút, không phải 1 ngày.
+pub fn sign_access_with_ttl(
+    claims: &Claims,
+    secret: &str,
+    ttl_secs: i64,
+) -> anyhow::Result<String> {
     let now = Utc::now().timestamp();
     let mut payload = claims.clone();
     payload.iat = now as usize;
-    payload.exp = (now + ACCESS_TOKEN_TTL_SECS) as usize;
+    payload.exp = (now + ttl_secs) as usize;
 
     let token = encode(
         &Header::new(Algorithm::HS256),

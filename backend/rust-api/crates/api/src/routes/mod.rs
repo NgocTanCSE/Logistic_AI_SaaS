@@ -9,16 +9,22 @@
 
 pub mod auth;
 pub mod contract;
+pub mod google;
 pub mod health;
 pub mod meta;
 pub mod orders;
 pub mod support;
+pub mod tenant_admin;
+pub mod tenant_client;
+pub mod tenant_crm;
 pub mod tenant_finance;
 pub mod tenant_fleet;
 pub mod tenant_iam;
+pub mod tenant_notify;
 pub mod tenant_settings;
 pub mod tenant_trips;
 pub mod tenant_units;
+pub mod tenant_upload;
 pub mod tenant_wms_ops;
 
 use axum::{
@@ -72,10 +78,34 @@ pub static MODULES: &[RouteModule] = &[
         protected_paths: orders::PROTECTED_PATHS,
     },
     RouteModule {
+        public: tenant_notify::public_router,
+        protected: tenant_notify::protected_router,
+        public_paths: tenant_notify::PUBLIC_PATHS,
+        protected_paths: tenant_notify::PROTECTED_PATHS,
+    },
+    RouteModule {
         public: tenant_settings::public_router,
         protected: tenant_settings::protected_router,
         public_paths: tenant_settings::PUBLIC_PATHS,
         protected_paths: tenant_settings::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_admin::public_router,
+        protected: tenant_admin::protected_router,
+        public_paths: tenant_admin::PUBLIC_PATHS,
+        protected_paths: tenant_admin::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_client::public_router,
+        protected: tenant_client::protected_router,
+        public_paths: tenant_client::PUBLIC_PATHS,
+        protected_paths: tenant_client::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_crm::public_router,
+        protected: tenant_crm::protected_router,
+        public_paths: tenant_crm::PUBLIC_PATHS,
+        protected_paths: tenant_crm::PROTECTED_PATHS,
     },
     RouteModule {
         public: tenant_finance::public_router,
@@ -88,6 +118,12 @@ pub static MODULES: &[RouteModule] = &[
         protected: tenant_fleet::protected_router,
         public_paths: tenant_fleet::PUBLIC_PATHS,
         protected_paths: tenant_fleet::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_upload::public_router,
+        protected: tenant_upload::protected_router,
+        public_paths: tenant_upload::PUBLIC_PATHS,
+        protected_paths: tenant_upload::PROTECTED_PATHS,
     },
     RouteModule {
         public: tenant_trips::public_router,

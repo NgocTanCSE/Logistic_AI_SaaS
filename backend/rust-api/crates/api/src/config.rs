@@ -17,6 +17,13 @@ pub struct Config {
     pub jwt_refresh_secret: String,
     pub allowed_origins: Vec<String>,
     pub request_timeout_secs: u64,
+    /// Google OAuth client id cho đăng nhập Google. Thiếu ⇒ login Google trả
+    /// 400 kèm lý do, không âm thầm bỏ qua.
+    pub google_client_id: Option<String>,
+    /// Stripe secret cho payment-intent. Thiếu ⇒ route trả 503.
+    pub stripe_secret_key: Option<String>,
+    /// Stripe webhook signing secret. Thiếu ⇒ từ chối mọi webhook.
+    pub stripe_webhook_secret: Option<String>,
 }
 
 fn parse_or<T>(key: &str, default: T) -> Result<T>
@@ -67,6 +74,18 @@ impl Config {
             jwt_refresh_secret,
             allowed_origins,
             request_timeout_secs: parse_or("REQUEST_TIMEOUT_SECS", 30u64)?,
+            google_client_id: env::var("GOOGLE_CLIENT_ID")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            stripe_secret_key: env::var("STRIPE_SECRET_KEY")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            stripe_webhook_secret: env::var("STRIPE_WEBHOOK_SECRET")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
         })
     }
 

@@ -112,6 +112,9 @@ mod tests {
             jwt_refresh_secret: "test-only-refresh-at-least-32-chars".to_string(),
             allowed_origins: Vec::new(),
             request_timeout_secs: 30,
+            google_client_id: None,
+            stripe_secret_key: None,
+            stripe_webhook_secret: None,
         };
 
         let db = sqlx::PgPool::connect_lazy(&config.database_url).expect("DATABASE_URL hợp lệ");
