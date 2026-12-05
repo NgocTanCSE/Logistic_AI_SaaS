@@ -11,6 +11,10 @@
 //   node scripts/layout-check.mjs /orders data [shot.png]
 //   node scripts/layout-check.mjs /orders empty
 //   node scripts/layout-check.mjs /orders error
+//
+// "data|empty|error" điều khiển cả hai đường: chặn `/api/v1` khi chạy `api`
+// mode, và đặt `smartlogi_mock_mode` khi chạy `mock` mode (mặc định) — nếu chỉ
+// chặn mạng thì bản mock không bao giờ thấy trạng thái lỗi/rỗng.
 //   node scripts/layout-check.mjs /dashboard data
 //
 // Yêu cầu: Node >= 22 (WebSocket global), Chrome/Chromium. Đặt CHROME nếu
@@ -216,6 +220,28 @@ try {
     await send('Emulation.setDeviceMetricsOverride', {
       width, height: 1000, deviceScaleFactor: 1, mobile: width < 640,
     });
+    // Đặt chế độ mock trước khi trang chạy: reload dữ liệu mỗi lần đo để
+    // thao tác ghi của lần trước không rò sang lần sau.
+    // Chờ origin commit trước khi ghi localStorage: ở `about:blank` storage là
+    // origin đục và `setItem` ném lỗi, khiến chế độ không được đặt.
+    await send('Page.navigate', { url: `${BASE}/` });
+    await sleep(1200);
+    const applied = await send('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `
+        (() => {
+          try {
+            localStorage.setItem('smartlogi_mock_mode', ${JSON.stringify(JSON.stringify(mode))});
+            localStorage.removeItem('smartlogi_mock_db_smartlogi_tenant_token');
+            return localStorage.getItem('smartlogi_mock_mode');
+          } catch (error) { return 'ERR: ' + error.message; }
+        })()
+      `,
+    });
+    if (applied.result?.result?.value === 'ERR: ' + undefined) {
+      problems.push(`${width}px: không đặt được chế độ mock`);
+    }
+
     await send('Page.navigate', { url: `${BASE}${route}` });
     await sleep(2500);
 
@@ -240,7 +266,7 @@ try {
     summary.push({ width, overlaps: r.overlaps.length, tooWide: r.tooWide.length, ths: r.ths.length });
     if (shotPath) {
       const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
-      writeFileSync(shotPath.replace(/\\.png$/, `-${width}.png`), Buffer.from(shot.result.data, 'base64'));
+      writeFileSync(shotPath.replace(/\.png$/, `-${width}.png`), Buffer.from(shot.result.data, 'base64'));
     }
   }
 

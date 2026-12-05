@@ -15,6 +15,7 @@ pub mod orders;
 pub mod tenant_iam;
 pub mod tenant_settings;
 pub mod tenant_units;
+pub mod tenant_wms_ops;
 
 use axum::{
     routing::{delete, get, patch, post, put, MethodRouter},
@@ -77,6 +78,12 @@ pub static MODULES: &[RouteModule] = &[
         protected: tenant_units::protected_router,
         public_paths: tenant_units::PUBLIC_PATHS,
         protected_paths: tenant_units::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_wms_ops::public_router,
+        protected: tenant_wms_ops::protected_router,
+        public_paths: tenant_wms_ops::PUBLIC_PATHS,
+        protected_paths: tenant_wms_ops::PROTECTED_PATHS,
     },
 ];
 

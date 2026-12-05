@@ -4,8 +4,10 @@
 //! - `auth`   : phiên trong `localStorage` (key giữ nguyên của 4 portal Next)
 //! - `format` : tiền / số / ngày theo quy ước repo
 //! - `model`  : shape JSON FE đang đọc
+//! - `mock`   : backend mini trong trình duyệt (mặc định theo AGENTS §3)
 
 pub mod api;
 pub mod auth;
 pub mod format;
+pub mod mock;
 pub mod model;

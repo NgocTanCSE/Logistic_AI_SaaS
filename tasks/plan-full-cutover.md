@@ -43,7 +43,7 @@ Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; c
 B0 đã dựng lại `contract.rs` 287/287 và test router dựng thật; từ đây mỗi gói B chỉ thay handler
 501 bằng handler thật, không sửa path.
 
-**Tiến độ hiện tại:** 109/287 route thật, 179 còn 501. Đã xong B0, B1a, B2a, B3, B4, B5, B7, B8.
+**Tiến độ hiện tại:** 135/287 route thật, 153 còn 501. Đã xong B0, B1a, B2a, B3, B4, B5, B7, B8, B9a, B9b.
 `meta.rs` không còn khai tay `IMPLEMENTED` — số liệu lấy từ `routes::real_paths()` lúc chạy,
 nên không thể lệch với router thật.
 
@@ -93,8 +93,8 @@ Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** 
 | B6 | Clients + webhooks (đơn hàng) | 7 | R1 | B5 | [ ] |
 | **B7** | WMS master data: products (CRUD + soft-delete), zones/racks/bins, tồn kho read | 23 | R2 | B0 | [x] |
 | **B8** | Warehouses (CRUD + soft-delete) + inventory list/detail | 7 | R2 | B7 | [x] |
-| B9a | Inventory adjustments + cycle-counts + mobile WMS | 6 | R2 | B8 | [ ] |
-| B9b | Warehouse-ops + tasks + waves | 15 | R2 | B9a | [ ] |
+| **B9a** | Inventory: adjust (chặn tồn âm, tăng version), receive, transfer, summary, ledger, adjustments, putaway, cycle-counts + state machine | 12 | R2 | B8 | [x] |
+| **B9b** | Warehouse-ops (equipment, pack-log, shift) + tasks CRUD/assign/complete + waves list/detail/generate + products JSON import | 14 | R2 | B9a | [x] |
 | B10a | Logistics controller: dispatch, shipments, routing, reports, expense, POD | 14 | R2 | B6 | [ ] |
 | B10b | Trips + mobile trips | 11 | R2 | B10a | [ ] |
 | B11a | Vehicles + drivers | 12 | R2 | B10b | [ ] |
@@ -130,7 +130,7 @@ node --test ../../backend/core-api/test/*.cjs     # gồm parity 2 chiều
 
 | ID | Phạm vi | Trang | Làn | Phụ thuộc | Trạng thái |
 |---|---|---|---:|---|---|
-| **F0a** | Lớp mock wasm dùng chung: seed, localStorage, delay, reset, bật lỗi/rỗng; `shared::api` chọn mock/api | 0 | R3 | — | [ ] |
+| **F0a** | Lớp mock wasm: 21 collection seed tiếng Việt, localStorage, `reset()`, bật lỗi/rỗng; `shared::api` tự dùng mock trừ khi build `NEXT_PUBLIC_DATA_SOURCE=api` | 0 | R3 | — | [x] |
 | **F0b** | Auth dùng chung + tenant `/forgot-password`, `/reset-password` | 2 | R3 | F0a | [ ] |
 | F1a | Tenant profile, notifications, settings, users, roles, branches | 6 | R3 | F0b | [ ] |
 | F1b | Tenant warehouses, warehouse detail, order detail, forecast, rate-estimation | 5 | R3 | F0b | [ ] |
@@ -230,6 +230,8 @@ nếu quota cho phép. Không tính 01/01/2027.
 | 05/12/2026 | M0 | 3 trang + layout-check pass; sửa `meta.rs` báo pending sai (đang tính cả route đã port) | xem `git log` |
 | 05/12/2026 | B0 | `contract.rs` 287/287 route khớp Nest, 0 thừa/0 thiếu; xoá 10 file stub + 8 route AI phantom; test router không panic; 17 test Node + 37 test Rust pass | xem `git log` |
 | 05/12/2026 | B1a | Login bcrypt, refresh 7 ngày, forgot/reset/change password, profile, tenant picker, verify API key; `Claims` thêm `schema_name`/`roles`; tenant_scope dùng schema thật; 17 test Node + 44 test Rust pass | xem `git log` |
+| 05/12/2026 | F0a | `shared/src/mock/{mod,seed,router}.rs`: 21 collection seed, query/lọc/phân trang thuần hàm, dispatch trả đúng envelope Nest, route lạ báo lỗi kèm tên (không trả rỗng); `api.rs` mặc định dùng mock | 41 test shared |
+| 05/12/2026 | B9a+B9b | 26 route WMS ops: adjust/receive/transfer/summary/ledger/adjustments/putaway/cycle-counts; equipment/pack-log/shift; tasks; waves generate (greedy FIFO/LIFO/FEFO); products JSON import | 81 test Rust |
 | 05/12/2026 | B5 | Đơn hàng: list/detail/tạo/sửa/huỷ, state machine 9 trạng thái không lùi, ghi tracking event mỗi lần đổi, outbox cùng transaction ghi `public.outbox_events`, assign-trip, partial, reschedule, live từ GPS log thật, SLA trả null khi thiếu dữ liệu; trả hàng: tạo/duyệt (kiểm trần số lượng)/từ chối/hẹn lấy/kiểm/hoàn tiền (kiểm trần tiền)/reasons | xem `git log` |
 | 05/12/2026 | B4 | Settings JSON merge có kiểm kiểu, feature flag CRUD + bulk upsert + check, audit log lọc theo tenant, dashboard 16 field, báo cáo summary/on-time/costs/fleet, billing plan/invoices/ghi thanh toán; `payment-intent` (Stripe) vẫn 501 | xem `git log` |
 | 05/12/2026 | B3 / B7 / B8 | `crud.rs` sinh list/detail/create/update/delete từ whitelist cột; tenant users/roles/branches; products/warehouses/zones/racks/bins/inventory; 0 route khai sai hợp đồng (test chặn); 17 Node + 62 Rust pass | xem `git log` |

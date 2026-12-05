@@ -10,9 +10,48 @@ use gloo_net::http::Request;
 use serde_json::Value;
 
 use crate::auth::{self, Portal};
+use crate::mock::{self, Mode};
 
 /// Tiền tố chung, trùng `app.setGlobalPrefix('api/v1')` của Nest.
 pub const BASE: &str = "/api/v1";
+
+/// Cờ chọn nguồn dữ liệu. Mặc định `mock` đúng AGENTS §3: chưa set hoặc set
+/// giá trị lạ đều dùng mock, để bản wasm chạy được ngay cả khi backend chưa
+/// sẵn sàng. `NEXT_PUBLIC_DATA_SOURCE` đọc lúc biên dịch (wasm không có
+/// `process.env`), nên đổi giá trị phải build lại — cùng hành vi Next.
+fn use_mock() -> bool {
+    let value = option_env!("NEXT_PUBLIC_DATA_SOURCE")
+        .map(str::to_string)
+        .unwrap_or_default();
+    !value.trim().eq_ignore_ascii_case("api")
+}
+
+/// Gọi thẳng kho mock thay vì mạng. Trả đúng envelope như backend để page
+/// không cần biết dữ liệu từ đâu.
+async fn send_mock(
+    portal: Portal,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, ApiError> {
+    let mode = Mode::read();
+    if mode == Mode::Error {
+        return Err(ApiError::Server(
+            "Lỗi máy chủ (đang bật chế độ mô phỏng lỗi).".to_string(),
+        ));
+    }
+
+    let (route, query) = match path.split_once('?') {
+        Some((route, query)) => (route, query),
+        None => (path, ""),
+    };
+    let params = mock::ListQuery::parse(query);
+
+    let mut store = mock::load(portal);
+    let result = mock::dispatch(&mut store, portal, method, route, body, &params, mode);
+    mock::save(portal, &store);
+    result
+}
 
 /// Lỗi đã được phân loại để UI quyết định hiển thị gì.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +134,10 @@ async fn send_with_slug(
     body: Option<&Value>,
     tenant_slug: Option<&str>,
 ) -> Result<Value, ApiError> {
+    if use_mock() {
+        return send_mock(portal, method, path, body).await;
+    }
+
     let url = format!("{BASE}{path}");
     let session = auth::current(portal);
 
