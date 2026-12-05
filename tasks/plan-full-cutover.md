@@ -100,7 +100,7 @@ Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** 
 | B14b | AI models + feedback + routing optimize (đúng path Nest; xoá 8 route phantom) | 10 | R3 | B0 | [ ] |
 | B15 | Admin audit/dashboard + api-keys + health đủ + metrics + stripe-webhook | 11 | R3 | B14a | [ ] |
 
-**Tổng: 287 route / 22 gói + B0.**
+**Tổng: 287 route / 22 gói (gồm B0).**
 
 ### Cổng kiểm backend (mỗi gói)
 
