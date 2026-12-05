@@ -11,6 +11,7 @@ pub mod auth;
 pub mod contract;
 pub mod health;
 pub mod meta;
+pub mod orders;
 pub mod tenant_iam;
 pub mod tenant_settings;
 pub mod tenant_units;
@@ -58,6 +59,12 @@ pub static MODULES: &[RouteModule] = &[
         protected: tenant_iam::protected_router,
         public_paths: tenant_iam::PUBLIC_PATHS,
         protected_paths: tenant_iam::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: orders::public_router,
+        protected: orders::protected_router,
+        public_paths: orders::PUBLIC_PATHS,
+        protected_paths: orders::PROTECTED_PATHS,
     },
     RouteModule {
         public: tenant_settings::public_router,
