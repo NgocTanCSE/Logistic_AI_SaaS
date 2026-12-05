@@ -26,14 +26,32 @@ struct RouteInfo {
     notes: Vec<&'static str>,
 }
 
-const IMPLEMENTED: &[&str] = &["GET /api/v1/health", "GET /api/v1/meta/routes"];
+const IMPLEMENTED: &[&str] = &[
+    "GET /api/v1/health",
+    "GET /api/v1/meta/routes",
+    // B1 — auth (Google còn pending, xem B1b).
+    "POST /api/v1/auth/login",
+    "POST /api/v1/tenant/auth/login",
+    "POST /api/v1/tenant/auth/refresh",
+    "POST /api/v1/tenant/auth/forgot-password",
+    "POST /api/v1/tenant/auth/reset-password",
+    "POST /api/v1/tenant/auth/change-password",
+    "GET /api/v1/tenant/auth/profile",
+    "PATCH /api/v1/tenant/auth/profile",
+    "GET /api/v1/tenant/auth/tenants",
+    "POST /api/v1/mobile/auth/login",
+    "POST /api/v1/mobile/auth/refresh",
+    "POST /api/v1/mobile/auth/forgot-password",
+    "POST /api/v1/mobile/auth/reset-password",
+    "POST /api/v1/api-keys/verify",
+];
 
 /// Không còn route AI synthetic: 8 path cũ không có trong hợp đồng Nest.
 /// B14b sẽ port đúng `/ai/models`, `/logistics/ai/*`, `/logistics/routing/*`.
 const SYNTHETIC: &[&str] = &[];
 
 const NOTES: &[&str] = &[
-    "Chỉ health và meta trả dữ liệu; 286 route còn lại trả 501 not_implemented.",
+    "Health, meta và 14 route auth đã port; 272 route còn lại trả 501 not_implemented.",
     "Bảng contract.rs sinh từ controller Nest, đã đổi :id → {id} cho axum 0.8.",
 ];
 
@@ -382,9 +400,9 @@ mod tests {
         assert!(info
             .pending
             .contains(&"GET /api/v1/logistics/drivers/ranking"));
-        // 287 route Nest; health đã port ⇒ còn 286. Không còn synthetic.
-        assert_eq!(info.pending.len(), PENDING.len() - 1);
-        assert_eq!(info.pending.len(), 286);
+        // 287 route Nest; 15 route đã port (health + 14 auth) ⇒ còn 272.
+        assert_eq!(info.pending.len(), PENDING.len() - 15);
+        assert_eq!(info.pending.len(), 272);
     }
 
     #[test]

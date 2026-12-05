@@ -319,13 +319,20 @@ impl Permission {
 
 /// JWT payload. `tenant_slug` selects the PostgreSQL schema for tenant data;
 /// `tenant_id` is used for row-level security and audit logs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,
     pub email: String,
     pub role: String,
     pub tenant_id: String,
     pub tenant_slug: String,
+    /// Schema PostgreSQL thật (`Tenant.dbSchemaName`). Token cũ có thể thiếu;
+    /// khi đó `tenant_scope` fallback về `tenant_slug`.
+    #[serde(default)]
+    pub schema_name: String,
+    /// Toàn bộ tên role của tài khoản (Nest `roles`).
+    #[serde(default)]
+    pub roles: Vec<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
     pub iat: usize,
@@ -368,6 +375,8 @@ mod tests {
             role: role.into(),
             tenant_id: "1".into(),
             tenant_slug: "demo".into(),
+            schema_name: "demo".into(),
+            roles: vec![role.to_string()],
             permissions: permissions.into_iter().map(ToString::to_string).collect(),
             iat: 0,
             exp: 0,

@@ -1,6 +1,4 @@
 // `rate_limiter` dùng ở T2.1 (login 5/phút, refresh 10/phút).
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use sqlx::PgPool;

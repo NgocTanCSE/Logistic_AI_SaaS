@@ -24,6 +24,19 @@ const REAL_PATHS: &[&str] = &[
     "/api/v1/health",
     "/api/v1/auth/login",
     "/api/v1/tenant/auth/login",
+    "/api/v1/tenant/auth/google",
+    "/api/v1/tenant/auth/refresh",
+    "/api/v1/tenant/auth/forgot-password",
+    "/api/v1/tenant/auth/reset-password",
+    "/api/v1/tenant/auth/tenants",
+    "/api/v1/tenant/auth/change-password",
+    "/api/v1/tenant/auth/profile",
+    "/api/v1/mobile/auth/login",
+    "/api/v1/mobile/auth/google",
+    "/api/v1/mobile/auth/refresh",
+    "/api/v1/mobile/auth/forgot-password",
+    "/api/v1/mobile/auth/reset-password",
+    "/api/v1/api-keys/verify",
 ];
 
 /// Nhánh công khai: health, meta, login + route public chưa port (501).
@@ -31,13 +44,13 @@ pub fn public_router() -> Router<AppState> {
     Router::new()
         .merge(health::router())
         .merge(meta::router())
-        .merge(auth::router())
+        .merge(auth::public_router())
         .merge(contract_router(true))
 }
 
 /// Nhánh cần JWT. Middleware `authenticate` + `tenant_scope` gắn ở `app::router`.
 pub fn protected_router() -> Router<AppState> {
-    contract_router(false)
+    auth::protected_router().merge(contract_router(false))
 }
 
 fn contract_router(public: bool) -> Router<AppState> {

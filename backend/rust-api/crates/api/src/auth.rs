@@ -1,6 +1,4 @@
 // `peer_key` lấy IP cho rate limit login (T2.1); có test riêng bên dưới.
-#![allow(dead_code)]
-
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
     http::{header::AUTHORIZATION, request::Parts, StatusCode},
@@ -8,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use domain::{Claims, Permission};
+use domain::Claims;
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde_json::json;
 use std::net::SocketAddr;
@@ -19,20 +17,6 @@ use crate::{error::ApiError, state::AppState};
 /// chèn vào request extensions trước khi handler chạy; extractor này chỉ
 /// đọc lại — mỗi request giải mã JWT đúng một lần.
 pub struct AuthUser(pub Claims);
-
-impl AuthUser {
-    pub fn require(&self, permission: Permission) -> Result<(), ApiError> {
-        if self.0.allows(permission) {
-            Ok(())
-        } else {
-            Err(ApiError::Forbidden)
-        }
-    }
-
-    pub fn is_super_admin(&self) -> bool {
-        self.0.role == "SUPER_ADMIN"
-    }
-}
 
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
@@ -148,6 +132,8 @@ mod tests {
             role: "TENANT_ADMIN".into(),
             tenant_id: "tenant-7".into(),
             tenant_slug: "demo_logistics_vn".into(),
+            schema_name: "demo_logistics_vn".into(),
+            roles: vec!["TENANT_ADMIN".into()],
             permissions: vec!["orders:read".into()],
             iat: 0,
             exp: 0,
@@ -173,11 +159,8 @@ mod tests {
         let user = AuthUser::from_request_parts(&mut parts, &state)
             .await
             .expect("extractor finds claims");
-        assert!(user.require(Permission::OrdersRead).is_ok());
-        assert!(
-            user.require(Permission::TenantsManage).is_ok(),
-            "TENANT_ADMIN bypasses all scopes"
-        );
+        assert_eq!(user.0.role, "TENANT_ADMIN");
+        assert!(user.0.allows(domain::Permission::TenantsManage));
     }
 
     #[tokio::test]

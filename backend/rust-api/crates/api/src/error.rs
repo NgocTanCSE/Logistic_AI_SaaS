@@ -8,9 +8,6 @@ use serde_json::json;
 /// Uniform error body. The frontend already reads `message`, so the shape is
 /// kept identical to the NestJS gateway.
 ///
-/// `NotFound`/`Conflict`/`TooManyRequests` chưa có handler nào trả về (T2.x sẽ
-/// dùng). Giữ sẵn để khi thêm route không phải sửa enum.
-#[allow(dead_code)]
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("unauthorized")]
@@ -22,17 +19,14 @@ pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
 
-    #[error("not found")]
-    NotFound(String),
-
-    #[error("conflict")]
-    Conflict(String),
-
     #[error("too many requests")]
     TooManyRequests,
 
     #[error("not implemented yet")]
     NotImplemented,
+
+    #[error("{0}")]
+    Gone(String),
 
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -53,10 +47,9 @@ impl ApiError {
             Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
             Self::BadRequest(_) => "bad_request",
-            Self::NotFound(_) => "not_found",
-            Self::Conflict(_) => "conflict",
             Self::TooManyRequests => "too_many_requests",
             Self::NotImplemented => "not_implemented",
+            Self::Gone(_) => "gone",
             Self::Database(_) | Self::Internal(_) => "internal_error",
         }
     }
@@ -66,10 +59,9 @@ impl ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
+            Self::Gone(_) => StatusCode::GONE,
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

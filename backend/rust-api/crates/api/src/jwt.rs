@@ -5,8 +5,6 @@
 // `dead_code`: Cặp sign/verify JWT cho T2.1. Chưa handler nào gọi vì `POST /tenant/auth/login`
 // đang chờ quyết định về bcrypt (xem tasks/todo-rust-migration.md T2.1). Bỏ `allow`
 // ngay khi login được nối.
-#![allow(dead_code)]
-
 use chrono::Utc;
 use domain::Claims;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -36,12 +34,12 @@ pub fn sign_access(claims: &Claims, secret: &str) -> anyhow::Result<String> {
 /// Khớp `refreshSession` trong Nest.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct RefreshPayload {
-    sub: String,
+    pub sub: String,
     #[serde(rename = "type")]
-    typ: String,
-    tenant_id: String,
-    iat: usize,
-    exp: usize,
+    pub typ: String,
+    pub tenant_id: String,
+    pub iat: usize,
+    pub exp: usize,
 }
 
 pub fn sign_refresh(sub: &str, tenant_id: &str, secret: &str) -> anyhow::Result<String> {
@@ -91,6 +89,8 @@ mod tests {
             role: "TENANT_ADMIN".into(),
             tenant_id: "tenant-7".into(),
             tenant_slug: "demo_logistics_vn".into(),
+            schema_name: "demo_logistics_vn".into(),
+            roles: vec!["TENANT_ADMIN".into()],
             permissions: vec!["orders:read".into(), "trips:dispatch".into()],
             iat: 0,
             exp: 0,
@@ -142,6 +142,8 @@ mod tests {
             role: "DRIVER".into(),
             tenant_id: "t".into(),
             tenant_slug: "t".into(),
+            schema_name: "t".into(),
+            roles: vec![],
             permissions: vec![],
             iat: 1,
             exp: 2,

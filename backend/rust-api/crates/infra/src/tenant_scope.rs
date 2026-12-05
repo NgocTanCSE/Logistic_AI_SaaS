@@ -64,8 +64,16 @@ pub trait DbPoolProvider {
 pub async fn open_tenant_tx(pool: &PgPool, claims: &Claims) -> Result<TenantTx, StatusCode> {
     // The slug comes from verified JWT claims, but it is still validated:
     // a token minted before the slug policy existed must not reach SQL.
-    let slug = safe_schema_name(&claims.tenant_slug).map_err(|error| {
-        tracing::warn!(slug = %claims.tenant_slug, error = %error, "tenant slug rejected");
+    // Nest dùng `schema_name` (dbSchemaName) chứ không phải slug; slug có thể
+    // chứa `-` nên không dùng trực tiếp làm schema. Token cũ thiếu field này
+    // thì mới fallback về slug.
+    let schema_source = if claims.schema_name.is_empty() {
+        &claims.tenant_slug
+    } else {
+        &claims.schema_name
+    };
+    let slug = safe_schema_name(schema_source).map_err(|error| {
+        tracing::warn!(schema = %schema_source, error = %error, "tenant schema rejected");
         StatusCode::UNAUTHORIZED
     })?;
 
@@ -164,6 +172,8 @@ mod tests {
             role: "TENANT_USER".into(),
             tenant_id: "tenant-1".into(),
             tenant_slug: tenant_slug.into(),
+            schema_name: tenant_slug.into(),
+            roles: Vec::new(),
             permissions: Vec::new(),
             iat: 0,
             exp: 0,

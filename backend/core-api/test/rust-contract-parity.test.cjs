@@ -158,12 +158,13 @@ test('router thật (health/auth/meta) nằm trong hợp đồng hoặc RUST_ONL
   );
 });
 
-test('meta.rs: 287 route gốc, pending = 286, health đã port', () => {
+test('meta.rs: 287 route gốc, pending = 272 sau B1', () => {
   const pending = parseMetaList('PENDING');
   const implemented = parseMetaList('IMPLEMENTED');
+  const done = new Set(implemented);
   assert.strictEqual(pending.length, 287);
   assert.ok(implemented.includes('GET /api/v1/health'));
-  assert.strictEqual(pending.length - implemented.length + 1, 286);
+  assert.strictEqual(pending.filter((route) => !done.has(route)).length, 272);
 });
 
 test('route public được đánh dấu đúng ở các mốc auth', () => {
