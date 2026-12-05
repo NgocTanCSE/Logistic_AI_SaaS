@@ -421,7 +421,9 @@ static BINS: Table = Table {
 static INVENTORY: Table = Table {
     name: "inventory",
     select: "id, warehouse_id, bin_id, product_id, batch_number, expiry_date, lpn, \
-             quantity_on_hand, quantity_allocated, status, version, created_at, updated_at",
+             quantity_on_hand, quantity_allocated, status, version, created_at, updated_at, \
+             (SELECT p.sku FROM products p WHERE p.id = inventory.product_id) \
+               AS product_sku",
     order: "updated_at DESC",
     fields: &[
         Field::text("id", "id"),
@@ -437,6 +439,7 @@ static INVENTORY: Table = Table {
         Field::int("version", "version"),
         Field::timestamp("created_at", "createdAt"),
         Field::timestamp("updated_at", "updatedAt"),
+        Field::opt_text("product_sku", "productSku"),
     ],
     writable: &[],
     search: &["lpn", "batch_number"],
