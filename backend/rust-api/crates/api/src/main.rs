@@ -1,6 +1,7 @@
 mod app;
 mod auth;
 mod config;
+mod crud;
 mod error;
 mod jwt;
 mod ratelimit;

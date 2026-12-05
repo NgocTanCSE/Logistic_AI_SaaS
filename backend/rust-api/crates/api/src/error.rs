@@ -22,6 +22,12 @@ pub enum ApiError {
     #[error("too many requests")]
     TooManyRequests,
 
+    #[error("not found")]
+    NotFound,
+
+    #[error("{0}")]
+    Conflict(String),
+
     #[error("not implemented yet")]
     NotImplemented,
 
@@ -48,6 +54,8 @@ impl ApiError {
             Self::Forbidden => "forbidden",
             Self::BadRequest(_) => "bad_request",
             Self::TooManyRequests => "too_many_requests",
+            Self::NotFound => "not_found",
+            Self::Conflict(_) => "conflict",
             Self::NotImplemented => "not_implemented",
             Self::Gone(_) => "gone",
             Self::Database(_) | Self::Internal(_) => "internal_error",
@@ -60,6 +68,8 @@ impl ApiError {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::Gone(_) => StatusCode::GONE,
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,

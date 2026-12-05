@@ -4,6 +4,9 @@ use serde::Serialize;
 
 use crate::state::AppState;
 
+/// Route của chính Rust API (không thuộc hợp đồng Nest).
+pub const PATHS: &[&str] = &["GET /api/v1/meta/routes"];
+
 #[derive(Serialize)]
 struct ModuleCount {
     module: &'static str,
@@ -14,65 +17,23 @@ struct ModuleCount {
 struct RouteInfo {
     service: &'static str,
     contract: &'static str,
-    /// Route trả dữ liệu thật (hiện chỉ health và meta).
-    implemented: Vec<&'static str>,
-    /// Route AI trả dữ liệu tổng hợp tất định — KHÔNG gọi model, không đọc DB.
-    synthetic: Vec<&'static str>,
-    /// Route đã khai báo nhưng handler hiện trả 501 — đã trừ implemented/synthetic.
-    pending: Vec<&'static str>,
+    /// Route có handler thật, lấy từ router đã dựng.
+    implemented: Vec<String>,
+    /// Route đã khai báo nhưng handler hiện trả 501.
+    pending: Vec<String>,
     /// Số route theo module nghiệp vụ, dùng để theo dõi tiến độ B1..B15.
     by_module: Vec<ModuleCount>,
     /// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
     notes: Vec<&'static str>,
 }
 
-const IMPLEMENTED: &[&str] = &[
-    "GET /api/v1/health",
-    "GET /api/v1/meta/routes",
-    // B1 — auth (Google còn pending, xem B1b).
-    "POST /api/v1/auth/login",
-    "POST /api/v1/tenant/auth/login",
-    "POST /api/v1/tenant/auth/refresh",
-    "POST /api/v1/tenant/auth/forgot-password",
-    "POST /api/v1/tenant/auth/reset-password",
-    "POST /api/v1/tenant/auth/change-password",
-    "GET /api/v1/tenant/auth/profile",
-    "PATCH /api/v1/tenant/auth/profile",
-    "GET /api/v1/tenant/auth/tenants",
-    "POST /api/v1/mobile/auth/login",
-    "POST /api/v1/mobile/auth/refresh",
-    "POST /api/v1/mobile/auth/forgot-password",
-    "POST /api/v1/mobile/auth/reset-password",
-    "POST /api/v1/api-keys/verify",
-    // B2 — client + admin auth (Google còn pending, xem B1b/B2b).
-    "POST /api/v1/client/auth/login",
-    "POST /api/v1/client/auth/refresh",
-    "POST /api/v1/client/auth/forgot-password",
-    "POST /api/v1/client/auth/reset-password",
-    "POST /api/v1/client/auth/change-password",
-    "GET /api/v1/client/auth/profile",
-    "PATCH /api/v1/client/auth/profile",
-    "POST /api/v1/admin/auth/login",
-    "POST /api/v1/admin/auth/refresh",
-    "POST /api/v1/admin/auth/forgot-password",
-    "POST /api/v1/admin/auth/reset-password",
-    "POST /api/v1/admin/auth/change-password",
-    "GET /api/v1/admin/auth/profile",
-    "PATCH /api/v1/admin/auth/profile",
-];
-
-/// Không còn route AI synthetic: 8 path cũ không có trong hợp đồng Nest.
-/// B14b sẽ port đúng `/ai/models`, `/logistics/ai/*`, `/logistics/routing/*`.
-const SYNTHETIC: &[&str] = &[];
-
+/// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
 const NOTES: &[&str] = &[
-    "Health, meta và 28 route auth đã port; 258 route còn lại trả 501 not_implemented.",
+    "Danh sách `implemented` lấy trực tiếp từ router đã port, không khai tay.",
+    "Route còn lại trả 501 not_implemented; gateway chuyển tiếp sang core-api.",
     "Bảng contract.rs sinh từ controller Nest, đã đổi :id → {id} cho axum 0.8.",
 ];
 
-/// Toàn bộ route của Nest (nguồn: `scripts/rust/gen-route-meta.mjs`), gồm cả
-/// route đã port. Tên `PENDING` do script sinh giữ nguyên; danh sách thật sự
-/// còn thiếu được tính ở `routes()`.
 // BEGIN GENERATED — chạy scripts/rust/gen-route-meta.mjs, đừng sửa tay
 const PENDING: &[&str] = &[
     "DELETE /api/v1/admin/billing/plans/:id",
@@ -373,31 +334,44 @@ async fn routes() -> Json<Envelope<RouteInfo>> {
     Json(Envelope::new(route_info()))
 }
 
+/// `:id` → `{id}` để so được với `contract.rs` (axum 0.8).
+fn axum_style(route: &str) -> String {
+    route
+        .split('/')
+        .map(|segment| match segment.strip_prefix(':') {
+            Some(name) => format!("{{{name}}}"),
+            None => segment.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn route_info() -> RouteInfo {
-    let done: std::collections::HashSet<&'static str> =
-        IMPLEMENTED.iter().chain(SYNTHETIC).copied().collect();
+    let mut implemented = super::real_paths();
+    implemented.sort_unstable();
+
+    let done: std::collections::HashSet<&str> = implemented.iter().copied().collect();
+    let pending = PENDING
+        .iter()
+        .map(|route| axum_style(route))
+        .filter(|route| !done.contains(route.as_str()))
+        .collect();
+
     let mut modules: std::collections::BTreeMap<&'static str, usize> =
         std::collections::BTreeMap::new();
     for route in super::contract::ROUTES {
         *modules.entry(route.module).or_default() += 1;
     }
-    let by_module = modules
-        .into_iter()
-        .map(|(module, total)| ModuleCount { module, total })
-        .collect();
-    let pending = PENDING
-        .iter()
-        .copied()
-        .filter(|route| !done.contains(route))
-        .collect();
 
     RouteInfo {
         service: "smartlogi-rust-api",
         contract: "/api/v1 (shared with backend/core-api)",
-        implemented: IMPLEMENTED.to_vec(),
-        synthetic: SYNTHETIC.to_vec(),
+        implemented: implemented.into_iter().map(str::to_string).collect(),
         pending,
-        by_module,
+        by_module: modules
+            .into_iter()
+            .map(|(module, total)| ModuleCount { module, total })
+            .collect(),
         notes: NOTES.to_vec(),
     }
 }
@@ -407,23 +381,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_excludes_implemented_and_synthetic() {
+    fn pending_excludes_every_port_route() {
         let info = route_info();
-        assert!(!info.pending.contains(&"GET /api/v1/health"));
-        assert!(!info.pending.contains(&"GET /api/v1/meta/routes"));
-        // Ranking không còn synthetic → vẫn nằm trong pending.
-        assert!(info
-            .pending
-            .contains(&"GET /api/v1/logistics/drivers/ranking"));
-        // 287 route Nest; 29 route đã port (health + 28 auth) ⇒ còn 258.
-        assert_eq!(info.pending.len(), PENDING.len() - 29);
-        assert_eq!(info.pending.len(), 258);
+        for route in &info.implemented {
+            assert!(
+                !info.pending.contains(route),
+                "route đã port vẫn nằm trong pending: {route}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_count_is_reported() {
+        let info = route_info();
+        println!(
+            "ported={} pending={}",
+            info.implemented.len(),
+            info.pending.len()
+        );
+        assert_eq!(info.implemented.len() + info.pending.len(), 288);
+    }
+
+    #[test]
+    fn pending_and_implemented_cover_the_contract() {
+        let info = route_info();
+        // 287 route Nest + `/meta/routes` của chính Rust API = 288.
+        assert_eq!(info.pending.len() + info.implemented.len(), 288);
     }
 
     #[test]
     fn by_module_covers_every_contract_route() {
-        let info = route_info();
-        let total: usize = info.by_module.iter().map(|module| module.total).sum();
+        let total: usize = route_info()
+            .by_module
+            .iter()
+            .map(|module| module.total)
+            .sum();
         assert_eq!(total, 287);
     }
 
@@ -432,5 +424,14 @@ mod tests {
         let unique: std::collections::HashSet<_> = PENDING.iter().collect();
         assert_eq!(unique.len(), PENDING.len());
         assert_eq!(PENDING.len(), 287);
+    }
+
+    #[test]
+    fn legacy_params_are_translated() {
+        assert_eq!(
+            axum_style("GET /api/v1/orders/:id"),
+            "GET /api/v1/orders/{id}"
+        );
+        assert_eq!(axum_style("GET /api/v1/health"), "GET /api/v1/health");
     }
 }

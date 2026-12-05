@@ -13,6 +13,9 @@ struct HealthBody {
     database: bool,
 }
 
+/// Route của module này, dùng cho `routes::MODULES`.
+pub const PATHS: &[&str] = &["GET /api/v1/health"];
+
 pub fn router() -> Router<AppState> {
     Router::new().route("/health", get(health))
 }

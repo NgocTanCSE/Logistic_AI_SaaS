@@ -1,78 +1,113 @@
 //! Ghép router công khai và router cần JWT.
 //!
-//! Toàn bộ route chưa port nằm trong `contract.rs` (sinh từ controller Nest).
-//! Router dựng từ bảng đó nên method + path luôn khớp hợp đồng; handler tạm
-//! trả 501. Khi port một gói B1..B15, thay handler tương ứng và xoá path khỏi
-//! `REAL_ROUTES` nếu cần.
+//! Mỗi nhóm nghiệp vụ là một module riêng, tự khai báo `router()` và danh sách
+//! path đã port. `MODULES` là bảng đăng ký duy nhất — thêm nhóm mới chỉ cần
+//! thêm một dòng vào đây, không phải sửa logic ghép router.
 //!
-//! `REAL_PATHS` là các path đã có router thật (`health`, `auth`); contract
-//! router bỏ qua để không khai báo trùng — axum panic khi hai route cùng path.
+//! Path chưa port lấy từ `contract.rs` (sinh từ controller Nest): đúng method +
+//! path, handler trả 501. Nhờ vậy FE không bao giờ gặp 404 vì gõ sai route.
 
 pub mod auth;
 pub mod contract;
 pub mod health;
 pub mod meta;
+pub mod tenant_iam;
+pub mod tenant_units;
 
-use crate::{auth::AuthUser, error::ApiError, state::AppState};
 use axum::{
     routing::{delete, get, patch, post, put, MethodRouter},
     Router,
 };
 
-/// Path đã có handler thật ở module riêng.
-const REAL_PATHS: &[&str] = &[
-    "/api/v1/health",
-    "/api/v1/auth/login",
-    "/api/v1/tenant/auth/login",
-    "/api/v1/tenant/auth/google",
-    "/api/v1/tenant/auth/refresh",
-    "/api/v1/tenant/auth/forgot-password",
-    "/api/v1/tenant/auth/reset-password",
-    "/api/v1/tenant/auth/tenants",
-    "/api/v1/tenant/auth/change-password",
-    "/api/v1/tenant/auth/profile",
-    "/api/v1/mobile/auth/login",
-    "/api/v1/mobile/auth/google",
-    "/api/v1/mobile/auth/refresh",
-    "/api/v1/mobile/auth/forgot-password",
-    "/api/v1/mobile/auth/reset-password",
-    "/api/v1/api-keys/verify",
-    // B2 — client + admin auth (Google còn pending).
-    "/api/v1/client/auth/login",
-    "/api/v1/client/auth/google",
-    "/api/v1/client/auth/refresh",
-    "/api/v1/client/auth/forgot-password",
-    "/api/v1/client/auth/reset-password",
-    "/api/v1/client/auth/change-password",
-    "/api/v1/client/auth/profile",
-    "/api/v1/admin/auth/login",
-    "/api/v1/admin/auth/google",
-    "/api/v1/admin/auth/refresh",
-    "/api/v1/admin/auth/forgot-password",
-    "/api/v1/admin/auth/reset-password",
-    "/api/v1/admin/auth/change-password",
-    "/api/v1/admin/auth/profile",
-];
+use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-/// Nhánh công khai: health, meta, login + route public chưa port (501).
-pub fn public_router() -> Router<AppState> {
-    Router::new()
-        .merge(health::router())
-        .merge(meta::router())
-        .merge(auth::public_router())
-        .merge(contract_router(true))
+/// Một nhóm route đã port.
+pub struct RouteModule {
+    /// Nhánh không cần JWT.
+    pub public: fn() -> Router<AppState>,
+    /// Nhánh cần JWT (`authenticate` + `tenant_scope` gắn ở `app::router`).
+    pub protected: fn() -> Router<AppState>,
+    /// Path public đã port, dạng `"GET /api/v1/..."`.
+    pub public_paths: &'static [&'static str],
+    /// Path protected đã port.
+    pub protected_paths: &'static [&'static str],
 }
 
-/// Nhánh cần JWT. Middleware `authenticate` + `tenant_scope` gắn ở `app::router`.
+pub static MODULES: &[RouteModule] = &[
+    RouteModule {
+        public: health::router,
+        protected: empty,
+        public_paths: health::PATHS,
+        protected_paths: &[],
+    },
+    RouteModule {
+        public: meta::router,
+        protected: empty,
+        public_paths: meta::PATHS,
+        protected_paths: &[],
+    },
+    RouteModule {
+        public: auth::public_router,
+        protected: auth::protected_router,
+        public_paths: auth::PUBLIC_PATHS,
+        protected_paths: auth::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_iam::public_router,
+        protected: tenant_iam::protected_router,
+        public_paths: tenant_iam::PUBLIC_PATHS,
+        protected_paths: tenant_iam::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_units::public_router,
+        protected: tenant_units::protected_router,
+        public_paths: tenant_units::PUBLIC_PATHS,
+        protected_paths: tenant_units::PROTECTED_PATHS,
+    },
+];
+
+fn empty() -> Router<AppState> {
+    Router::new()
+}
+
+/// Path đã có handler thật. Contract router bỏ qua để không khai báo trùng —
+/// axum panic khi hai route cùng path.
+pub fn real_paths() -> Vec<&'static str> {
+    MODULES
+        .iter()
+        .flat_map(|module| module.public_paths.iter().chain(module.protected_paths))
+        .copied()
+        .collect()
+}
+
+/// Nhánh công khai: route đã port + route public chưa port (501).
+pub fn public_router() -> Router<AppState> {
+    let mut router = Router::new();
+    for module in MODULES {
+        router = router.merge((module.public)());
+    }
+    router.merge(contract_router(true))
+}
+
+/// Nhánh cần JWT.
 pub fn protected_router() -> Router<AppState> {
-    auth::protected_router().merge(contract_router(false))
+    let mut router = Router::new();
+    for module in MODULES {
+        router = router.merge((module.protected)());
+    }
+    router.merge(contract_router(false))
 }
 
 fn contract_router(public: bool) -> Router<AppState> {
+    // `real_paths` là "METHOD /path"; so theo đúng cặp đó, không so mỗi path —
+    // nếu không, `GET /x` đã port sẽ chặn nhầm `POST /x` chưa port.
+    let done: std::collections::HashSet<String> =
+        real_paths().into_iter().map(str::to_string).collect();
     let mut router = Router::new();
 
     for def in contract::ROUTES {
-        if def.public != public || REAL_PATHS.contains(&def.path) {
+        let key = format!("{} {}", def.method, def.path);
+        if def.public != public || done.contains(&key) {
             continue;
         }
 
@@ -108,4 +143,41 @@ async fn public_pending() -> ApiError {
 /// Route cần JWT nhưng chưa port: `AuthUser` đảm bảo 401 trước khi trả 501.
 async fn protected_pending(_user: AuthUser) -> ApiError {
     ApiError::NotImplemented
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Không nhóm nào được khai hai lần cùng path — axum sẽ panic.
+    #[test]
+    fn ported_paths_are_unique() {
+        let paths = real_paths();
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(
+            unique.len(),
+            paths.len(),
+            "có path khai trùng giữa các module"
+        );
+    }
+
+    /// Mọi path khai đã port phải có trong hợp đồng Nest. Gõ sai path ở đây
+    /// nghĩa là route đó thực tế vẫn 501 mà không ai biết.
+    #[test]
+    fn ported_paths_exist_in_contract() {
+        // `real_paths` là "METHOD /path", hợp đồng tách riêng method + path —
+        // phải ghép lại mới so được đúng.
+        let contract: std::collections::HashSet<String> = contract::ROUTES
+            .iter()
+            .map(|route| format!("{} {}", route.method, route.path))
+            .collect();
+        let stray: Vec<_> = real_paths()
+            .into_iter()
+            .filter(|entry| !contract.contains(*entry) && !meta::PATHS.contains(entry))
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "route đã port nhưng không có trong hợp đồng Nest: {stray:?}"
+        );
+    }
 }

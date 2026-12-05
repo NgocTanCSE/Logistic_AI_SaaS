@@ -35,6 +35,42 @@ use crate::{
 
 const RESET_TOKEN_TTL_MINUTES: i64 = 15;
 
+/// Path public đã port — dùng cho `routes::MODULES` và test chống khai trùng.
+pub const PUBLIC_PATHS: &[&str] = &[
+    "POST /api/v1/auth/login",
+    "POST /api/v1/tenant/auth/login",
+    "POST /api/v1/tenant/auth/refresh",
+    "POST /api/v1/tenant/auth/forgot-password",
+    "POST /api/v1/tenant/auth/reset-password",
+    "GET /api/v1/tenant/auth/tenants",
+    "POST /api/v1/mobile/auth/login",
+    "POST /api/v1/mobile/auth/refresh",
+    "POST /api/v1/mobile/auth/forgot-password",
+    "POST /api/v1/mobile/auth/reset-password",
+    "POST /api/v1/api-keys/verify",
+    "POST /api/v1/client/auth/login",
+    "POST /api/v1/client/auth/refresh",
+    "POST /api/v1/client/auth/forgot-password",
+    "POST /api/v1/client/auth/reset-password",
+    "POST /api/v1/admin/auth/login",
+    "POST /api/v1/admin/auth/refresh",
+    "POST /api/v1/admin/auth/forgot-password",
+    "POST /api/v1/admin/auth/reset-password",
+];
+
+/// Path cần JWT đã port.
+pub const PROTECTED_PATHS: &[&str] = &[
+    "POST /api/v1/tenant/auth/change-password",
+    "GET /api/v1/tenant/auth/profile",
+    "PATCH /api/v1/tenant/auth/profile",
+    "POST /api/v1/client/auth/change-password",
+    "GET /api/v1/client/auth/profile",
+    "PATCH /api/v1/client/auth/profile",
+    "POST /api/v1/admin/auth/change-password",
+    "GET /api/v1/admin/auth/profile",
+    "PATCH /api/v1/admin/auth/profile",
+];
+
 const PORTAL_ALLOWED_ROLES: &[(&str, &[&str])] = &[
     (
         "tenant",
@@ -59,25 +95,21 @@ pub fn public_router() -> Router<AppState> {
     Router::new()
         .route("/auth/login", post(deprecated_login))
         .route("/tenant/auth/login", post(tenant_login))
-        .route("/tenant/auth/google", post(google_pending))
         .route("/tenant/auth/refresh", post(tenant_refresh))
         .route("/tenant/auth/forgot-password", post(tenant_forgot))
         .route("/tenant/auth/reset-password", post(tenant_reset))
         .route("/tenant/auth/tenants", get(list_tenants))
         .route("/mobile/auth/login", post(mobile_login))
-        .route("/mobile/auth/google", post(google_pending))
         .route("/mobile/auth/refresh", post(mobile_refresh))
         .route("/mobile/auth/forgot-password", post(tenant_forgot))
         .route("/mobile/auth/reset-password", post(tenant_reset))
         .route("/api-keys/verify", post(verify_api_key))
         // B2 — client + admin (Google còn 501, xem B1b/B2b).
         .route("/client/auth/login", post(client_login))
-        .route("/client/auth/google", post(google_pending))
         .route("/client/auth/refresh", post(client_refresh))
         .route("/client/auth/forgot-password", post(tenant_forgot))
         .route("/client/auth/reset-password", post(tenant_reset))
         .route("/admin/auth/login", post(admin_login))
-        .route("/admin/auth/google", post(google_pending))
         .route("/admin/auth/refresh", post(admin_refresh))
         .route("/admin/auth/forgot-password", post(admin_forgot))
         .route("/admin/auth/reset-password", post(admin_reset))
@@ -108,10 +140,6 @@ async fn deprecated_login() -> ApiError {
         "Generic login endpoint is deprecated. Use POST /api/v1/admin/auth/login for super admin or POST /api/v1/tenant/auth/login for tenant users."
             .to_string(),
     )
-}
-
-async fn google_pending() -> ApiError {
-    ApiError::NotImplemented
 }
 
 #[derive(Debug, Serialize)]
@@ -331,7 +359,7 @@ async fn bcrypt_verify(password: String, hash: String) -> bool {
         .unwrap_or(false)
 }
 
-async fn bcrypt_hash(password: String) -> Result<String, ApiError> {
+pub async fn hash_password(password: String) -> Result<String, ApiError> {
     tokio::task::spawn_blocking(move || bcrypt::hash(password, 10))
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?
@@ -773,7 +801,7 @@ async fn tenant_reset(
         ));
     }
 
-    let password_hash = bcrypt_hash(password).await?;
+    let password_hash = hash_password(password).await?;
     sqlx::query(
         "UPDATE tenant_users SET password_hash = $2, reset_token = NULL, \
          reset_token_expiry = NULL WHERE id = $1",
@@ -813,7 +841,7 @@ async fn change_password(
         return Err(ApiError::Unauthorized);
     }
 
-    let password_hash = bcrypt_hash(new_password).await?;
+    let password_hash = hash_password(new_password).await?;
     sqlx::query("UPDATE tenant_users SET password_hash = $2 WHERE id = $1")
         .bind(&row.id)
         .bind(&password_hash)
@@ -1207,7 +1235,7 @@ async fn admin_reset(
         ));
     }
 
-    let password_hash = bcrypt_hash(password).await?;
+    let password_hash = hash_password(password).await?;
     sqlx::query(
         "UPDATE system_admins SET password_hash = $2, reset_token = NULL, \
          reset_token_expiry = NULL WHERE id = $1",
@@ -1244,7 +1272,7 @@ async fn admin_change_password(
         return Err(ApiError::Unauthorized);
     }
 
-    let password_hash = bcrypt_hash(new_password).await?;
+    let password_hash = hash_password(new_password).await?;
     sqlx::query("UPDATE system_admins SET password_hash = $2 WHERE id = $1")
         .bind(&admin.id)
         .bind(&password_hash)
@@ -1368,7 +1396,9 @@ mod tests {
 
     #[tokio::test]
     async fn bcrypt_roundtrip() {
-        let hash = bcrypt_hash("mat-khau-123".to_string()).await.expect("hash");
+        let hash = hash_password("mat-khau-123".to_string())
+            .await
+            .expect("hash");
         assert!(bcrypt_verify("mat-khau-123".to_string(), hash.clone()).await);
         assert!(!bcrypt_verify("sai".to_string(), hash).await);
     }

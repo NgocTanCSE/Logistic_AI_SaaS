@@ -18,6 +18,17 @@ use crate::{error::ApiError, state::AppState};
 /// đọc lại — mỗi request giải mã JWT đúng một lần.
 pub struct AuthUser(pub Claims);
 
+impl AuthUser {
+    /// 403 nếu thiếu quyền. Mọi handler phải gọi trước khi đọc/ghi dữ liệu.
+    pub fn require(&self, permission: domain::Permission) -> Result<(), ApiError> {
+        if self.0.allows(permission) {
+            Ok(())
+        } else {
+            Err(ApiError::Forbidden)
+        }
+    }
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
 

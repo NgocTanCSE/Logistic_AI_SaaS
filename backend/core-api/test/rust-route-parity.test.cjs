@@ -189,9 +189,11 @@ const backendRoutes = collectBackendRoutes();
 const nestSet = new Set(backendRoutes.map((route) => `${route.method} /api/v1${route.path}`));
 
 const metaSource = fs.readFileSync(META_RS, 'utf8');
+// `PENDING` sinh từ chính controller Nest nên phủ đủ 287 route. `IMPLEMENTED`
+// đã bỏ: nó được dựng lúc chạy từ `routes::real_paths()`, không khai tay trong
+// file — khai tay là mầm lệch số liệu.
 const pending = parseMetaList(metaSource, 'PENDING');
-const implemented = parseMetaList(metaSource, 'IMPLEMENTED');
-const declaredSet = new Set([...pending, ...implemented]);
+const declaredSet = new Set(pending);
 
 const adapterWarnings = [];
 for (const adapter of ADAPTERS) {
@@ -199,7 +201,7 @@ for (const adapter of ADAPTERS) {
 }
 for (const warning of adapterWarnings) console.warn(`rust-route-parity: ${warning}`);
 
-test('Nest route === (PENDING ∪ IMPLEMENTED) trong meta.rs', () => {
+test('Nest route === PENDING trong meta.rs', () => {
   const missing = [...nestSet].filter((route) => !declaredSet.has(route)).sort();
   const phantom = [...declaredSet]
     .filter((route) => !nestSet.has(route) && !RUST_ONLY.has(route))
@@ -208,17 +210,17 @@ test('Nest route === (PENDING ∪ IMPLEMENTED) trong meta.rs', () => {
   assert.deepStrictEqual(
     missing,
     [],
-    `route Nest có nhưng THIẾU trong (PENDING ∪ IMPLEMENTED) — đang liệt tối đa ${MAX_DIFF_LINES} dòng:\n${capLines(missing)}`,
+    `route Nest có nhưng THIẾU trong PENDING — đang liệt tối đa ${MAX_DIFF_LINES} dòng:\n${capLines(missing)}`,
   );
   assert.deepStrictEqual(
     phantom,
     [],
-    `route trong (PENDING ∪ IMPLEMENTED) nhưng KHÔNG có ở Nest (loại trừ ${[...RUST_ONLY].join(', ')}) — đang liệt tối đa ${MAX_DIFF_LINES} dòng:\n${capLines(phantom)}`,
+    `route trong PENDING nhưng KHÔNG có ở Nest (loại trừ ${[...RUST_ONLY].join(', ')}) — đang liệt tối đa ${MAX_DIFF_LINES} dòng:\n${capLines(phantom)}`,
   );
 });
 
-test('mọi lời gọi của 3 adapter nằm trong (PENDING ∪ IMPLEMENTED)', () => {
-  const declared = [...pending, ...implemented].map(toRoute);
+test('mọi lời gọi của 3 adapter nằm trong PENDING', () => {
+  const declared = pending.map(toRoute);
   const unmatched = [];
   for (const adapter of ADAPTERS) {
     for (const call of collectAdapterCalls(adapter).calls) {
@@ -229,6 +231,6 @@ test('mọi lời gọi của 3 adapter nằm trong (PENDING ∪ IMPLEMENTED)', 
   assert.deepStrictEqual(
     unmatched,
     [],
-    `Lời gọi adapter không có route tương ứng trong (PENDING ∪ IMPLEMENTED):\n${capLines(unmatched)}`,
+    `Lời gọi adapter không có route tương ứng trong PENDING:\n${capLines(unmatched)}`,
   );
 });

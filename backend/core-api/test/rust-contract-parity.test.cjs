@@ -158,13 +158,31 @@ test('router thật (health/auth/meta) nằm trong hợp đồng hoặc RUST_ONL
   );
 });
 
-test('meta.rs: 287 route gốc, pending = 258 sau B2a', () => {
+test('meta.rs: PENDING là toàn bộ 287 route Nest, không khai tay IMPLEMENTED', () => {
   const pending = parseMetaList('PENDING');
-  const implemented = parseMetaList('IMPLEMENTED');
-  const done = new Set(implemented);
   assert.strictEqual(pending.length, 287);
-  assert.ok(implemented.includes('GET /api/v1/health'));
-  assert.strictEqual(pending.filter((route) => !done.has(route)).length, 258);
+
+  // PENDING sinh từ chính controller Nest nhưng còn cú pháp `:id`; Nest ở đây
+  // đã chuẩn hoá `{id}` nên phải đổi trước khi so.
+  const normalized = pending.map((route) =>
+    route.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, '{$1}'),
+  );
+  const pendingSet = new Set(normalized);
+  const missing = [...nest].filter((route) => !pendingSet.has(route)).sort();
+  const phantom = normalized.filter((route) => !nest.has(route)).sort();
+  assert.deepStrictEqual(missing, [], `Nest có nhưng PENDING thiếu:\n${capLines(missing)}`);
+  assert.deepStrictEqual(phantom, [], `PENDING có nhưng Nest không có:\n${capLines(phantom)}`);
+
+  // `implemented` phải sinh từ router thật. Khai tay lại là mầm lệch số liệu.
+  const source = fs.readFileSync(META_RS, 'utf8');
+  assert.ok(
+    !/const IMPLEMENTED/.test(source),
+    'meta.rs không được khai tay IMPLEMENTED — lấy từ routes::real_paths()',
+  );
+  assert.ok(
+    /super::real_paths\(\)/.test(source),
+    'meta.rs phải đọc routes::real_paths()',
+  );
 });
 
 test('route public được đánh dấu đúng ở các mốc auth', () => {
