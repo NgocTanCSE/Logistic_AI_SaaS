@@ -5,38 +5,36 @@ use serde::Serialize;
 use crate::state::AppState;
 
 #[derive(Serialize)]
+struct ModuleCount {
+    module: &'static str,
+    total: usize,
+}
+
+#[derive(Serialize)]
 struct RouteInfo {
     service: &'static str,
     contract: &'static str,
-    /// Route trả dữ liệu thật (hiện chỉ health và meta; các route AI tổng hợp
-    /// nằm riêng trong `synthetic`).
+    /// Route trả dữ liệu thật (hiện chỉ health và meta).
     implemented: Vec<&'static str>,
     /// Route AI trả dữ liệu tổng hợp tất định — KHÔNG gọi model, không đọc DB.
     synthetic: Vec<&'static str>,
     /// Route đã khai báo nhưng handler hiện trả 501 — đã trừ implemented/synthetic.
     pending: Vec<&'static str>,
+    /// Số route theo module nghiệp vụ, dùng để theo dõi tiến độ B1..B15.
+    by_module: Vec<ModuleCount>,
     /// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
     notes: Vec<&'static str>,
 }
 
 const IMPLEMENTED: &[&str] = &["GET /api/v1/health", "GET /api/v1/meta/routes"];
 
-/// AI routes trả dữ liệu tổng hợp tất định, không có model thật phía sau.
-const SYNTHETIC: &[&str] = &[
-    "POST /api/v1/logistics/trips/optimize",
-    "POST /api/v1/logistics/trips/:id/optimize",
-    "GET /api/v1/logistics/drivers/ranking",
-    "GET /api/v1/logistics/vehicles/fuel/predict",
-    "POST /api/v1/forecast",
-    "GET /api/v1/customers/scoring",
-    "GET /api/v1/anomalies",
-    "POST /api/v1/ai-insights/decide",
-    "POST /api/v1/admin/ai-insights/:id/decision",
-];
+/// Không còn route AI synthetic: 8 path cũ không có trong hợp đồng Nest.
+/// B14b sẽ port đúng `/ai/models`, `/logistics/ai/*`, `/logistics/routing/*`.
+const SYNTHETIC: &[&str] = &[];
 
 const NOTES: &[&str] = &[
-    "Phần lớn route trả 501 not_implemented; chỉ health, meta và nhóm AI tổng hợp trả dữ liệu.",
-    "Nhóm AI trả dữ liệu tổng hợp tất định (synthetic), không gọi model, không đọc dữ liệu tenant.",
+    "Chỉ health và meta trả dữ liệu; 286 route còn lại trả 501 not_implemented.",
+    "Bảng contract.rs sinh từ controller Nest, đã đổi :id → {id} cho axum 0.8.",
 ];
 
 /// Toàn bộ route của Nest (nguồn: `scripts/rust/gen-route-meta.mjs`), gồm cả
@@ -345,6 +343,15 @@ async fn routes() -> Json<Envelope<RouteInfo>> {
 fn route_info() -> RouteInfo {
     let done: std::collections::HashSet<&'static str> =
         IMPLEMENTED.iter().chain(SYNTHETIC).copied().collect();
+    let mut modules: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    for route in super::contract::ROUTES {
+        *modules.entry(route.module).or_default() += 1;
+    }
+    let by_module = modules
+        .into_iter()
+        .map(|(module, total)| ModuleCount { module, total })
+        .collect();
     let pending = PENDING
         .iter()
         .copied()
@@ -357,6 +364,7 @@ fn route_info() -> RouteInfo {
         implemented: IMPLEMENTED.to_vec(),
         synthetic: SYNTHETIC.to_vec(),
         pending,
+        by_module,
         notes: NOTES.to_vec(),
     }
 }
@@ -370,9 +378,13 @@ mod tests {
         let info = route_info();
         assert!(!info.pending.contains(&"GET /api/v1/health"));
         assert!(!info.pending.contains(&"GET /api/v1/meta/routes"));
-        assert!(!info.pending.contains(&"POST /api/v1/forecast"));
-        // 287 route Nest; health đã port, ranking là synthetic ⇒ còn 285.
-        assert_eq!(info.pending.len(), PENDING.len() - 2);
+        // Ranking không còn synthetic → vẫn nằm trong pending.
+        assert!(info
+            .pending
+            .contains(&"GET /api/v1/logistics/drivers/ranking"));
+        // 287 route Nest; health đã port ⇒ còn 286. Không còn synthetic.
+        assert_eq!(info.pending.len(), PENDING.len() - 1);
+        assert_eq!(info.pending.len(), 286);
     }
 
     #[test]

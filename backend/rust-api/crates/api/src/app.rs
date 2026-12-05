@@ -93,3 +93,56 @@ pub fn router(state: AppState) -> Router {
         .layer(cors)
         .with_state(state)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{config::Config, ratelimit::RateLimiter, state::AppState};
+
+    /// Dựng state không cần DB thật. `connect_lazy` chỉ parse URL.
+    fn test_state() -> AppState {
+        let config = Config {
+            app_env: "test".to_string(),
+            port: 0,
+            database_url: "postgres://user:pass@127.0.0.1:5432/smartlogi".to_string(),
+            db_max_connections: 1,
+            jwt_secret: "test-only-secret-at-least-32-characters".to_string(),
+            jwt_refresh_secret: "test-only-refresh-at-least-32-chars".to_string(),
+            allowed_origins: Vec::new(),
+            request_timeout_secs: 30,
+        };
+
+        let db = sqlx::PgPool::connect_lazy(&config.database_url).expect("DATABASE_URL hợp lệ");
+
+        AppState {
+            db,
+            config: Arc::new(config),
+            rate_limiter: Arc::new(RateLimiter::new()),
+        }
+    }
+
+    /// axum 0.8 panic ngay khi `.route(":id", ...)`. Test này bắt lỗi đó mà
+    /// `cargo check` không thấy.
+    #[tokio::test]
+    async fn router_builds_without_path_panic() {
+        // `connect_lazy` cần Tokio context; test async để có runtime.
+        let _router = router(test_state());
+    }
+
+    #[test]
+    fn contract_has_287_routes_and_axum_params() {
+        assert_eq!(routes::contract::ROUTES.len(), 287);
+        for route in routes::contract::ROUTES {
+            assert!(
+                !route
+                    .path
+                    .split('/')
+                    .any(|segment| segment.starts_with(':')),
+                "path còn cú pháp cũ: {}",
+                route.path
+            );
+        }
+    }
+}

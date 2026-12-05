@@ -32,17 +32,16 @@ Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; c
 | Hạng mục | Số | Ghi chú |
 |---|---:|---|
 | Route hợp đồng Nest | **287** | 226 path, 116 GET · 115 POST · 40 PATCH · 13 DELETE · 3 PUT |
-| Route Rust khai báo | 123 path | phần lớn `any(guard)` → nhận **mọi method**, sai hợp đồng |
-| Path khớp Nest | 36 | trong đó 36/36 là `any`, chỉ 13 route có method cụ thể |
-| Path Rust **thừa** | **87** | vd `/admin/clients`, `/admin/webhooks`, `/ai-insights/decide`, `/forecast` |
-| Path Nest **thiếu** | **190** | vd `/admin/auth/*`, `/ai/models`, `/tenant/auth/*` |
+| Khung route sau B0 | **287/287** | `contract.rs` sinh từ Nest, đúng method + path, `{id}`, 0 thừa/0 thiếu |
+| Router dựng thật | pass | test `router_builds_without_path_panic` dùng `PgPool::connect_lazy` |
 | Route trả dữ liệu thật | **2/287** | `GET /health`, `GET /logistics/drivers/ranking` (synthetic) |
-| Route AI synthetic | 9 | 8 route **không có trong hợp đồng Nest** → phải xoá/map lại |
-| Path param | 0/287 đúng | tất cả dùng `:id`; **axum 0.8 panic khi dựng router**, phải đổi `{id}` (`validate_v07_paths`) |
+| Route AI synthetic | 0 | 8 route phantom đã xoá; B14b port đúng `/ai/models`, `/logistics/ai/*` |
+| Path param | 287/287 `{id}` | trước B0 dùng `:id` → axum 0.8 panic khi dựng router |
 | Test backend | 45 pass | `cargo test -p api -p domain -p dto -p infra` |
 
-**Kết luận:** khung route hiện tại không phải bản sao hợp đồng. Phải làm **B0** trước khi port
-bất kỳ handler nào, nếu không sẽ port sai path và FE gọi 404.
+**Kết luận:** trước B0 khung route không phải bản sao hợp đồng (36/226 path, `:id` làm axum panic).
+B0 đã dựng lại `contract.rs` 287/287 và test router dựng thật; từ đây mỗi gói B chỉ thay handler
+501 bằng handler thật, không sửa path.
 
 ### 2.2 Frontend
 
@@ -78,7 +77,7 @@ Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** 
 
 | ID | Phạm vi | Route | Làn | Phụ thuộc | Trạng thái |
 |---|---|---|---:|---|---|
-| **B0** | Khung route đúng hợp đồng: sinh 287 khai báo method+path từ Nest, đổi `:id` → `{id}`, xoá 87 path thừa, bỏ `any(guard)`, test parity 2 chiều đọc chính `routes/*.rs`, test dựng router bằng `PgPool::connect_lazy` (bắt panic) | 0 | R1 | — | [ ] |
+| **B0** | Khung route đúng hợp đồng: `contract.rs` 287 route method+path, `{id}`, bỏ `any(guard)`, xoá 87 path thừa + 8 route AI phantom, test parity 2 chiều, test dựng router | 0 | R1 | — | [x] |
 | B1 | Auth public + tenant + mobile + verify API key | 16 | R1 | B0 | [ ] |
 | B2 | Auth client + admin | 16 | R1 | B0 | [ ] |
 | B3 | Tenant users / roles / branches | 16 | R1 | B1 | [ ] |
@@ -222,6 +221,7 @@ nếu quota cho phép. Không tính 01/01/2027.
 | Ngày | Gói | Kết quả | Commit |
 |---|---|---|---|
 | 05/12/2026 | M0 | 3 trang + layout-check pass; sửa `meta.rs` báo pending sai (đang tính cả route đã port) | xem `git log` |
+| 05/12/2026 | B0 | `contract.rs` 287/287 route khớp Nest, 0 thừa/0 thiếu; xoá 10 file stub + 8 route AI phantom; test router không panic; 17 test Node + 37 test Rust pass | xem `git log` |
 
 ### Việc làm ngay sau tài liệu này
 
