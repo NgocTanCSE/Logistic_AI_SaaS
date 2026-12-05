@@ -43,7 +43,7 @@ Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; c
 B0 đã dựng lại `contract.rs` 287/287 và test router dựng thật; từ đây mỗi gói B chỉ thay handler
 501 bằng handler thật, không sửa path.
 
-**Tiến độ hiện tại:** 135/287 route thật, 153 còn 501. Đã xong B0, B1a, B2a, B3, B4, B5, B7, B8, B9a, B9b.
+**Tiến độ hiện tại:** 178/287 route thật, 109 còn 501. Đã xong B0, B1a, B2a, B3, B4, B5, B7, B8, B9a, B9b, B10a, B10b, B11a.
 `meta.rs` không còn khai tay `IMPLEMENTED` — số liệu lấy từ `routes::real_paths()` lúc chạy,
 nên không thể lệch với router thật.
 
@@ -95,10 +95,10 @@ Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** 
 | **B8** | Warehouses (CRUD + soft-delete) + inventory list/detail | 7 | R2 | B7 | [x] |
 | **B9a** | Inventory: adjust (chặn tồn âm, tăng version), receive, transfer, summary, ledger, adjustments, putaway, cycle-counts + state machine | 12 | R2 | B8 | [x] |
 | **B9b** | Warehouse-ops (equipment, pack-log, shift) + tasks CRUD/assign/complete + waves list/detail/generate + products JSON import | 14 | R2 | B9a | [x] |
-| B10a | Logistics controller: dispatch, shipments, routing, reports, expense, POD | 14 | R2 | B6 | [ ] |
-| B10b | Trips + mobile trips | 11 | R2 | B10a | [ ] |
-| B11a | Vehicles + drivers | 12 | R2 | B10b | [ ] |
-| B11b | Geofences + GPS + driver-app | 13 | R2 | B11a | [ ] |
+| **B10a** | Logistics: trips list/detail CRUD, dispatch (kiểm tài xế/xe đủ điều kiện), shipments, reports trips/fleet, unassigned orders, driver trip-log | 15 | R2 | B5 | [x] |
+| **B10b** | Trips start/complete/cancel/stops/assign + mobile trips + driver-app (profile, remittance, expenses, SOS) | 11 | R2 | B10a | [x] |
+| **B11a** | Vehicles CRUD + soft-delete + fleet + fuel/maintenance (ghi driver_expenses), drivers CRUD | 16 | R2 | B10b | [x] |
+| **B11b** | Geofences CRUD + GPS batch/active-fleet + driver-app deliveries | 9 | R2 | B11a | [ ] |
 | B12a | Finance + COD remittances + mobile wallet | 15 | R2 | B10a | [ ] |
 | B12b | Logistics returns + SOS + upload + notifications | 16 | R2 | B12a | [ ] |
 | B13 | Customer API: client orders/inventory/invoices/returns/webhooks + public tracking | 17 | R3 | B6 | [ ] |
@@ -230,6 +230,7 @@ nếu quota cho phép. Không tính 01/01/2027.
 | 05/12/2026 | M0 | 3 trang + layout-check pass; sửa `meta.rs` báo pending sai (đang tính cả route đã port) | xem `git log` |
 | 05/12/2026 | B0 | `contract.rs` 287/287 route khớp Nest, 0 thừa/0 thiếu; xoá 10 file stub + 8 route AI phantom; test router không panic; 17 test Node + 37 test Rust pass | xem `git log` |
 | 05/12/2026 | B1a | Login bcrypt, refresh 7 ngày, forgot/reset/change password, profile, tenant picker, verify API key; `Claims` thêm `schema_name`/`roles`; tenant_scope dùng schema thật; 17 test Node + 44 test Rust pass | xem `git log` |
+| 05/12/2026 | B10a+B10b+B11a | `support.rs` helper dùng chung (tx, meta, ISO); trips: state machine PLANNED→DISPATCHED→IN_PROGRESS→COMPLETED, dispatch kiểm tài xế AVAILABLE/bằng lái/không trùng chuyến và xe AVAILABLE, complete/cancel giải phóng tài xế+xe; shipments/reports/unassigned; driver-app; vehicles CRUD (bỏ status "ACTIVE" sai, dùng AVAILABLE), fuel/maintenance ghi driver_expenses; drivers CRUD | 68 test Rust |
 | 05/12/2026 | F0a | `shared/src/mock/{mod,seed,router}.rs`: 21 collection seed, query/lọc/phân trang thuần hàm, dispatch trả đúng envelope Nest, route lạ báo lỗi kèm tên (không trả rỗng); `api.rs` mặc định dùng mock | 41 test shared |
 | 05/12/2026 | B9a+B9b | 26 route WMS ops: adjust/receive/transfer/summary/ledger/adjustments/putaway/cycle-counts; equipment/pack-log/shift; tasks; waves generate (greedy FIFO/LIFO/FEFO); products JSON import | 81 test Rust |
 | 05/12/2026 | B5 | Đơn hàng: list/detail/tạo/sửa/huỷ, state machine 9 trạng thái không lùi, ghi tracking event mỗi lần đổi, outbox cùng transaction ghi `public.outbox_events`, assign-trip, partial, reschedule, live từ GPS log thật, SLA trả null khi thiếu dữ liệu; trả hàng: tạo/duyệt (kiểm trần số lượng)/từ chối/hẹn lấy/kiểm/hoàn tiền (kiểm trần tiền)/reasons | xem `git log` |

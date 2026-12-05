@@ -399,13 +399,16 @@ mod tests {
             info.implemented.len(),
             info.pending.len()
         );
+        // `/meta/routes` của chính Rust cộng vào `implemented`, nên tổng luôn
+        // là 287 + 1. Test không phụ thuộc số route đã port.
         assert_eq!(info.implemented.len() + info.pending.len(), 288);
     }
 
     #[test]
     fn pending_and_implemented_cover_the_contract() {
         let info = route_info();
-        // 287 route Nest + `/meta/routes` của chính Rust API = 288.
+        // Mỗi route Nest xuất hiện đúng một lần: pending hoặc implemented.
+        // `/meta/routes` của chính Rust cộng thêm 1.
         assert_eq!(info.pending.len() + info.implemented.len(), 288);
     }
 
