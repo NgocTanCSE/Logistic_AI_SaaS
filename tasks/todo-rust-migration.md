@@ -341,7 +341,53 @@ bảng route `path → component` khớp danh sách 95 trang của 4 portal.
 
 Đây là **khuôn** cho 93 trang còn lại: cấu trúc `Resource` + `Suspense` + `TableState` + `MetricBand`.
 
-## T3.6 — 51 trang tenant còn lại · R2
+## T3.6 — Sửa toàn bộ lỗi bố cục FE (đo hình học, không đoán)
+
+**Làn:** R2 · **Cỡ:** M · **Trạng thái:** xong (verify 2026-12-05)
+
+Công cụ: `/tmp/overlap.mjs` — Chrome headless, lấy `getBoundingClientRect()` của mọi
+phần tử có text node trực tiếp, tìm cặp giao nhau **không** phải cha–con, và kiểm
+`right > innerWidth` / `scrollWidth > innerWidth`. Chạy 1440 / 1024 / 768 / 420 trên
+`/orders` (data, empty, error), `/dashboard`, `/login`.
+
+### Lỗi thật đã tìm và đã sửa
+
+| # | Lỗi | Bằng chứng trước sửa | Sửa |
+|---|---|---|---|
+| **E1** | Nav tràn ngang ở 420px | 8 phần tử `right` tới 540 > `innerWidth 420`; `<details>` rộng 67px bị cắt | Nav ngang chỉ từ `md`; dưới `md` thay bằng nút **Menu** mở panel dọc `absolute left-0 right-0 max-h-[70dvh] overflow-y-auto`, mỗi nhóm một khối |
+| **E2** | Bảng 7 cột không vừa 420px, cột "Trạng thái"/"Thao tác" bị cắt | ảnh `/tmp/ov-420.png`: bảng rộng 650px trong khung 420px | `Table` nhận `Vec<Column>` (`always` / `from_sm` / `from_lg`) để `<th>` và `<td>` cùng ẩn; mobile gộp người nhận vào ô mã vận đơn; nút thao tác `whitespace-nowrap` |
+| **E3** | `Pagination` render source code ra UI | ảnh: `= total_pages.on:click = move \|_\| next.run(...)>Sau` | `disabled=page >= total_pages` chứa `>` làm parser HTML của `view!` đóng thẻ sớm → bọc `{page >= total_pages}` (và `{page <= 1}`) |
+| **E4** | KPI band mất hairline hàng 2 ở 420px | `grid-cols-2` + `sm:divide-y-0`: Tailwind không tắt được `divide-y` theo breakpoint | Bỏ `divide`, dùng `border-l border-t` trên khung + `border-b border-r` trên từng ô |
+| **E5** | CSS responsive không được sinh lại | `build.sh` chỉ chạy Tailwind khi `tw.css` mới hơn `app.css`; sửa class trong `.rs` không kích hoạt → `md:flex`, `sm:table-cell` vắng mặt, desktop render layout mobile | Luôn chạy Tailwind mỗi lần build (nguồn class là `*.rs`, không phải `tw.css`) |
+
+### False positive đã loại
+
+Lần đo đầu báo 12 cặp chồng ở mọi bề rộng (`Tồn kho ↔ Tổng quan kho`, ...). Nguyên
+nhân: Chromium trả rect khác 0 cho con của `<details>` **đang đóng**. Detector phải
+lọc bằng `el.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })`.
+Sau khi lọc: 0 cặp chồng trên mọi trang/trạng thái/bề rộng.
+
+### Nghiệm thu
+
+```
+cd frontend/rust-web && ./build.sh
+node /tmp/serve.mjs frontend/rust-web/crates/tenant/dist 8099 &
+node /tmp/overlap.mjs /orders data   # và empty, error
+node /tmp/overlap.mjs /dashboard data
+node /tmp/overlap.mjs /login data
+```
+
+Kết quả: **overlaps = 0, tooWide = 0, scrollWidth = innerWidth** ở 1440/1024/768/420
+cho tất cả trang/trạng thái trên. Kiểm DOM kèm theo:
+
+- `desktopNav` hiện từ 768px, `Menu` hiện dưới 768px
+- số cột `<th>`: 3 (420) / 6 (768) / 7 (1024, 1440)
+- KPI band: mỗi ô `border-bottom` và `border-right` = 1px
+- không còn text node chứa `total_pages` hoặc `=>`
+
+`cargo clippy --target wasm32-unknown-unknown -p ui -p shell -p shared -p smartlogi-tenant
+--all-targets -- -D warnings` = 0 warning; `cargo test` 50 test pass.
+
 ## T3.7 — 13 trang customer · R3
 ## T3.8 — 6 trang pack-station · R3
 ## T3.9 — 23 trang admin · R3

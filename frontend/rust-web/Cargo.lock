@@ -161,6 +161,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "console_error_panic_hook"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
+dependencies = [
+ "cfg-if",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "const-str"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -500,6 +510,18 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "gloo-timers"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1387,8 +1409,6 @@ version = "0.1.0"
 dependencies = [
  "leptos",
  "leptos_router",
- "shared",
- "ui",
 ]
 
 [[package]]
@@ -1449,11 +1469,15 @@ dependencies = [
 name = "smartlogi-tenant"
 version = "0.1.0"
 dependencies = [
+ "console_error_panic_hook",
  "leptos",
  "leptos_router",
+ "serde",
+ "serde_json",
  "shared",
  "shell",
  "ui",
+ "web-sys",
 ]
 
 [[package]]
@@ -1664,6 +1688,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 name = "ui"
 version = "0.1.0"
 dependencies = [
+ "gloo-timers",
  "leptos",
  "wasm-bindgen",
  "web-sys",

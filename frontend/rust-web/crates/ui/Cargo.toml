@@ -7,5 +7,6 @@ description = "Editorial primitives — port 1-1 từ packages/ui-kit + packages
 
 [dependencies]
 leptos.workspace = true
+gloo-timers = { version = "0.3", features = ["futures"] }
 wasm-bindgen.workspace = true
 web-sys = { workspace = true, features = ["Document", "Element", "HtmlElement", "Node", "NodeList", "KeyboardEvent", "Window", "Location", "CssStyleDeclaration", "MutationObserver"] }

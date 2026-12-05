@@ -1,11 +1,11 @@
 //! Crate dùng chung cho mọi portal Leptos.
 //!
-//! T3.2: api client, auth store, format helpers, model tạm.
+//! - `api`    : HTTP client tới `/api/v1` (Bearer, map lỗi, 401 → login)
+//! - `auth`   : phiên trong `localStorage` (key giữ nguyên của 4 portal Next)
+//! - `format` : tiền / số / ngày theo quy ước repo
+//! - `model`  : shape JSON FE đang đọc
 
-// Các module dưới đây do T3.2 dựng. Giữ khai báo ở đây, tạo file trước khi
-// bỏ comment — `cargo check` phải xanh ở mọi lần commit.
-//
-// pub mod api;
-// pub mod auth;
-// pub mod format;
-// pub mod model;
+pub mod api;
+pub mod auth;
+pub mod format;
+pub mod model;

@@ -1,21 +1,19 @@
-//! Editorial primitives — port 1-1 từ packages/ui-kit (editorial.tsx)
-//! và packages/ui-components (DataState, Table, Modal, Input, Select, Button,
-//! Pagination, ToastHost). Class Tailwind giữ nguyên chuỗi gốc.
+//! Editorial primitives dùng chung cho 4 portal.
 //!
-//! Ngôn ngữ thị giác (AGENTS.md §5): nền giấy ấm, accent sage, hairline;
-//! không gradient, không shadow lớn ngoài modal/toast; không icon trang trí.
+//! Port từ `packages/ui-kit` + `packages/ui-components`, giữ nguyên chuỗi class
+//! Tailwind. Bố cục và màu theo `tasks/design-language.md`:
+//! paper `#f6f9f6` · ink `#0c0f0e` · teal `#3f6f63`, tỉ lệ 60/30/10.
 
-// T3.3 dựng các module này. Bỏ comment khi file tương ứng đã tồn tại.
-// pub mod button;
-// pub mod empty_note;
-// pub mod editorial_page_header;
-// pub mod editorial_section;
-// pub mod input;
-// pub mod metric_band;
-// pub mod modal;
-// pub mod pagination;
-// pub mod select;
-// pub mod status_label;
-// pub mod table;
-// pub mod table_state;
-// pub mod toast;
+pub mod controls;
+pub mod editorial;
+pub mod table;
+pub mod toast;
+pub mod tone;
+
+pub use controls::{Button, ButtonVariant, Input, Modal, Select};
+pub use editorial::{
+    EditorialMetric, EditorialPageHeader, EditorialSection, EmptyNote, MetricBand, StatusLabel,
+};
+pub use table::{paginate, Column, Pagination, Table, TableState};
+pub use toast::{toast_tone, ToastHost, ToastItem, Toasts};
+pub use tone::{order_status_label, order_status_tone, MetricTone, StatusTone};

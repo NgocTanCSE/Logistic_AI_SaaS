@@ -1,0 +1,243 @@
+//! HTTP client tới `/api/v1`.
+//!
+//! Cùng origin với trang tĩnh (axum phục vụ cả API và `dist`), nên `BASE` là
+//! đường dẫn tương đối — không cần biến môi trường, không CORS, không proxy.
+//!
+//! Envelope lỗi của backend: `{ "error": "code", "message": "...", "statusCode": 409 }`.
+//! `message` được giữ nguyên vì UI hiển thị trực tiếp cho người dùng.
+
+use gloo_net::http::Request;
+use serde_json::Value;
+
+use crate::auth::{self, Portal};
+
+/// Tiền tố chung, trùng `app.setGlobalPrefix('api/v1')` của Nest.
+pub const BASE: &str = "/api/v1";
+
+/// Lỗi đã được phân loại để UI quyết định hiển thị gì.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    /// 401 — hết phiên. Đã xoá token và chuyển trang trước khi trả về.
+    Unauthorized,
+    /// 403 — thiếu quyền, không phải lỗi hệ thống.
+    Forbidden,
+    NotFound(String),
+    Conflict(String),
+    BadRequest(String),
+    Server(String),
+    /// Không gọi được (mất mạng, DNS, CORS).
+    Network(String),
+}
+
+impl ApiError {
+    /// Thông điệp tiếng Việt để đặt cạnh tiêu đề lỗi trong UI.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unauthorized => "Phiên đăng nhập đã hết. Vui lòng đăng nhập lại.".to_string(),
+            Self::Forbidden => {
+                "Tài khoản của bạn không có quyền thực hiện thao tác này.".to_string()
+            }
+            Self::NotFound(message) => message.clone(),
+            Self::Conflict(message) => message.clone(),
+            Self::BadRequest(message) => message.clone(),
+            Self::Server(message) => message.clone(),
+            Self::Network(message) => {
+                format!("Không kết nối được máy chủ. {message}")
+            }
+        }
+    }
+
+    /// Class cho chip lỗi: 400/409 là lỗi người dùng, 500 là lỗi hệ thống.
+    pub fn is_user_error(&self) -> bool {
+        matches!(self, Self::Conflict(_) | Self::BadRequest(_))
+    }
+}
+
+/// Chuyển response lỗi sang `ApiError`. `message` lấy từ body nếu có.
+fn classify(status: u16, body: &str) -> ApiError {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|value| value.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    match status {
+        401 => ApiError::Unauthorized,
+        403 => ApiError::Forbidden,
+        404 => ApiError::NotFound(message.unwrap_or_else(|| "Không tìm thấy dữ liệu.".to_string())),
+        409 => ApiError::Conflict(
+            message.unwrap_or_else(|| "Dữ liệu đã thay đổi, vui lòng tải lại.".to_string()),
+        ),
+        400..=499 => {
+            ApiError::BadRequest(message.unwrap_or_else(|| "Yêu cầu không hợp lệ.".to_string()))
+        }
+        _ => ApiError::Server(
+            message.unwrap_or_else(|| "Lỗi máy chủ. Vui lòng thử lại sau.".to_string()),
+        ),
+    }
+}
+
+/// Gửi request và trả JSON gốc (không bóc `data`).
+async fn send(
+    portal: Portal,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, ApiError> {
+    send_with_slug(portal, method, path, body, None).await
+}
+
+async fn send_with_slug(
+    portal: Portal,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    tenant_slug: Option<&str>,
+) -> Result<Value, ApiError> {
+    let url = format!("{BASE}{path}");
+    let session = auth::current(portal);
+
+    let mut request = match method {
+        "GET" => Request::get(&url),
+        "POST" => Request::post(&url),
+        "PATCH" => Request::patch(&url),
+        "PUT" => Request::put(&url),
+        "DELETE" => Request::delete(&url),
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "Phương thức {other} không được hỗ trợ."
+            )))
+        }
+    };
+
+    request = request.header("Content-Type", "application/json");
+
+    // Slug truyền tay (login) thắng slug trong phiên: lúc login chưa có phiên.
+    if let Some(slug) = tenant_slug {
+        if !slug.is_empty() {
+            request = request.header("x-tenant-slug", slug);
+        }
+    }
+    if let Some(session) = &session {
+        if !session.token.is_empty() {
+            request = request.header("Authorization", &format!("Bearer {}", session.token));
+        }
+        if portal == Portal::Tenant && !session.slug.is_empty() {
+            request = request.header("x-tenant-slug", &session.slug);
+        }
+    }
+
+    let request = match body {
+        Some(payload) => request.json(payload),
+        None => request.build(),
+    }
+    .map_err(|error| ApiError::Network(error.to_string()))?;
+
+    let response = request
+        .send()
+        .await
+        .map_err(|error| ApiError::Network(error.to_string()))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| ApiError::Network(error.to_string()))?;
+
+    if (200..300).contains(&status) {
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        return serde_json::from_str(&text)
+            .map_err(|error| ApiError::Server(format!("Phản hồi không phải JSON: {error}")));
+    }
+
+    let error = classify(status, &text);
+
+    // 401 trên route nghiệp vụ = phiên hết. Không tự chuyển trang khi chính
+    // request login thất bại, vì trang login cần hiển thị lý do.
+    if error == ApiError::Unauthorized && !path.contains("/auth/") {
+        auth::clear(portal);
+        if let Some(window) = web_sys::window() {
+            let _ = window.location().set_href(portal.login_path());
+        }
+    }
+
+    Err(error)
+}
+
+pub async fn get(portal: Portal, path: &str) -> Result<Value, ApiError> {
+    send(portal, "GET", path, None).await
+}
+
+pub async fn post(portal: Portal, path: &str, body: &Value) -> Result<Value, ApiError> {
+    send(portal, "POST", path, Some(body)).await
+}
+
+/// POST kèm `x-tenant-slug` thủ công.
+///
+/// Chỉ dùng cho `POST /tenant/auth/login`: lúc đó chưa có phiên nên `send`
+/// không tự gắn được slug, mà backend lại bắt buộc header này.
+pub async fn post_with_tenant_slug(
+    portal: Portal,
+    path: &str,
+    body: &Value,
+    tenant_slug: &str,
+) -> Result<Value, ApiError> {
+    send_with_slug(portal, "POST", path, Some(body), Some(tenant_slug)).await
+}
+
+pub async fn patch(portal: Portal, path: &str, body: &Value) -> Result<Value, ApiError> {
+    send(portal, "PATCH", path, Some(body)).await
+}
+
+pub async fn del(portal: Portal, path: &str) -> Result<Value, ApiError> {
+    send(portal, "DELETE", path, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_matches_nest_global_prefix() {
+        assert_eq!(BASE, "/api/v1");
+    }
+
+    #[test]
+    fn classify_maps_status_to_variant_and_keeps_server_message() {
+        let body = r#"{"error":"conflict","message":"Đơn đã giao","statusCode":409}"#;
+        assert_eq!(
+            classify(409, body),
+            ApiError::Conflict("Đơn đã giao".to_string())
+        );
+
+        assert_eq!(classify(401, ""), ApiError::Unauthorized);
+        assert_eq!(classify(403, ""), ApiError::Forbidden);
+        assert_eq!(
+            classify(404, r#"{"message":"Không tìm thấy đơn"}"#),
+            ApiError::NotFound("Không tìm thấy đơn".to_string())
+        );
+        assert_eq!(
+            classify(422, r#"{"message":"Sai định dạng"}"#),
+            ApiError::BadRequest("Sai định dạng".to_string())
+        );
+    }
+
+    #[test]
+    fn classify_falls_back_when_body_is_not_json() {
+        match classify(500, "<html>502 Bad Gateway</html>") {
+            ApiError::Server(message) => assert!(message.contains("Lỗi máy chủ")),
+            other => panic!("phải là Server, nhận {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_errors_are_distinguished_from_server_errors() {
+        assert!(ApiError::Conflict("x".into()).is_user_error());
+        assert!(ApiError::BadRequest("x".into()).is_user_error());
+        assert!(!ApiError::Server("x".into()).is_user_error());
+        assert!(!ApiError::Network("x".into()).is_user_error());
+        assert!(!ApiError::Forbidden.is_user_error());
+    }
+}

@@ -21,9 +21,9 @@ if [ ! -d "$CRATE" ]; then
 fi
 
 TAILWIND="$ROOT/../../node_modules/.bin/tailwindcss"
-if [ ! -s "$ROOT/styles/app.css" ] || [ "$ROOT/styles/tw.css" -nt "$ROOT/styles/app.css" ]; then
-  "$TAILWIND" -c "$ROOT/tailwind.config.js" -i "$ROOT/styles/tw.css" -o "$ROOT/styles/app.css" --minify
-fi
+# Luôn sinh lại CSS: nguồn quyết định nội dung là class trong *.rs, không phải
+# tw.css, nên so sánh mtime của tw.css là sai (class mới sẽ không được sinh).
+"$TAILWIND" -c "$ROOT/tailwind.config.js" -i "$ROOT/styles/tw.css" -o "$ROOT/styles/app.css" --minify
 
 cd "$CRATE"
 trunk build --release

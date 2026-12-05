@@ -1,3 +1,10 @@
-//! Shell: sidebar theo role, topbar, layout, bảng route path → component.
+//! Shell: nav ngang, bảng route, layout.
 //!
-//! Dựng trong T3.4. Crate tồn tại từ T3.1 để workspace build được.
+//! Không có sidebar dọc — bố cục lấy từ ảnh tham chiếu
+//! (`tasks/design-language.md` mục 3).
+
+pub mod layout;
+pub mod nav;
+
+pub use layout::{link_active_class, AppShell, TopNav};
+pub use nav::{active_group, is_active, NavGroup, NavItem, TENANT_NAV};
