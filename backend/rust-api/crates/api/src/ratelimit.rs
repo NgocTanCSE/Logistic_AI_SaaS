@@ -62,7 +62,10 @@ mod tests {
 
         assert!(limiter.check("1.2.3.4", 2, window));
         assert!(limiter.check("1.2.3.4", 2, window));
-        assert!(!limiter.check("1.2.3.4", 2, window), "third request over limit");
+        assert!(
+            !limiter.check("1.2.3.4", 2, window),
+            "third request over limit"
+        );
         // Key khác có cửa sổ riêng.
         assert!(limiter.check("5.6.7.8", 2, window));
     }
@@ -76,6 +79,9 @@ mod tests {
         assert!(!limiter.check("9.9.9.9", 1, window));
 
         std::thread::sleep(window);
-        assert!(limiter.check("9.9.9.9", 1, window), "new window allows again");
+        assert!(
+            limiter.check("9.9.9.9", 1, window),
+            "new window allows again"
+        );
     }
 }

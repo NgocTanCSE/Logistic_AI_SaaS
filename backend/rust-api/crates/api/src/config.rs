@@ -47,8 +47,8 @@ impl Config {
             anyhow::bail!("JWT_SECRET must be at least 32 characters in production");
         }
 
-        let jwt_refresh_secret = env::var("JWT_REFRESH_SECRET")
-            .unwrap_or_else(|_| jwt_secret.clone());
+        let jwt_refresh_secret =
+            env::var("JWT_REFRESH_SECRET").unwrap_or_else(|_| jwt_secret.clone());
 
         let allowed_origins = env::var("ALLOWED_ORIGINS")
             .unwrap_or_default()

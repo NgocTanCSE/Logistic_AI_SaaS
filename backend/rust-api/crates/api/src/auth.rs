@@ -3,11 +3,7 @@
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
-    http::{
-        header::AUTHORIZATION,
-        request::Parts,
-        StatusCode,
-    },
+    http::{header::AUTHORIZATION, request::Parts, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -90,9 +86,7 @@ pub async fn authenticate(
         return unauthorized();
     }
 
-    request
-        .extensions_mut()
-        .insert(decoded.claims.clone());
+    request.extensions_mut().insert(decoded.claims.clone());
 
     next.run(request).await
 }
@@ -180,9 +174,10 @@ mod tests {
             .await
             .expect("extractor finds claims");
         assert!(user.require(Permission::OrdersRead).is_ok());
-        assert!(user
-            .require(Permission::TenantsManage)
-            .is_ok(), "TENANT_ADMIN bypasses all scopes");
+        assert!(
+            user.require(Permission::TenantsManage).is_ok(),
+            "TENANT_ADMIN bypasses all scopes"
+        );
     }
 
     #[tokio::test]
@@ -210,7 +205,10 @@ mod tests {
             bearer_token(Some(&HeaderValue::from_static("bearer abc.123"))),
             Some("abc.123".to_string())
         );
-        assert_eq!(bearer_token(Some(&HeaderValue::from_static("abc.123"))), None);
+        assert_eq!(
+            bearer_token(Some(&HeaderValue::from_static("abc.123"))),
+            None
+        );
         assert_eq!(bearer_token(None), None);
     }
 

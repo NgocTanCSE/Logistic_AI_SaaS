@@ -74,7 +74,10 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             infra::tenant_scope::<AppState>,
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), auth::authenticate));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::authenticate,
+        ));
 
     Router::new()
         .nest("/api/v1", routes::public_router().merge(protected))
