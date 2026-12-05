@@ -38,6 +38,7 @@ Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; c
 | Path Nest **thiếu** | **190** | vd `/admin/auth/*`, `/ai/models`, `/tenant/auth/*` |
 | Route trả dữ liệu thật | **2/287** | `GET /health`, `GET /logistics/drivers/ranking` (synthetic) |
 | Route AI synthetic | 9 | 8 route **không có trong hợp đồng Nest** → phải xoá/map lại |
+| Path param | 0/287 đúng | tất cả dùng `:id`; **axum 0.8 panic khi dựng router**, phải đổi `{id}` (`validate_v07_paths`) |
 | Test backend | 45 pass | `cargo test -p api -p domain -p dto -p infra` |
 
 **Kết luận:** khung route hiện tại không phải bản sao hợp đồng. Phải làm **B0** trước khi port
@@ -77,7 +78,7 @@ Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** 
 
 | ID | Phạm vi | Route | Làn | Phụ thuộc | Trạng thái |
 |---|---|---|---:|---|---|
-| **B0** | Khung route đúng hợp đồng: sinh 287 khai báo method+path từ Nest, xoá 87 path thừa, bỏ `any(guard)`, test parity 2 chiều đọc chính `routes/*.rs` | 0 | R1 | — | [ ] |
+| **B0** | Khung route đúng hợp đồng: sinh 287 khai báo method+path từ Nest, đổi `:id` → `{id}`, xoá 87 path thừa, bỏ `any(guard)`, test parity 2 chiều đọc chính `routes/*.rs`, test dựng router bằng `PgPool::connect_lazy` (bắt panic) | 0 | R1 | — | [ ] |
 | B1 | Auth public + tenant + mobile + verify API key | 16 | R1 | B0 | [ ] |
 | B2 | Auth client + admin | 16 | R1 | B0 | [ ] |
 | B3 | Tenant users / roles / branches | 16 | R1 | B1 | [ ] |
