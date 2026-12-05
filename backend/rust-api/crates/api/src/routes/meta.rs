@@ -13,7 +13,7 @@ struct RouteInfo {
     implemented: Vec<&'static str>,
     /// Route AI trả dữ liệu tổng hợp tất định — KHÔNG gọi model, không đọc DB.
     synthetic: Vec<&'static str>,
-    /// Route đã khai báo nhưng handler hiện trả 501.
+    /// Route đã khai báo nhưng handler hiện trả 501 — đã trừ implemented/synthetic.
     pending: Vec<&'static str>,
     /// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
     notes: Vec<&'static str>,
@@ -39,6 +39,9 @@ const NOTES: &[&str] = &[
     "Nhóm AI trả dữ liệu tổng hợp tất định (synthetic), không gọi model, không đọc dữ liệu tenant.",
 ];
 
+/// Toàn bộ route của Nest (nguồn: `scripts/rust/gen-route-meta.mjs`), gồm cả
+/// route đã port. Tên `PENDING` do script sinh giữ nguyên; danh sách thật sự
+/// còn thiếu được tính ở `routes()`.
 // BEGIN GENERATED — chạy scripts/rust/gen-route-meta.mjs, đừng sửa tay
 const PENDING: &[&str] = &[
     "DELETE /api/v1/admin/billing/plans/:id",
@@ -336,12 +339,46 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn routes() -> Json<Envelope<RouteInfo>> {
-    Json(Envelope::new(RouteInfo {
+    Json(Envelope::new(route_info()))
+}
+
+fn route_info() -> RouteInfo {
+    let done: std::collections::HashSet<&'static str> =
+        IMPLEMENTED.iter().chain(SYNTHETIC).copied().collect();
+    let pending = PENDING
+        .iter()
+        .copied()
+        .filter(|route| !done.contains(route))
+        .collect();
+
+    RouteInfo {
         service: "smartlogi-rust-api",
         contract: "/api/v1 (shared with backend/core-api)",
         implemented: IMPLEMENTED.to_vec(),
         synthetic: SYNTHETIC.to_vec(),
-        pending: PENDING.to_vec(),
+        pending,
         notes: NOTES.to_vec(),
-    }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_excludes_implemented_and_synthetic() {
+        let info = route_info();
+        assert!(!info.pending.contains(&"GET /api/v1/health"));
+        assert!(!info.pending.contains(&"GET /api/v1/meta/routes"));
+        assert!(!info.pending.contains(&"POST /api/v1/forecast"));
+        // 287 route Nest; health đã port, ranking là synthetic ⇒ còn 285.
+        assert_eq!(info.pending.len(), PENDING.len() - 2);
+    }
+
+    #[test]
+    fn inventory_has_no_duplicate_route() {
+        let unique: std::collections::HashSet<_> = PENDING.iter().collect();
+        assert_eq!(unique.len(), PENDING.len());
+        assert_eq!(PENDING.len(), 287);
+    }
 }

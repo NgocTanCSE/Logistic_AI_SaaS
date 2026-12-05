@@ -1,6 +1,7 @@
 # Task list — chuyển SmartLogi sang Rust
 
-Kèm `tasks/plan-rust-migration.md`. Mỗi task đủ nhỏ để một phiên agent làm xong và tự kiểm.
+Kèm `tasks/plan-rust-migration.md` (kiến trúc) và **`tasks/plan-full-cutover.md`** (lộ trình 287 route + 95 trang, ETA).
+Mỗi task đủ nhỏ để một phiên agent làm xong và tự kiểm.
 
 Quy ước chung cho mọi task:
 - Lệnh kiểm phải **exit 0**. Không xong khi còn `error`, `warning`.

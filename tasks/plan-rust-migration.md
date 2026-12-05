@@ -1,6 +1,8 @@
 # Kế hoạch chuyển toàn bộ SmartLogi sang Rust (BE + FE)
 
-> Trạng thái: **chờ duyệt**. Chưa thực thi.
+> Lộ trình đầy đủ để chuyển hết (287 route + 95 trang, ETA, gói B/F/C): `tasks/plan-full-cutover.md`.
+
+> Trạng thái: **đang thực thi**. Nền backend + 3 trang FE đã xong; lộ trình còn lại ở `plan-full-cutover.md`.
 > Plan cũ `tasks/plan.md` (khắc phục audit) đã xong, không ghi đè.
 > Task list: `tasks/todo-rust-migration.md`.
 

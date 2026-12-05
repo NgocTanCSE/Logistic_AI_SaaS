@@ -1,0 +1,231 @@
+# Kế hoạch chuyển TOÀN BỘ SmartLogi sang Rust
+
+**Lập ngày:** 05/12/2026 · **Người lập:** reviewer · **Thi hành:** subagent + reviewer kiểm
+
+Tài liệu kiến trúc: `tasks/plan-rust-migration.md`. Task list nền: `tasks/todo-rust-migration.md`.
+Tài liệu này là **lộ trình duy nhất** để trả lời câu hỏi "bao giờ chuyển hết": mọi gói đều có
+ID, phạm vi, điều kiện nghiệm thu và trạng thái. Chỉ báo cáo hoàn tất khi gói **C4** xong.
+
+---
+
+## 1. "Chuyển hết" nghĩa là gì
+
+1. **287/287 route** `/api/v1/*` của Nest có handler Rust thật, đúng method + path + quyền +
+   envelope; **0 route thừa** ngoài hợp đồng (trừ `GET /meta/routes` của chính Rust).
+2. **95/95 trang** của 4 portal có bản Leptos; mỗi bảng đủ 4 trạng thái; mọi action ghi cập nhật UI.
+3. **Bố cục:** `layout-check` 0 chồng chéo / 0 tràn ở 1440·1024·768·420 cho mọi trang × 4 trạng thái.
+4. **Auth thật:** verify mật khẩu hash bcrypt hiện có, JWT access/refresh tương thích Nest,
+   401/403/tenant-isolation đúng.
+5. **Một binary Rust** phục vụ `/api/v1` + tĩnh `dist/`, gateway chuyển prefix sang Rust,
+   4 portal Next vẫn chạy được để rollback.
+6. **Soak 7 ngày** trên canary 100%: error rate không tăng, không mất dữ liệu, rollback đã thử.
+
+Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; chỉ giữ hợp đồng API
+`/mobile/*` + `/driver-app/*` để app cũ chạy tiếp. Muốn port thì mở kế hoạch riêng.
+
+---
+
+## 2. Hiện trạng đo được (05/12/2026)
+
+### 2.1 Backend
+
+| Hạng mục | Số | Ghi chú |
+|---|---:|---|
+| Route hợp đồng Nest | **287** | 226 path, 116 GET · 115 POST · 40 PATCH · 13 DELETE · 3 PUT |
+| Route Rust khai báo | 123 path | phần lớn `any(guard)` → nhận **mọi method**, sai hợp đồng |
+| Path khớp Nest | 36 | trong đó 36/36 là `any`, chỉ 13 route có method cụ thể |
+| Path Rust **thừa** | **87** | vd `/admin/clients`, `/admin/webhooks`, `/ai-insights/decide`, `/forecast` |
+| Path Nest **thiếu** | **190** | vd `/admin/auth/*`, `/ai/models`, `/tenant/auth/*` |
+| Route trả dữ liệu thật | **2/287** | `GET /health`, `GET /logistics/drivers/ranking` (synthetic) |
+| Route AI synthetic | 9 | 8 route **không có trong hợp đồng Nest** → phải xoá/map lại |
+| Test backend | 45 pass | `cargo test -p api -p domain -p dto -p infra` |
+
+**Kết luận:** khung route hiện tại không phải bản sao hợp đồng. Phải làm **B0** trước khi port
+bất kỳ handler nào, nếu không sẽ port sai path và FE gọi 404.
+
+### 2.2 Frontend
+
+| Portal | Trang | Đã port | Còn |
+|---|---:|---:|---:|
+| tenant (Next 15) | 53 | 3 (`/login`, `/orders`, `/dashboard`) | 50 |
+| customer | 13 | 0 | 13 |
+| pack-station | 6 | 0 | 6 |
+| admin | 23 | 0 | 23 |
+| **Tổng** | **95** | **3** | **92** |
+
+- `crates/tenant` có shell + 3 trang; `customer`/`pack`/`admin` mới là scaffold rỗng.
+- `route_table()` của tenant lấy từ nav, **không phủ** 53 trang (thiếu route động + trang ngoài nav).
+- Chưa có lớp mock wasm: trang gọi API thật; AGENTS §3 yêu cầu mock là mặc định.
+- Cổng bố cục `scripts/layout-check.mjs` đã có, đang pass cho 3 trang hiện có.
+
+---
+
+## 3. Quy ước thi hành
+
+- Mỗi gói = **một phiên subagent** (model theo chỉ định của bạn), reviewer đọc diff + chạy cổng kiểm.
+- Thứ tự: **B0 → B1 … B15 → F0 … F17 → C1 … C4**. Trong một pha được chạy song song 2 làn
+  (B: IAM/đơn hàng | WMS/logistics; F: tenant | customer+pack+admin) nếu quota cho phép.
+- Không sửa `backend/core-api` (nguồn đối chiếu). Không xoá 4 portal Next trước C4.
+- Mỗi gói commit riêng, message `feat(rust-api): Bx — …` hoặc `feat(rust-web): Fx — …`.
+- Hết gói mà cổng kiểm đỏ ⇒ không mở gói kế; sửa trong cùng gói.
+
+---
+
+## 4. Gói backend (287 route)
+
+Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** chặn.
+
+| ID | Phạm vi | Route | Làn | Phụ thuộc | Trạng thái |
+|---|---|---|---:|---|---|
+| **B0** | Khung route đúng hợp đồng: sinh 287 khai báo method+path từ Nest, xoá 87 path thừa, bỏ `any(guard)`, test parity 2 chiều đọc chính `routes/*.rs` | 0 | R1 | — | [ ] |
+| B1 | Auth public + tenant + mobile + verify API key | 16 | R1 | B0 | [ ] |
+| B2 | Auth client + admin | 16 | R1 | B0 | [ ] |
+| B3 | Tenant users / roles / branches | 16 | R1 | B1 | [ ] |
+| B4 | Tenant settings / feature-flags / audit / billing / dashboard / reports | 19 | R1 | B3 | [ ] |
+| B5 | Orders: list, detail, tạo, sửa, huỷ, status, assign-trip, partial, reschedule, live, SLA, bulk-upload, tracking, order-auth | 16 | R1 | B2 | [ ] |
+| B6 | Returns + clients + webhooks (đơn hàng) | 16 | R1 | B5 | [ ] |
+| B7 | WMS master data: products, locations, bins | 17 | R2 | B0 | [ ] |
+| B8 | Warehouses + branches + inventory | 18 | R2 | B7 | [ ] |
+| B9a | Inventory adjustments + cycle-counts + mobile WMS | 6 | R2 | B8 | [ ] |
+| B9b | Warehouse-ops + tasks + waves | 15 | R2 | B9a | [ ] |
+| B10a | Logistics controller: dispatch, shipments, routing, reports, expense, POD | 14 | R2 | B6 | [ ] |
+| B10b | Trips + mobile trips | 11 | R2 | B10a | [ ] |
+| B11a | Vehicles + drivers | 12 | R2 | B10b | [ ] |
+| B11b | Geofences + GPS + driver-app | 13 | R2 | B11a | [ ] |
+| B12a | Finance + COD remittances + mobile wallet | 15 | R2 | B10a | [ ] |
+| B12b | Logistics returns + SOS + upload + notifications | 16 | R2 | B12a | [ ] |
+| B13 | Customer API: client orders/inventory/invoices/returns/webhooks + public tracking | 17 | R3 | B6 | [ ] |
+| B14a | Admin tenants + billing | 13 | R3 | B4 | [ ] |
+| B14b | AI models + feedback + routing optimize (đúng path Nest; xoá 8 route phantom) | 10 | R3 | B0 | [ ] |
+| B15 | Admin audit/dashboard + api-keys + health đủ + metrics + stripe-webhook | 11 | R3 | B14a | [ ] |
+
+**Tổng: 287 route / 22 gói + B0.**
+
+### Cổng kiểm backend (mỗi gói)
+
+```
+cd backend/rust-api
+cargo fmt --all -- --check
+cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test
+node --test ../../backend/core-api/test/*.cjs     # gồm parity 2 chiều
+```
+
+- `PENDING` trong `meta.rs` phải giảm đúng số route gói đó port; `pending + implemented + synthetic = 287`.
+- Không còn `any(guard)`, `ApiError::NotImplemented`, `todo!`, `unwrap()` trên input.
+- Mỗi handler ghi phải nằm trong `TenantTx`; route customer/admin dùng đúng scope.
+- Test quyền: không token → 401; sai quyền → 403; đúng → 200/201; tenant khác → 404.
+
+---
+
+## 5. Gói frontend (92 trang còn lại)
+
+| ID | Phạm vi | Trang | Làn | Phụ thuộc | Trạng thái |
+|---|---|---|---:|---|---|
+| **F0a** | Lớp mock wasm dùng chung: seed, localStorage, delay, reset, bật lỗi/rỗng; `shared::api` chọn mock/api | 0 | R3 | — | [ ] |
+| **F0b** | Auth dùng chung + tenant `/forgot-password`, `/reset-password` | 2 | R3 | F0a | [ ] |
+| F1a | Tenant profile, notifications, settings, users, roles, branches | 6 | R3 | F0b | [ ] |
+| F1b | Tenant warehouses, warehouse detail, order detail, forecast, rate-estimation | 5 | R3 | F0b | [ ] |
+| F2 | Tenant inventory: tổng quan, adjustments, cycle-count, locking, putaway, stock-alerts | 6 | R3 | B9a | [ ] |
+| F3 | Tenant WMS: tổng quan, equipment, packing, products, tasks, waves | 6 | R3 | B9b | [ ] |
+| F4 | Tenant logistics core: control-tower, dispatch, optimize, reports, geofences, SOS, expenses | 7 | R3 | B10a | [ ] |
+| F5 | Tenant logistics ops: returns, trip POD, vehicles, fuel, maintenance | 5 | R3 | B11a | [ ] |
+| F6 | Tenant drivers: danh sách, ranking, trip-log, my-trips | 4 | R3 | B11a | [ ] |
+| F7 | Tenant finance: COD, reports | 2 | R3 | B12a | [ ] |
+| F8 | Tenant admin: AI insights, api-keys, audit-logs, billing, clients | 5 | R3 | B14a | [ ] |
+| F9 | Tenant root + demo | 2 | R3 | F1a | [ ] |
+| F10 | Customer auth + root: login, forgot, reset, `/` | 4 | R4 | F0b | [ ] |
+| F11a | Customer dashboard, orders, orders upload, profile | 4 | R4 | B13 | [ ] |
+| F11b | Customer inventory, invoices, returns, webhooks | 4 | R4 | B13 | [ ] |
+| F12 | Customer public tracking `/track/[code]` | 1 | R4 | B13 | [ ] |
+| F13 | Pack station: login, forgot, reset, `/`, `/pack`, `/pack/logs` | 6 | R4 | F0b | [ ] |
+| F14 | Admin auth + root: login, forgot, reset, `/login`, `/`, `/tenant` | 6 | R4 | F0b | [ ] |
+| F15 | Admin dashboard, orders, orders/new, orders/upload, shipments, pricing | 6 | R4 | B14a | [ ] |
+| F16 | Admin tenants, tenant detail, billing, customer-support, audit-logs | 5 | R4 | B14a | [ ] |
+| F17 | Admin control-tower, ai-insights, ai-models, driver-assistant, managerial-insights, profile | 6 | R4 | B14b | [ ] |
+
+**Tổng: 92 trang / 21 gói.**
+
+### Cổng kiểm frontend (mỗi gói)
+
+```
+cd frontend/rust-web
+./build.sh <portal>
+cargo clippy --target wasm32-unknown-unknown -p <crate> --all-targets -- -D warnings
+cargo test -p <crate>
+node scripts/layout-check.mjs <route> data|empty|error|loading
+```
+
+- 4 trạng thái bảng phải có ảnh chụp; `layout-check` exit 0 ở 4 bề rộng.
+- Không còn `NotPortedPage` cho route đã khai `[x]`; route mới phải có mục nav (hoặc ghi lý do).
+- Không dùng màu ngoài 3 màu; không icon/emoji/gradient/shadow/pill CTA.
+- `route_table` mỗi portal phải phủ **đúng** số trang của portal đó, có test đếm.
+
+---
+
+## 6. Gói cutover
+
+| ID | Nội dung | Phụ thuộc | Trạng thái |
+|---|---|---|---|
+| **C1** | Harness parity: gọi cùng corpus lên Nest và Rust, diff JSON theo key, báo % khớp; ma trận quyền 401/403; cần **Postgres staging** | B15, F17 | [ ] |
+| **C2** | Load + bảo mật: rate limit login/refresh, tenant isolation, SQL injection, JWT hết hạn, CORS | C1 | [ ] |
+| **C3** | Binary một cổng: `ServeDir` + fallback SPA, Dockerfile, deploy cạnh Nest, gateway `RUST_PREFIXES` canary 10% → 50% → 100% | C2 | [ ] |
+| **C4** | Soak 7 ngày, đo error rate/p95, thử rollback, lưu trữ Next, **báo cáo hoàn tất** | C3 | [ ] |
+
+**Điều kiện cutover:** parity đọc ≥ 99%, ghi 100%, 0 sai envelope, 0 rò tenant, p95 ≤ 1,5× Nest,
+rollback < 5 phút. Thiếu một điều kiện ⇒ dừng, không tuyên bố xong.
+
+---
+
+## 7. Mốc thời gian
+
+Giả định 1 gói/ngày làm việc (mức thận trọng vì quota subagent đã cạn nhiều lần); 2 gói/ngày
+nếu quota cho phép. Không tính 01/01/2027.
+
+| Mốc | Nội dung | Gói | Ngày (1 gói/ngày) |
+|---|---|---|---|
+| M0 | Nền Rust + 3 trang + cổng bố cục | xong | 05/12/2026 |
+| M1 | Hợp đồng route + auth | B0–B2 | 09/12/2026 |
+| M2 | IAM tenant | B3–B4 | 11/12/2026 |
+| M3 | Orders + WMS master | B5–B8 | 18/12/2026 |
+| M4 | WMS ops + logistics | B9a–B10b | 23/12/2026 |
+| M5 | Fleet + finance/SOS | B11a–B12b | 30/12/2026 |
+| M6 | Customer + AI + admin API | B13–B15 | 06/01/2027 |
+| M7 | Mock + auth + tenant core | F0a–F1b | 08/01/2027 |
+| M8 | Tenant modules | F2–F9 | 15/01/2027 |
+| M9 | Customer + pack + admin | F10–F17 | 22/01/2027 |
+| M10 | Parity + load + canary | C1–C3 | 27/01/2027 |
+| M11 | Soak 7 ngày + báo cáo | C4 | **03/02/2027** |
+
+- **Mốc cam kết: 05/02/2027** (dự phòng 2 ngày).
+- **Đường nhanh: 22/01/2027** nếu ngày 2 gói và staging DB sẵn từ đầu.
+- **Xấu nhất: 19/02/2027** nếu quota còn 1 gói/ngày và phải chờ staging.
+
+---
+
+## 8. Chặn và quyết định
+
+| # | Vấn đề | Ảnh hưởng | Cần |
+|---|---|---|---|
+| **D1** | Không có Postgres local (AGENTS §1 cấm docker) ⇒ không chạy được parity/tenant-isolation thật | C1 không xong ⇒ không cutover | **Cấp 1 DB staging** (connection string chỉ đặt trong env, không commit) hoặc cho phép `docker compose up postgres` **chỉ để test** |
+| **D2** | Crate `bcrypt` chưa có ⇒ login trả 501 | B1 chặn toàn bộ FE | Duyệt thêm `bcrypt = "0.17"` (chỉ verify hash Nest, không tự sinh schema mới) |
+| **D3** | 8 route AI synthetic không có trong hợp đồng Nest | FE gọi sai path, parity fail | Duyệt xoá hoặc map về `/logistics/routing/optimize-async`, `/ai/models`, `/logistics/ai/*` |
+| **D4** | Dark mode trong ảnh tham chiếu chưa làm | F0–F17 phải biết trước để không sửa 2 lần | Chốt light-only hay làm cả dark |
+| **D5** | Quota subagent | Tiến độ | Chấp nhận 1 gói/ngày, hoặc bật thêm model dự phòng |
+
+---
+
+## 9. Nhật ký
+
+| Ngày | Gói | Kết quả | Commit |
+|---|---|---|---|
+| 05/12/2026 | M0 | 3 trang + layout-check pass; sửa `meta.rs` báo pending sai (đang tính cả route đã port) | xem `git log` |
+
+### Việc làm ngay sau tài liệu này
+
+1. **B0** — dựng lại khung 287 route đúng method/path, xoá 87 path thừa, test parity 2 chiều.
+2. **B1** — auth thật (bcrypt + JWT) để FE có phiên.
+3. **F0a/F0b** — mock wasm + auth pages, rồi mở hàng loạt trang.
+
+Chỉ khi **C4** xong mới gửi báo cáo "đã chuyển hết".
