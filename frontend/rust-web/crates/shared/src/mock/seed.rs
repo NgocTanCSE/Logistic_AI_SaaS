@@ -30,12 +30,18 @@ pub fn populate(collections: &mut BTreeMap<String, Vec<Value>>) {
     };
 
     put("orders", list(seed_orders()));
+    put("order_items", list(seed_order_items()));
     put("users", list(seed_users()));
     put("roles", list(seed_roles()));
     put("branches", list(seed_branches()));
     put("warehouses", list(seed_warehouses()));
     put("products", list(seed_products()));
     put("inventory", list(seed_inventory()));
+    put("cycle_counts", list(seed_cycle_counts()));
+    put("adjustments", list(seed_adjustments()));
+    put("pack_logs", list(seed_pack_logs()));
+    put("equipment_logs", list(seed_equipment_logs()));
+    put("api_keys", list(seed_api_keys()));
     put("trips", list(seed_trips()));
     put("vehicles", list(seed_vehicles()));
     put("drivers", list(seed_drivers()));
@@ -50,6 +56,12 @@ pub fn populate(collections: &mut BTreeMap<String, Vec<Value>>) {
     put("waves", list(seed_waves()));
     put("geofences", list(seed_geofences()));
     put("clients", list(seed_clients()));
+    put("tenants", list(seed_tenants()));
+    put("ai_models", list(seed_ai_models()));
+    put("ai_feedbacks", list(seed_ai_feedbacks()));
+    put("client_webhooks", list(seed_client_webhooks()));
+    put("return_reasons", list(seed_return_reasons()));
+    put("settings", Value::Array(Vec::new()));
 }
 
 /// Thêm collection còn thiếu, không đụng dữ liệu đã có.
@@ -111,6 +123,23 @@ fn seed_orders() -> Vec<Value> {
                 "actualDeliveryTime": if delivered { day(index % 5) } else { String::new() },
                 "createdAt": day(index % 5),
                 "updatedAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+fn seed_order_items() -> Vec<Value> {
+    (0..24)
+        .flat_map(|order_index| {
+            (0..2).map(move |item_index| {
+                let product_index = (order_index + item_index) % 10;
+                json!({
+                    "id": format!("order-item-{}-{}", order_index + 1, item_index + 1),
+                    "orderId": format!("order-{}", order_index + 1),
+                    "productId": format!("product-{}", product_index + 1),
+                    "quantity": item_index + 1,
+                    "returnedQuantity": 0,
+                })
             })
         })
         .collect()
@@ -247,7 +276,7 @@ fn seed_products() -> Vec<Value> {
         ("SP-TUI-004", "Túi xách da", 0.65, 0.0040),
         ("SP-NON-005", "Nón lưỡi trai", 0.15, 0.0008),
         ("SP-VOT-006", "Vớ cotton (đôi)", 0.05, 0.0002),
-        ("SP- AO-007", "Áo khoác gió", 0.40, 0.0018),
+        ("SP-AOK-007", "Áo khoác gió", 0.40, 0.0018),
         ("SP-KHA-008", "Khăn choàng", 0.20, 0.0010),
         ("SP-DON-009", "Đồng hồ đeo tay", 0.12, 0.0003),
         ("SP-VI-010", "Ví da nam", 0.18, 0.0006),
@@ -276,6 +305,18 @@ fn seed_products() -> Vec<Value> {
 
 fn seed_inventory() -> Vec<Value> {
     let quantities = [420, 180, 60, 0, 950, 15, 300, 720, 40, 8];
+    let skus = [
+        "SP-ARO-001",
+        "SP-QUA-002",
+        "SP-GIA-003",
+        "SP-TUI-004",
+        "SP-NON-005",
+        "SP-VOT-006",
+        "SP-AOK-007",
+        "SP-KHA-008",
+        "SP-DON-009",
+        "SP-VI-010",
+    ];
 
     quantities
         .iter()
@@ -284,6 +325,7 @@ fn seed_inventory() -> Vec<Value> {
             json!({
                 "id": format!("inventory-{}", index + 1),
                 "productId": format!("product-{}", index + 1),
+                "productSku": skus[index],
                 "warehouseId": format!("warehouse-{}", (index % 3) + 1),
                 "binId": format!("bin-{}-{}", (index % 3) + 1, index + 1),
                 "batchNumber": format!("LOT-2026{:02}", index + 1),
@@ -296,6 +338,97 @@ fn seed_inventory() -> Vec<Value> {
                 "version": 1,
                 "createdAt": day(index % 5),
                 "updatedAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+fn seed_cycle_counts() -> Vec<Value> {
+    let statuses = ["PENDING", "IN_PROGRESS", "COMPLETED"];
+    (0..4)
+        .map(|index| {
+            json!({
+                "id": format!("cycle-count-{}", index + 1),
+                "warehouseId": format!("warehouse-{}", (index % 3) + 1),
+                "status": statuses[index % statuses.len()],
+                "scheduledAt": day(index),
+                "countedItems": if statuses[index % statuses.len()] == "COMPLETED" { 120 } else { 0 },
+                "varianceItems": if index == 2 { 3 } else { 0 },
+                "createdAt": day(index),
+                "updatedAt": day(index),
+            })
+        })
+        .collect()
+}
+
+fn seed_adjustments() -> Vec<Value> {
+    let reasons = ["DAMAGED", "LOST", "FOUND", "MISCOUNT"];
+    let changes = [-6, -2, 4, -1, -10, 2, -3];
+    changes
+        .iter()
+        .enumerate()
+        .map(|(index, change)| {
+            json!({
+                "id": format!("adjustment-{}", index + 1),
+                "productSku": format!("SP-{:03}", index + 1),
+                "warehouseId": format!("warehouse-{}", (index % 3) + 1),
+                "quantityChange": change,
+                "reasonCode": reasons[index % reasons.len()],
+                "note": "Kiểm kê định kỳ ca sáng.",
+                "createdAt": day(index),
+            })
+        })
+        .collect()
+}
+
+fn seed_pack_logs() -> Vec<Value> {
+    (0..6)
+        .map(|index| {
+            json!({
+                "id": format!("pack-log-{}", index + 1),
+                "orderId": format!("order-{}", index + 1),
+                "warehouseId": format!("warehouse-{}", (index % 3) + 1),
+                "deviceId": format!("SCALE-{:02}", index + 1),
+                "weightGrams": 1250 + index * 180,
+                "createdAt": day(index),
+            })
+        })
+        .collect()
+}
+
+fn seed_equipment_logs() -> Vec<Value> {
+    let codes = ["Xe đẩy tay", "Máy quét mã", "Cân điện tử", "Xe nâng"];
+    (0..5)
+        .map(|index| {
+            json!({
+                "id": format!("equipment-log-{}", index + 1),
+                "equipmentCode": format!("{}-{:02}", codes[index % codes.len()], index + 1),
+                "staffId": format!("user-{}", (index % 4) + 3),
+                "warehouseId": format!("warehouse-{}", (index % 3) + 1),
+                "checkedOutAt": day(index),
+                "returnedAt": if index % 3 == 2 { day(index) } else { String::new() },
+                "status": if index % 3 == 2 { "RETURNED" } else { "CHECKED_OUT" },
+            })
+        })
+        .collect()
+}
+
+fn seed_api_keys() -> Vec<Value> {
+    let rows = [
+        ("ERP nội bộ", "slg_live_erp_", true),
+        ("Đối tác vận chuyển", "slg_live_carrier_", true),
+        ("Báo cáo BI", "slg_live_bi_", false),
+    ];
+    rows.iter()
+        .enumerate()
+        .map(|(index, (name, prefix, active))| {
+            json!({
+                "id": format!("api-key-{}", index + 1),
+                "name": name,
+                "prefix": format!("{}{:04}", prefix, 1200 + index),
+                "isActive": active,
+                "createdAt": day(index),
+                "revokedAt": if *active { String::new() } else { day(index + 1) },
             })
         })
         .collect()
@@ -353,22 +486,25 @@ fn seed_vehicles() -> Vec<Value> {
 
 fn seed_drivers() -> Vec<Value> {
     let rows = [
-        ("Nguyễn Văn Hùng", "0911223344", "C", "AVAILABLE"),
-        ("Trần Đức Long", "0922334455", "C", "ON_TRIP"),
-        ("Lê Quốc Khánh", "0933445566", "B2", "AVAILABLE"),
-        ("Phạm Anh Dũng", "0944556677", "C", "OFFLINE"),
+        ("Nguyễn Văn Hùng", "0911223344", "C", "AVAILABLE", "51C-123.45"),
+        ("Trần Đức Long", "0922334455", "C", "ON_TRIP", "51C-678.90"),
+        ("Lê Quốc Khánh", "0933445566", "B2", "AVAILABLE", ""),
+        ("Phạm Anh Dũng", "0944556677", "C", "OFF_DUTY", ""),
     ];
 
     rows.iter()
         .enumerate()
-        .map(|(index, (name, phone, license_class, status))| {
+        .map(|(index, (name, phone, license_class, status, vehicle))| {
             json!({
                 "id": format!("driver-{}", index + 1),
                 "userId": format!("user-{}", index + 1),
+                "name": name,
                 "fullName": name,
                 "phone": phone,
                 "licenseClass": license_class,
+                "licenseNumber": format!("{}-{:06}", license_class, 100200 + index),
                 "licenseExpiry": "2028-06-30T00:00:00.000Z",
+                "vehicleAssigned": vehicle,
                 "status": status,
                 "createdAt": day(index % 5),
                 "updatedAt": day(index % 5),
@@ -524,6 +660,12 @@ fn seed_sos() -> Vec<Value> {
 }
 
 fn seed_expenses() -> Vec<Value> {
+    let driver_names = [
+        "Nguyễn Văn Hùng",
+        "Trần Đức Long",
+        "Lê Quốc Khánh",
+        "Phạm Anh Dũng",
+    ];
     let rows = [
         ("FUEL", 850_000, "Đổ dầu tại Petrolimex"),
         ("TOLL", 240_000, "Phí cầu đường cao tốc"),
@@ -541,9 +683,11 @@ fn seed_expenses() -> Vec<Value> {
                 "category": category,
                 "amount": amount,
                 "note": note,
-                "status": "APPROVED",
+                "status": if index % 4 == 3 { "PENDING" } else { "APPROVED" },
                 "driverId": format!("driver-{}", (index % 4) + 1),
+                "driverName": driver_names[index % driver_names.len()],
                 "tripId": format!("trip-{}", (index % 4) + 1),
+                "tripCode": format!("TRP-{:04}", 1200 + (index % 4)),
                 "createdAt": day(index % 5),
                 "updatedAt": day(index % 5),
             })
@@ -593,21 +737,30 @@ fn seed_waves() -> Vec<Value> {
 
 fn seed_geofences() -> Vec<Value> {
     let rows = [
-        ("Vùng kho Tân Bình", 10.801, 106.652, 800.0),
-        ("Vùng giao Quận 1", 10.776, 106.700, 1200.0),
-        ("Vùng giao Quận 7", 10.734, 106.721, 1500.0),
+        ("Vùng kho Tân Bình", "WAREHOUSE"),
+        ("Vùng giao Quận 1", "DELIVERY"),
+        ("Vùng giao Quận 7", "DELIVERY"),
+        ("Vùng cấm tải trọng", "RESTRICTED"),
     ];
 
     rows.iter()
         .enumerate()
-        .map(|(index, (name, lat, lng, radius))| {
+        .map(|(index, (name, zone_type))| {
             json!({
                 "id": format!("geofence-{}", index + 1),
                 "name": name,
-                "lat": lat,
-                "lng": lng,
-                "radiusMeters": radius,
-                "status": "ACTIVE",
+                "zoneType": zone_type,
+                "isActive": index != 3,
+                "polygon": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [106.652 + index as f64 * 0.01, 10.801],
+                        [106.662 + index as f64 * 0.01, 10.801],
+                        [106.662 + index as f64 * 0.01, 10.811],
+                        [106.652 + index as f64 * 0.01, 10.811],
+                        [106.652 + index as f64 * 0.01, 10.801]
+                    ]]
+                },
                 "createdAt": day(index % 5),
                 "updatedAt": day(index % 5),
             })
@@ -631,6 +784,131 @@ fn seed_clients() -> Vec<Value> {
                 "email": email,
                 "creditLimit": credit,
                 "status": "ACTIVE",
+                "createdAt": day(index % 5),
+                "updatedAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+fn seed_tenants() -> Vec<Value> {
+    let rows = [
+        ("SmartLogi Demo", "demo_logistics_vn", "ACTIVE", "Gói Vận hành"),
+        ("An Phát Logistics", "an_phat", "ACTIVE", "Gói Cơ bản"),
+        ("SunMart Retail", "sunmart", "PENDING", "Gói Vận hành"),
+        ("Minh Anh Shop", "minh_anh", "SUSPENDED", "Gói Cơ bản"),
+    ];
+
+    rows.iter()
+        .enumerate()
+        .map(|(index, (name, slug, status, plan))| {
+            json!({
+                "id": format!("tenant-{}", index + 1),
+                "name": name,
+                "slug": slug,
+                "dbSchemaName": slug,
+                "planName": plan,
+                "maxUsers": 10 + index * 5,
+                "maxWarehouses": 3 + index,
+                "maxVehicles": 10 + index * 4,
+                "status": status,
+                "createdAt": day(index % 5),
+                "updatedAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+fn seed_ai_models() -> Vec<Value> {
+    let rows = [
+        ("Dự báo nhu cầu", "demand-v1", "DEMAND", 0.87, true),
+        ("Dự báo nhu cầu", "demand-v0", "DEMAND", 0.79, false),
+        ("Tối ưu tuyến", "routing-v1", "ROUTING", 0.91, true),
+    ];
+
+    rows.iter()
+        .enumerate()
+        .map(|(index, (name, version, kind, accuracy, current))| {
+            json!({
+                "id": format!("model-{}", index + 1),
+                "name": name,
+                "version": version,
+                "type": kind,
+                "accuracy": accuracy,
+                "modelPath": format!("models/{version}.bin"),
+                "isCurrent": current,
+                "trainedAt": day(index % 5),
+                "metadata": "{}",
+                "createdAt": day(index % 5),
+                "updatedAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+fn seed_ai_feedbacks() -> Vec<Value> {
+    let rows = [
+        ("demand-v1", "PRODUCT", "120", "150", false),
+        ("routing-v1", "TRIP", "60 km", "72 km", true),
+        ("demand-v1", "PRODUCT", "80", "75", true),
+    ];
+
+    rows.iter()
+        .enumerate()
+        .map(|(index, (model, resource_type, prediction, corrected, used))| {
+            json!({
+                "id": format!("feedback-{}", index + 1),
+                "modelId": model,
+                "resourceType": resource_type,
+                "resourceId": format!("{resource_type}-{}", index + 1),
+                "aiPrediction": prediction,
+                "humanCorrected": corrected,
+                "confidence": 0.9,
+                "isUsedForTrain": used,
+                "createdAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+fn seed_client_webhooks() -> Vec<Value> {
+    let rows = [
+        ("https://hooks.anphat.vn/smartlogi", vec!["order.created", "order.status_changed"], true),
+        ("https://sunmart.vn/api/webhooks/logistics", vec!["order.status_changed"], false),
+    ];
+
+    rows.iter()
+        .enumerate()
+        .map(|(index, (url, events, active))| {
+            json!({
+                "id": format!("webhook-{}", index + 1),
+                "url": url,
+                "events": events,
+                "isActive": active,
+                "createdAt": day(index % 5),
+                "updatedAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+fn seed_return_reasons() -> Vec<Value> {
+    let rows = [
+        ("DAMAGED", "Hàng hư hỏng"),
+        ("WRONG_ITEM", "Giao sai sản phẩm"),
+        ("NOT_RECEIVED", "Khách không nhận"),
+        ("OTHER", "Lý do khác"),
+    ];
+
+    rows.iter()
+        .enumerate()
+        .map(|(index, (code, name))| {
+            json!({
+                "id": format!("reason-{}", index + 1),
+                "code": code,
+                "name": name,
+                "description": "",
+                "isActive": true,
                 "createdAt": day(index % 5),
                 "updatedAt": day(index % 5),
             })

@@ -49,18 +49,31 @@ nên không thể lệch với router thật.
 
 ### 2.2 Frontend
 
-| Portal | Trang | Đã port | Còn |
+| Portal | Trang | Có route Leptos | Còn route |
 |---|---:|---:|---:|
-| tenant (Next 15) | 53 | 3 (`/login`, `/orders`, `/dashboard`) | 50 |
-| customer | 13 | 0 | 13 |
-| pack-station | 6 | 0 | 6 |
-| admin | 23 | 0 | 23 |
-| **Tổng** | **95** | **3** | **92** |
+| tenant (Next 15) | 53 | 53 | 0 |
+| customer | 13 | 13 | 0 |
+| pack-station | 6 | 6 | 0 |
+| admin | 23 | 23 | 0 |
+| **Tổng** | **95** | **95** | **0** |
 
-- `crates/tenant` có shell + 3 trang; `customer`/`pack`/`admin` mới là scaffold rỗng.
-- `route_table()` của tenant lấy từ nav, **không phủ** 53 trang (thiếu route động + trang ngoài nav).
-- Chưa có lớp mock wasm: trang gọi API thật; AGENTS §3 yêu cầu mock là mặc định.
-- Cổng bố cục `scripts/layout-check.mjs` đã có, đang pass cho 3 trang hiện có.
+- 4 crate `tenant`/`customer`/`pack`/`admin` đều mount `AppRouter`; `route_table()` có test đếm
+  đúng số trang của từng portal.
+- Lớp mock wasm `shared::mock`: 26 collection seed tiếng Việt, lưu localStorage, `reset()`,
+  chế độ `data|empty|error`, định tuyến theo tiền tố `tenant/`, `admin/`, `client/`,
+  `logistics/`, `finance/`; route lạ báo lỗi kèm tên thay vì trả mảng rỗng.
+- Trang chi tiết có tham số: đơn theo mã, kho, tenant, chuyến/POD, nhật ký tài xế; tra cứu
+  công khai `/track/{code}`; quên/đặt lại mật khẩu cho cả 4 portal; Customer Portal có
+  dashboard, hồ sơ và tải đơn CSV (gửi từng dòng qua `POST /client/orders`).
+- **Chưa có action ghi ngoài đơn hàng tenant**: users/roles/branches/warehouses/products/
+  drivers/vehicles/clients/api-keys/webhooks mới đọc danh sách, chưa có form tạo/sửa/xoá.
+- **Pack Station** mới có hàng chờ và nhật ký; chưa port luồng quét mã, cân kiện, sửa kiện.
+- Trang `Info` (chưa có route hợp đồng hoặc chưa làm form): tenant `/`, `/demo`,
+  `/orders/forecast`, `/orders/rate-estimation`, `/inventory/locking`; admin `/`,
+  `/tenant`, `/admin/pricing`, `/admin/orders/new`, `/admin/orders/upload`,
+  `/admin/customer-support`, `/admin/driver-assistant`; customer `/`.
+- Cổng bố cục `scripts/layout-check.mjs` pass 4 bề rộng cho toàn bộ route mới kiểm; các bảng
+  chính đã kiểm thêm `empty` và `error`.
 
 ---
 
@@ -126,33 +139,33 @@ node --test ../../backend/core-api/test/*.cjs     # gồm parity 2 chiều
 
 ---
 
-## 5. Gói frontend (92 trang còn lại)
+## 5. Gói frontend (95 trang) — route-level
 
 | ID | Phạm vi | Trang | Làn | Phụ thuộc | Trạng thái |
 |---|---|---|---:|---|---|
-| **F0a** | Lớp mock wasm: 21 collection seed tiếng Việt, localStorage, `reset()`, bật lỗi/rỗng; `shared::api` tự dùng mock trừ khi build `NEXT_PUBLIC_DATA_SOURCE=api` | 0 | R3 | — | [x] |
-| **F0b** | Auth dùng chung + tenant `/forgot-password`, `/reset-password` | 2 | R3 | F0a | [ ] |
-| F1a | Tenant profile, notifications, settings, users, roles, branches | 6 | R3 | F0b | [ ] |
-| F1b | Tenant warehouses, warehouse detail, order detail, forecast, rate-estimation | 5 | R3 | F0b | [ ] |
-| F2 | Tenant inventory: tổng quan, adjustments, cycle-count, locking, putaway, stock-alerts | 6 | R3 | B9a | [ ] |
-| F3 | Tenant WMS: tổng quan, equipment, packing, products, tasks, waves | 6 | R3 | B9b | [ ] |
-| F4 | Tenant logistics core: control-tower, dispatch, optimize, reports, geofences, SOS, expenses | 7 | R3 | B10a | [ ] |
-| F5 | Tenant logistics ops: returns, trip POD, vehicles, fuel, maintenance | 5 | R3 | B11a | [ ] |
-| F6 | Tenant drivers: danh sách, ranking, trip-log, my-trips | 4 | R3 | B11a | [ ] |
-| F7 | Tenant finance: COD, reports | 2 | R3 | B12a | [ ] |
-| F8 | Tenant admin: AI insights, api-keys, audit-logs, billing, clients | 5 | R3 | B14a | [ ] |
-| F9 | Tenant root + demo | 2 | R3 | F1a | [ ] |
-| F10 | Customer auth + root: login, forgot, reset, `/` | 4 | R4 | F0b | [ ] |
-| F11a | Customer dashboard, orders, orders upload, profile | 4 | R4 | B13 | [ ] |
-| F11b | Customer inventory, invoices, returns, webhooks | 4 | R4 | B13 | [ ] |
-| F12 | Customer public tracking `/track/[code]` | 1 | R4 | B13 | [ ] |
-| F13 | Pack station: login, forgot, reset, `/`, `/pack`, `/pack/logs` | 6 | R4 | F0b | [ ] |
-| F14 | Admin auth + root: login, forgot, reset, `/login`, `/`, `/tenant` | 6 | R4 | F0b | [ ] |
-| F15 | Admin dashboard, orders, orders/new, orders/upload, shipments, pricing | 6 | R4 | B14a | [ ] |
-| F16 | Admin tenants, tenant detail, billing, customer-support, audit-logs | 5 | R4 | B14a | [ ] |
-| F17 | Admin control-tower, ai-insights, ai-models, driver-assistant, managerial-insights, profile | 6 | R4 | B14b | [ ] |
+| **F0a** | Lớp mock wasm: 26 collection seed tiếng Việt, localStorage, `reset()`, bật lỗi/rỗng; `shared::api` tự dùng mock trừ khi build `NEXT_PUBLIC_DATA_SOURCE=api` | 0 | R3 | — | [x] |
+| **F0b** | Auth dùng chung + tenant `/forgot-password`, `/reset-password` | 2 | R3 | F0a | [x] |
+| F1a | Tenant profile, notifications, settings, users, roles, branches | 6 | R3 | F0b | [x] |
+| F1b | Tenant warehouses, warehouse detail, order detail, forecast, rate-estimation | 5 | R3 | F0b | [x] |
+| F2 | Tenant inventory: tổng quan, adjustments, cycle-count, locking, putaway, stock-alerts | 6 | R3 | B9a | [x] |
+| F3 | Tenant WMS: tổng quan, equipment, packing, products, tasks, waves | 6 | R3 | B9b | [x] |
+| F4 | Tenant logistics core: control-tower, dispatch, optimize, reports, geofences, SOS, expenses | 7 | R3 | B10a | [x] |
+| F5 | Tenant logistics ops: returns, trip POD, vehicles, fuel, maintenance | 5 | R3 | B11a | [x] |
+| F6 | Tenant drivers: danh sách, ranking, trip-log, my-trips | 4 | R3 | B11a | [x] |
+| F7 | Tenant finance: COD, reports | 2 | R3 | B12a | [x] |
+| F8 | Tenant admin: AI insights, api-keys, audit-logs, billing, clients | 5 | R3 | B14a | [x] |
+| F9 | Tenant root + demo | 2 | R3 | F1a | [x] |
+| F10 | Customer auth + root: login, forgot, reset, `/` | 4 | R4 | F0b | [x] |
+| F11a | Customer dashboard, orders, orders upload, profile | 4 | R4 | B13 | [x] |
+| F11b | Customer inventory, invoices, returns, webhooks | 4 | R4 | B13 | [x] |
+| F12 | Customer public tracking `/track/[code]` | 1 | R4 | B13 | [x] |
+| F13 | Pack station: login, forgot, reset, `/`, `/pack`, `/pack/logs` | 6 | R4 | F0b | [x] |
+| F14 | Admin auth + root: login, forgot, reset, `/login`, `/`, `/tenant` | 6 | R4 | F0b | [x] |
+| F15 | Admin dashboard, orders, orders/new, orders/upload, shipments, pricing | 6 | R4 | B14a | [x] |
+| F16 | Admin tenants, tenant detail, billing, customer-support, audit-logs | 5 | R4 | B14a | [x] |
+| F17 | Admin control-tower, ai-insights, ai-models, driver-assistant, managerial-insights, profile | 6 | R4 | B14b | [x] |
 
-**Tổng: 92 trang / 21 gói.**
+**Tổng: 95 trang / 21 gói.** Tất cả route đã render; action ghi mới có ở đơn hàng tenant và tạo đơn Customer. Các form CRUD còn lại là việc tiếp theo, không chặn route parity.
 
 ### Cổng kiểm frontend (mỗi gói)
 
@@ -193,17 +206,17 @@ nếu quota cho phép. Không tính 01/01/2027.
 | Mốc | Nội dung | Gói | Ngày (1 gói/ngày) |
 |---|---|---|---|
 | M0 | Nền Rust + 3 trang + cổng bố cục | xong | 05/12/2026 |
-| M1 | Hợp đồng route + auth | B0–B2 | 09/12/2026 |
-| M2 | IAM tenant | B3–B4 | 11/12/2026 |
-| M3 | Orders + WMS master | B5–B8 | 18/12/2026 |
-| M4 | WMS ops + logistics | B9a–B10b | 23/12/2026 |
-| M5 | Fleet + finance/SOS | B11a–B12b | 30/12/2026 |
-| M6 | Customer + AI + admin API | B13–B15 | 06/01/2027 |
-| M7 | Mock + auth + tenant core | F0a–F1b | 08/01/2027 |
-| M8 | Tenant modules | F2–F9 | 15/01/2027 |
-| M9 | Customer + pack + admin | F10–F17 | 22/01/2027 |
-| M10 | Parity + load + canary | C1–C3 | 27/01/2027 |
-| M11 | Soak 7 ngày + báo cáo | C4 | **03/02/2027** |
+| M1 | Hợp đồng route + auth | B0–B2 | xong 06/12/2026 |
+| M2 | IAM tenant | B3–B4 | xong 06/12/2026 |
+| M3 | Orders + WMS master | B5–B8 | xong 06/12/2026 |
+| M4 | WMS ops + logistics | B9a–B10b | xong 06/12/2026 |
+| M5 | Fleet + finance/SOS | B11a–B12b | xong 06/12/2026 |
+| M6 | Customer + AI + admin API | B13–B15 | xong 06/12/2026 |
+| M7 | Mock + auth + tenant core | F0a–F1b | xong 06/12/2026 |
+| M8 | Tenant modules | F2–F9 | xong 06/12/2026 |
+| M9 | Customer + pack + admin | F10–F17 | xong 06/12/2026 |
+| M10 | Parity + load + canary | C1–C3 | **chặn ở C1 — cần DB staging** |
+| M11 | Soak 7 ngày + báo cáo | C4 | chưa bắt đầu |
 
 - **Mốc cam kết: 05/02/2027** (dự phòng 2 ngày).
 - **Đường nhanh: 22/01/2027** nếu ngày 2 gói và staging DB sẵn từ đầu.
@@ -233,17 +246,22 @@ nếu quota cho phép. Không tính 01/01/2027.
 | 06/12/2026 | Hoàn tất backend | `tenant_crm.rs` (clients, branches, AI models/feedback, ranking thật theo chuyến, routing greedy), `tenant_upload.rs` (CSV đơn hàng + đối soát, Stripe payment-intent REST, Stripe webhook verify HMAC + chống replay 5 phút), `google.rs` (verify ID token qua JWKS, kiểm aud/iss/exp/email_verified), Google login 4 portal + `/auth/refresh-token` cũ. **287/287 route có handler**. | 17 Node + 125 Rust |
 | 05/12/2026 | B11b+B12a | `tenant_finance.rs`: COD state machine PENDING→SUBMITTED→RECONCILED→APPROVED, chặn đổi trạng thái đã chốt; chi phí tài xế + quyết định (409 khi đã chốt); SOS ack/resolve đơn điệu; trả hàng vận tải; geofence dùng **polygon PostGIS** (phát hiện controller Nest dùng polygon, không phải lat/lng); GPS batch bỏ điểm mồ côi; delivery complete có optimistic lock + chặn thu COD vượt số phải thu; tra công khai che tên/địa chỉ, không lộ COD/SĐT | 72 test Rust |
 | 05/12/2026 | B10a+B10b+B11a | `support.rs` helper dùng chung (tx, meta, ISO); trips: state machine PLANNED→DISPATCHED→IN_PROGRESS→COMPLETED, dispatch kiểm tài xế AVAILABLE/bằng lái/không trùng chuyến và xe AVAILABLE, complete/cancel giải phóng tài xế+xe; shipments/reports/unassigned; driver-app; vehicles CRUD (bỏ status "ACTIVE" sai, dùng AVAILABLE), fuel/maintenance ghi driver_expenses; drivers CRUD | 68 test Rust |
-| 05/12/2026 | F0a | `shared/src/mock/{mod,seed,router}.rs`: 21 collection seed, query/lọc/phân trang thuần hàm, dispatch trả đúng envelope Nest, route lạ báo lỗi kèm tên (không trả rỗng); `api.rs` mặc định dùng mock | 41 test shared |
+| 05/12/2026 | F0a | `shared/src/mock/{mod,seed,router}.rs`: 26 collection seed, query/lọc/phân trang thuần hàm, dispatch trả đúng envelope Nest, route lạ báo lỗi kèm tên (không trả rỗng); `api.rs` mặc định dùng mock | 41 test shared |
 | 05/12/2026 | B9a+B9b | 26 route WMS ops: adjust/receive/transfer/summary/ledger/adjustments/putaway/cycle-counts; equipment/pack-log/shift; tasks; waves generate (greedy FIFO/LIFO/FEFO); products JSON import | 81 test Rust |
 | 05/12/2026 | B5 | Đơn hàng: list/detail/tạo/sửa/huỷ, state machine 9 trạng thái không lùi, ghi tracking event mỗi lần đổi, outbox cùng transaction ghi `public.outbox_events`, assign-trip, partial, reschedule, live từ GPS log thật, SLA trả null khi thiếu dữ liệu; trả hàng: tạo/duyệt (kiểm trần số lượng)/từ chối/hẹn lấy/kiểm/hoàn tiền (kiểm trần tiền)/reasons | xem `git log` |
 | 05/12/2026 | B4 | Settings JSON merge có kiểm kiểu, feature flag CRUD + bulk upsert + check, audit log lọc theo tenant, dashboard 16 field, báo cáo summary/on-time/costs/fleet, billing plan/invoices/ghi thanh toán; `payment-intent` (Stripe) vẫn 501 | xem `git log` |
 | 05/12/2026 | B3 / B7 / B8 | `crud.rs` sinh list/detail/create/update/delete từ whitelist cột; tenant users/roles/branches; products/warehouses/zones/racks/bins/inventory; 0 route khai sai hợp đồng (test chặn); 17 Node + 62 Rust pass | xem `git log` |
 | 05/12/2026 | B2a | Login client (portal customer) + super admin (`system_admins`), refresh platform scope riêng, reset/change password admin, profile; chặn leo thang đặc quyền khi refresh token tenant dùng vào route admin; 17 Node + 46 Rust pass | xem `git log` |
 
+| 06/12/2026 | F0a–F17 | 95/95 route có view Leptos (53 tenant · 13 customer · 6 pack · 23 admin). Mock 26 collection + router theo tiền tố; trang chi tiết đơn/kho/tenant/chuyến; tra cứu công khai; quên/đặt lại mật khẩu 4 portal; Customer dashboard/hồ sơ/tải CSV; Pack Station sửa endpoint `PICKING`; layout-check pass 4 bề rộng + empty/error cho bảng chính; clippy `-D warnings` + 84 test frontend pass | xem `git log` |
+
 ### Việc làm ngay sau tài liệu này
 
-1. **B0** — dựng lại khung 287 route đúng method/path, xoá 87 path thừa, test parity 2 chiều.
-2. **B1** — auth thật (bcrypt + JWT) để FE có phiên.
-3. **F0a/F0b** — mock wasm + auth pages, rồi mở hàng loạt trang.
+1. **C1** — cần DB staging. Chưa có DB thì chưa chạy được parity/tenant-isolation thật.
+2. **CRUD tầng ghi** — users, roles, branches, warehouses, products, drivers, vehicles, clients,
+   api-keys, webhooks; hiện mới có danh sách và action đơn hàng tenant.
+3. **Pack Station** — port luồng quét/cân/sửa kiện; hiện mới có hàng chờ và nhật ký.
+4. **Dark mode** — chưa chốt; hiện chỉ có light.
+5. **Excel** — backend từ chối file Excel, chỉ nhận CSV; cần quyết định có thêm crate đọc Excel không.
 
 Chỉ khi **C4** xong mới gửi báo cáo "đã chuyển hết".

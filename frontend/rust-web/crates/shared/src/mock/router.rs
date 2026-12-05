@@ -47,17 +47,54 @@ fn collection_for(route: &str) -> Option<&'static str> {
         "trips" => "trips",
         "vehicles" => "vehicles",
         "drivers" => "drivers",
-        "return-requests" | "return-reasons" => "returns",
+        "return-requests" => "returns",
         "notifications" => "notifications",
         "invoices" => "invoices",
         "feature-flags" => "feature_flags",
         "audit-logs" => "audit_logs",
-        "sos" | "logistics" => "sos",
-        "expenses" | "finance" => "expenses",
+        "sos" => "sos",
+        "expenses" => "expenses",
         "tasks" => "tasks",
         "waves" => "waves",
         "geofences" => "geofences",
-        "clients" | "admin" => "clients",
+        "clients" => "clients",
+        "client" => {
+            let rest = route.strip_prefix("client/").unwrap_or_default();
+            match rest.split('/').next().unwrap_or_default() {
+                "orders" => "orders",
+                "inventory" => "inventory",
+                "invoices" => "invoices",
+                "returns" => "returns",
+                "webhooks" => "client_webhooks",
+                _ => return None,
+            }
+        }
+        "admin" => {
+            let rest = route.strip_prefix("admin/").unwrap_or_default();
+            match rest.split('/').next().unwrap_or_default() {
+                "tenants" => "tenants",
+                "audit-logs" => "audit_logs",
+                "orders" => "orders",
+                "ai-models" => "ai_models",
+                "ai-insights" => "ai_feedbacks",
+                "shipments" | "control-tower" => "trips",
+                _ => return None,
+            }
+        }
+        "ai" => "ai_models",
+        "return-reasons" => "return_reasons",
+        "logistics" => {
+            let rest = route.strip_prefix("logistics/").unwrap_or_default();
+            match rest.split('/').next().unwrap_or_default() {
+                "sos" => "sos",
+                "returns" => "returns",
+                "finance" => "expenses",
+                "ai" => "ai_feedbacks",
+                _ => return None,
+            }
+        }
+        "finance" => "expenses",
+        "track" | "public" => "orders",
         _ => return None,
     })
 }
@@ -103,12 +140,24 @@ pub fn dispatch(
         "costs",
         "on-time",
     ];
+    // `/tenant/<resource>/<id>` có thêm một segment tiền tố so với
+    // `/orders/<id>`. Trước đây lấy segment[1] nên `/tenant/roles` bị hiểu là
+    // id "roles" và trả NotFound.
     let segments: Vec<&str> = route.trim_start_matches('/').split('/').collect();
+    // Các tiền tố nghiệp vụ (`tenant/...`, `admin/...`, `client/...`,
+    // `logistics/...`, `finance/...`) có thêm một segment trước resource.
+    let id_index = if matches!(
+        segments.first(),
+        Some(&"tenant") | Some(&"admin") | Some(&"client") | Some(&"logistics") | Some(&"finance")
+    ) {
+        2
+    } else {
+        1
+    };
     let id = segments
-        .iter()
-        .skip(1)
-        .find(|segment| !segment.is_empty())
+        .get(id_index)
         .copied()
+        .filter(|segment| !segment.is_empty())
         .filter(|segment| !RESERVED.contains(segment));
 
     match method {
@@ -241,7 +290,10 @@ fn special_route(
         ("GET", "/tenant/auth/profile") | ("PATCH", "/tenant/auth/profile") => {
             Some(Ok(profile(store, body)))
         }
-        ("POST", "/tenant/auth/forgot-password") | ("POST", "/tenant/auth/reset-password") => {
+        ("POST", route)
+            if route.ends_with("/auth/forgot-password")
+                || route.ends_with("/auth/reset-password") =>
+        {
             Some(Ok(json!({
                 "ok": true,
                 "message": "If this email exists, a reset link has been sent.",
@@ -253,8 +305,42 @@ fn special_route(
                 { "slug": "demo_logistics_vn", "name": "SmartLogi Demo" },
             ],
         }))),
+        ("GET", route) if route.starts_with("/orders/track/") => {
+            let code = route.trim_start_matches("/orders/track/");
+            Some(order_detail(store, code, false))
+        }
+        ("GET", route)
+            if route.starts_with("/public/track/") || route.starts_with("/track/") =>
+        {
+            let code = route
+                .trim_start_matches("/public/track/")
+                .trim_start_matches("/track/");
+            Some(order_detail(store, code, true))
+        }
+        ("POST", "/client/orders") => Some(create_client_order(store, body)),
         ("GET", "/orders") => Some(Ok(orders_list(store, params, empty))),
         ("GET", "/inventory/summary") => Some(Ok(inventory_summary(store, empty))),
+        ("GET", "/inventory/cycle-counts") => Some(Ok(collection(store, "cycle_counts", empty))),
+        ("GET", "/inventory/adjustments") => Some(Ok(collection(store, "adjustments", empty))),
+        ("GET", "/inventory/ops/pack-log") => Some(Ok(collection(store, "pack_logs", empty))),
+        ("GET", "/inventory/ops/equipment/logs") => {
+            Some(Ok(collection(store, "equipment_logs", empty)))
+        }
+        ("GET", "/api-keys") => Some(Ok(collection(store, "api_keys", empty))),
+        ("GET", "/logistics/dispatch/unassigned-orders") => {
+            let rows = store
+                .collection("orders")
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.get("status").and_then(Value::as_str),
+                        Some("NEW") | Some("UNASSIGNED")
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            Some(Ok(Value::Array(if empty { Vec::new() } else { rows })))
+        }
         ("POST", "/inventory/adjust") => Some(adjust(store, body)),
         ("POST", "/inventory/receive") => Some(receive(store, body)),
         ("POST", "/inventory/transfer") => Some(transfer(store, body)),
@@ -310,6 +396,75 @@ fn special_route(
         | ("POST", "/return-requests/{id}/approve")
         | ("POST", "/return-requests/{id}/reject") => None,
         ("GET", "/vehicles/fleet") => Some(Ok(fleet_utilization(store))),
+        ("GET", "/admin/dashboard/stats") => Some(Ok(admin_stats(store))),
+        ("GET", "/admin/dashboard/logistics") => Some(Ok(admin_logistics(store))),
+        ("GET", "/admin/billing") => Some(Ok(admin_billing(store))),
+        ("GET", "/admin/auth/profile") | ("GET", "/client/auth/profile") => {
+            Some(Ok(profile(store, None)))
+        }
+        ("GET", "/logistics/reports/trips") => Some(Ok(trip_report(store))),
+        ("GET", "/logistics/reports/fleet") => Some(Ok(json!({ "data": store.collection("vehicles") }))),
+        ("GET", "/tenant/reports/summary") => Some(Ok(report_summary(store))),
+        ("GET", "/tenant/reports/costs") => Some(Ok(report_costs(store))),
+        ("GET", "/tenant/reports/fleet")
+        | ("GET", "/tenant/reports/on-time") => Some(Ok(json!({ "data": store.collection("trips") }))),
+        ("GET", "/logistics/shipments") => Some(Ok(json!({
+            "data": store.collection("trips").iter().map(|trip| {
+                let status = trip.get("status").and_then(Value::as_str).unwrap_or_default();
+                let progress = if status == "COMPLETED" { 100 }
+                    else if matches!(status, "IN_TRANSIT" | "STARTED" | "IN_PROGRESS" | "DISPATCHED") { 60 }
+                    else { 20 };
+                json!({
+                    "id": trip.get("id"),
+                    "trackingNumber": trip.get("tripCode"),
+                    "driver": trip.get("driverId").and_then(Value::as_str).unwrap_or("Unassigned"),
+                    "vehicle": trip.get("vehicleId").and_then(Value::as_str).unwrap_or("—"),
+                    "origin": "Kho trung tâm",
+                    "destination": "Theo tuyến",
+                    "status": status,
+                    "progress": progress,
+                    "eta": trip.get("departureTime"),
+                })
+            }).collect::<Vec<_>>(),
+        }))),
+        ("GET", "/logistics/sos") | ("GET", "/logistics/finance/sos") => {
+            Some(Ok(json!({ "data": store.collection("sos") })))
+        }
+        ("GET", "/logistics/returns") => Some(Ok(json!({ "data": store.collection("returns") }))),
+        ("GET", "/logistics/finance/expenses") => Some(Ok(Value::Array(
+            store
+                .collection("expenses")
+                .iter()
+                .filter(|row| {
+                    params.category.is_empty()
+                        || row.get("category").and_then(Value::as_str)
+                            == Some(params.category.as_str())
+                })
+                .cloned()
+                .collect(),
+        ))),
+        ("GET", "/logistics/drivers/ranking") => Some(Ok(driver_ranking(store))),
+        ("GET", route) if route.starts_with("/logistics/drivers/") && route.ends_with("/trip-log") => {
+            let id = route
+                .trim_start_matches("/logistics/drivers/")
+                .trim_end_matches("/trip-log");
+            Some(Ok(Value::Array(driver_trip_log(store, id))))
+        }
+        ("GET", "/logistics/finance/remittances") | ("GET", "/finance/cod") => {
+            Some(Ok(json!({ "data": store.collection("invoices") })))
+        }
+        ("GET", "/logistics/ai/feedbacks") => Some(Ok(Value::Array(
+            store.collection("ai_feedbacks").to_vec(),
+        ))),
+        ("GET", "/ai/models") | ("GET", "/logistics/ai/models") => Some(Ok(Value::Array(
+            store.collection("ai_models").to_vec(),
+        ))),
+        ("GET", "/tenant/audit-logs") | ("GET", "/admin/audit-logs") => {
+            Some(Ok(json!({ "data": store.collection("audit_logs") })))
+        }
+        ("GET", "/return-reasons") => Some(Ok(Value::Array(
+            store.collection("return_reasons").to_vec(),
+        ))),
         _ => None,
     }
 }
@@ -433,6 +588,297 @@ fn dashboard(store: &Store, empty: bool) -> Value {
         "activeVehicles": in_use,
         "delayedTrips": 0,
         "avgOptimization": "—",
+    })
+}
+
+/// Chi tiết đơn theo mã vận tôn trọng dữ liệu seed: dòng hàng ghép từ
+/// `order_items` + `products`, sự kiện suy ra từ trạng thái hiện tại.
+fn order_detail(
+    store: &Store,
+    code: &str,
+    public: bool,
+) -> Result<Value, crate::api::ApiError> {
+    let order = store
+        .collection("orders")
+        .iter()
+        .find(|row| {
+            row.get("trackingCode").and_then(Value::as_str) == Some(code)
+                || row.get("id").and_then(Value::as_str) == Some(code)
+        })
+        .cloned()
+        .ok_or_else(|| {
+            crate::api::ApiError::NotFound(format!("Không tìm thấy đơn {code}."))
+        })?;
+
+    if public {
+        let recipient = order
+            .get("recipientName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let address = order
+            .get("recipientAddress")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let masked = recipient
+            .chars()
+            .enumerate()
+            .map(|(index, ch)| if index == 0 { ch } else { '*' })
+            .collect::<String>();
+        let destination = address
+            .split(',')
+            .map(str::trim)
+            .rfind(|part| !part.is_empty())
+            .unwrap_or("—");
+        return Ok(json!({
+            "trackingCode": order.get("trackingCode"),
+            "status": order.get("status"),
+            "recipientName": masked,
+            "destination": destination,
+            "estimatedDeliveryDate": order.get("estimatedDeliveryDate"),
+        }));
+    }
+
+    let order_id = order
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let items = store
+        .collection("order_items")
+        .iter()
+        .filter(|row| row.get("orderId").and_then(Value::as_str) == Some(order_id.as_str()))
+        .map(|row| {
+            let product = row
+                .get("productId")
+                .and_then(Value::as_str)
+                .and_then(|id| store.find("products", id))
+                .unwrap_or_else(|| json!({}));
+            json!({
+                "id": row.get("id"),
+                "quantity": row.get("quantity"),
+                "returnedQuantity": row.get("returnedQuantity"),
+                "product": {
+                    "sku": product.get("sku"),
+                    "name": product.get("name"),
+                    "weightKg": product.get("weightKg"),
+                    "volumeCbm": product.get("volumeCbm"),
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let status = order.get("status").and_then(Value::as_str).unwrap_or_default();
+    let mut value = order.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("items".to_string(), Value::Array(items));
+        object.insert("events".to_string(), Value::Array(events_for(status)));
+    }
+
+    Ok(value)
+}
+
+fn events_for(status: &str) -> Vec<Value> {
+    let flow = [
+        "NEW", "UNASSIGNED", "PENDING_PICKUP", "PICKING", "PACKED", "IN_TRANSIT",
+        "OUT_FOR_DELIVERY", "DELIVERED",
+    ];
+    let labels = [
+        "Đơn mới được tạo",
+        "Đã gán chuyến",
+        "Chờ lấy hàng",
+        "Đang soạn hàng",
+        "Đã đóng gói",
+        "Đang vận chuyển",
+        "Đang giao",
+        "Giao thành công",
+    ];
+    let stopped = match status {
+        "FAILED" => flow.len().saturating_sub(1),
+        "RETURN_REQUESTED" | "RETURNED" => flow.len(),
+        other => flow.iter().position(|item| *item == other).map_or(0, |i| i + 1),
+    };
+    let mut rows: Vec<Value> = flow
+        .iter()
+        .zip(labels.iter())
+        .take(stopped)
+        .enumerate()
+        .map(|(index, (state, label))| {
+            json!({
+                "id": format!("event-{index}"),
+                "status": state,
+                "description": label,
+                "timestamp": "2026-12-05T08:15:00.000Z",
+            })
+        })
+        .collect();
+
+    if status == "FAILED" {
+        rows.push(json!({
+            "id": "event-failed",
+            "status": "FAILED",
+            "description": "Giao thất bại",
+            "timestamp": "2026-12-05T08:15:00.000Z",
+        }));
+    }
+    rows.reverse();
+    rows
+}
+
+fn driver_ranking(store: &Store) -> Value {
+    Value::Array(
+        store
+            .collection("drivers")
+            .iter()
+            .map(|driver| {
+                let id = driver.get("id").and_then(Value::as_str).unwrap_or_default();
+                let trips = store
+                    .collection("trips")
+                    .iter()
+                    .filter(|trip| trip.get("driverId").and_then(Value::as_str) == Some(id))
+                    .collect::<Vec<_>>();
+                let distance: f64 = trips
+                    .iter()
+                    .filter_map(|trip| trip.get("actualDistanceKm").and_then(Value::as_f64))
+                    .sum();
+                let fuel: f64 = store
+                    .collection("expenses")
+                    .iter()
+                    .filter(|expense| {
+                        expense.get("driverId").and_then(Value::as_str) == Some(id)
+                            && expense.get("category").and_then(Value::as_str) == Some("FUEL")
+                    })
+                    .filter_map(|expense| expense.get("amount").and_then(Value::as_f64))
+                    .sum();
+                json!({
+                    "driverId": id,
+                    "driverName": driver.get("name"),
+                    "status": driver.get("status"),
+                    "phone": driver.get("phone"),
+                    "month": "2026-12",
+                    "trips": trips.len(),
+                    "orders": trips.len() * 4,
+                    "distanceKm": distance,
+                    "fuelCost": fuel,
+                    "onTimeRate": 92,
+                    "rating": 4.6,
+                    "incidents": 0,
+                    "complained": 0,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn driver_trip_log(store: &Store, driver_id: &str) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for trip in store.collection("trips").iter().filter(|trip| {
+        trip.get("driverId").and_then(Value::as_str) == Some(driver_id)
+    }) {
+        let trip_code = trip.get("tripCode").cloned().unwrap_or(Value::Null);
+        if let Some(at) = trip.get("departureTime").and_then(Value::as_str) {
+            if !at.is_empty() {
+                rows.push(json!({
+                    "id": format!("{}-check-in", trip.get("id").and_then(Value::as_str).unwrap_or_default()),
+                    "tripCode": trip_code,
+                    "kind": "CHECK_IN",
+                    "at": at,
+                    "note": "Xuất bến",
+                }));
+            }
+        }
+        if let Some(at) = trip.get("returnTime").and_then(Value::as_str) {
+            if !at.is_empty() {
+                rows.push(json!({
+                    "id": format!("{}-check-out", trip.get("id").and_then(Value::as_str).unwrap_or_default()),
+                    "tripCode": trip_code,
+                    "kind": "CHECK_OUT",
+                    "at": at,
+                    "note": "Về bến",
+                }));
+            }
+        }
+    }
+    for expense in store.collection("expenses").iter().filter(|expense| {
+        let same_driver =
+            expense.get("driverId").and_then(Value::as_str) == Some(driver_id);
+        let relevant = matches!(
+            expense.get("category").and_then(Value::as_str),
+            Some("FUEL") | Some("MAINTENANCE")
+        );
+        same_driver && relevant
+    }) {
+        rows.push(json!({
+            "id": expense.get("id"),
+            "tripCode": expense.get("tripCode"),
+            "kind": if expense.get("category").and_then(Value::as_str) == Some("FUEL") {
+                "REFUEL"
+            } else {
+                "MAINTENANCE"
+            },
+            "at": expense.get("createdAt"),
+            "note": expense.get("note"),
+        }));
+    }
+    rows
+}
+
+/// Tạo đơn từ Customer Portal: backend tự sinh mã vận đơn và gắn khách theo
+/// tài khoản, nên mock cũng không tin `trackingCode`/`clientId` từ body.
+fn create_client_order(
+    store: &mut Store,
+    body: Option<&Value>,
+) -> Result<Value, crate::api::ApiError> {
+    let payload = body
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| crate::api::ApiError::BadRequest("Body phải là JSON object.".to_string()))?;
+    let recipient_name = payload
+        .get("recipientName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let recipient_phone = payload
+        .get("recipientPhone")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let recipient_address = payload
+        .get("recipientAddress")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if recipient_name.is_empty() || recipient_phone.is_empty() || recipient_address.is_empty() {
+        return Err(crate::api::ApiError::BadRequest(
+            "Thiếu thông tin người nhận.".to_string(),
+        ));
+    }
+
+    let number = store.collection("orders").len() + 1;
+    let now = crate::mock::now_iso();
+    let row = json!({
+        "id": format!("order-client-{number}"),
+        "trackingCode": format!("SLG-20261206-{:06}", 900000 + number),
+        "clientId": "client-1",
+        "clientOrderRef": payload.get("clientOrderRef").cloned().unwrap_or(Value::Null),
+        "status": "NEW",
+        "recipientName": recipient_name,
+        "recipientPhone": recipient_phone,
+        "recipientAddress": recipient_address,
+        "codAmount": payload.get("codAmount").and_then(Value::as_f64).unwrap_or(0.0),
+        "shippingFee": payload.get("shippingFee").and_then(Value::as_f64).unwrap_or(0.0),
+        "notes": "",
+        "createdAt": now,
+        "updatedAt": now,
+    });
+    store.insert("orders", row.clone());
+    Ok(row)
+}
+
+fn collection(store: &Store, name: &str, empty: bool) -> Value {
+    Value::Array(if empty {
+        Vec::new()
+    } else {
+        store.collection(name).to_vec()
     })
 }
 
@@ -804,6 +1250,108 @@ fn assign_trip(store: &mut Store, body: Option<&Value>) -> Result<Value, crate::
     Ok(json!({ "ok": true, "assigned": assigned }))
 }
 
+fn admin_stats(store: &Store) -> Value {
+    let tenants = store.collection("tenants");
+    let orders = store.collection("orders");
+    json!({
+        "tenants": tenants.len(),
+        "activeTenants": tenants.iter().filter(|t| t.get("status").and_then(Value::as_str) == Some("ACTIVE")).count(),
+        "pendingTenants": tenants.iter().filter(|t| t.get("status").and_then(Value::as_str) == Some("PENDING")).count(),
+        "orders": orders.len(),
+        "deliveredOrders": orders.iter().filter(|o| o.get("status").and_then(Value::as_str) == Some("DELIVERED")).count(),
+        "failedOrders": orders.iter().filter(|o| o.get("status").and_then(Value::as_str) == Some("FAILED")).count(),
+        "vehicles": store.collection("vehicles").len(),
+        "activeVehicles": store.collection("vehicles").iter().filter(|v| v.get("status").and_then(Value::as_str) == Some("IN_USE")).count(),
+        "revenue": store.collection("invoices").iter()
+            .filter(|i| i.get("status").and_then(Value::as_str) == Some("PAID"))
+            .filter_map(|i| i.get("amount").and_then(Value::as_f64))
+            .sum::<f64>(),
+    })
+}
+
+fn admin_logistics(store: &Store) -> Value {
+    let by_tenant: Vec<Value> = store
+        .collection("tenants")
+        .iter()
+        .map(|tenant| {
+            json!({
+                "tenant": tenant.get("name"),
+                "orders": store.collection("orders").len(),
+            })
+        })
+        .collect();
+    json!({ "byTenant": by_tenant })
+}
+
+fn admin_billing(store: &Store) -> Value {
+    let invoices = store.collection("invoices");
+    json!({
+        "tenants": store.collection("tenants").len(),
+        "activeTenants": store.collection("tenants").iter()
+            .filter(|t| t.get("status").and_then(Value::as_str) == Some("ACTIVE")).count(),
+        "invoices": invoices.len(),
+        "unpaidInvoices": invoices.iter()
+            .filter(|i| !matches!(i.get("status").and_then(Value::as_str), Some("PAID") | Some("VOID")))
+            .count(),
+        "revenue": invoices.iter()
+            .filter(|i| i.get("status").and_then(Value::as_str) == Some("PAID"))
+            .filter_map(|i| i.get("amount").and_then(Value::as_f64))
+            .sum::<f64>(),
+    })
+}
+
+fn trip_report(store: &Store) -> Value {
+    let trips = store.collection("trips");
+    let total = trips.len();
+    let completed = trips
+        .iter()
+        .filter(|t| t.get("status").and_then(Value::as_str) == Some("COMPLETED"))
+        .count();
+    let distance: f64 = trips
+        .iter()
+        .filter_map(|t| t.get("actualDistanceKm").and_then(Value::as_f64))
+        .sum();
+    json!({
+        "total": total,
+        "completed": completed,
+        "completionRate": if total > 0 { (completed as f64 / total as f64 * 1000.0).round() / 10.0 } else { 0.0 },
+        "distanceKm": distance,
+    })
+}
+
+fn report_summary(store: &Store) -> Value {
+    let orders = store.collection("orders");
+    let delivered = orders
+        .iter()
+        .filter(|o| o.get("status").and_then(Value::as_str) == Some("DELIVERED"))
+        .count();
+    let revenue: f64 = orders
+        .iter()
+        .filter_map(|o| o.get("shippingFee").and_then(Value::as_f64))
+        .sum();
+    let cost: f64 = store
+        .collection("expenses")
+        .iter()
+        .filter_map(|e| e.get("amount").and_then(Value::as_f64))
+        .sum();
+    json!({
+        "period": "2026-12",
+        "orders": { "total": orders.len(), "delivered": delivered, "late": 0, "onTime": delivered },
+        "revenue": revenue,
+        "cost": cost,
+        "profit": revenue - cost,
+    })
+}
+
+fn report_costs(store: &Store) -> Value {
+    let total: f64 = store
+        .collection("expenses")
+        .iter()
+        .filter_map(|e| e.get("amount").and_then(Value::as_f64))
+        .sum();
+    json!({ "period": "2026-12", "total": total })
+}
+
 fn fleet_utilization(store: &Store) -> Value {
     let vehicles = store.collection("vehicles");
     let active = vehicles
@@ -1061,6 +1609,50 @@ mod tests {
         let value = dashboard(&store_value, false);
         let orders = store_value.collection("orders").len();
         assert_eq!(value["ordersToday"].as_u64().unwrap_or_default() as usize, orders);
+    }
+
+    #[test]
+    fn driver_trip_log_reads_seeded_expenses() {
+        let store = store();
+        let rows = driver_trip_log(&store, "driver-1");
+        assert!(!rows.is_empty(), "driver-1 phải có hoạt động từ seed");
+        assert!(rows.iter().any(|row| row["kind"] == "REFUEL"));
+    }
+
+    #[test]
+    fn dispatch_serves_driver_trip_log_and_ranking() {
+        let mut store = store();
+        let log = dispatch(
+            &mut store,
+            Portal::Tenant,
+            "GET",
+            "/logistics/drivers/driver-1/trip-log",
+            None,
+            &params(),
+            Mode::Data,
+        )
+        .expect("trip-log");
+        assert!(!log.as_array().map(Vec::is_empty).unwrap_or(true));
+
+        let ranking = dispatch(
+            &mut store,
+            Portal::Tenant,
+            "GET",
+            "/logistics/drivers/ranking",
+            None,
+            &params(),
+            Mode::Data,
+        )
+        .expect("ranking");
+        assert_eq!(ranking.as_array().map(Vec::len), Some(4));
+    }
+
+    #[test]
+    fn ranking_joins_driver_and_trip_data() {
+        let store = store();
+        let rows = driver_ranking(&store);
+        assert_eq!(rows.as_array().map(Vec::len), Some(4));
+        assert!(rows[0].get("driverName").and_then(Value::as_str).is_some());
     }
 
     #[test]

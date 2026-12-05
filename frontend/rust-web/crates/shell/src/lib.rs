@@ -4,7 +4,15 @@
 //! (`tasks/design-language.md` mục 3).
 
 pub mod layout;
+pub mod password;
+pub mod resource;
 pub mod nav;
 
-pub use layout::{link_active_class, AppShell, TopNav};
-pub use nav::{active_group, is_active, NavGroup, NavItem, TENANT_NAV};
+pub use layout::{link_active_class, AppShell, AppShellFor, TopNav};
+pub use password::{ForgotPassword, ResetPassword};
+pub use nav::{
+    active_group, is_active, NavGroup, NavItem, ADMIN_NAV, CUSTOMER_NAV, PACK_NAV, TENANT_NAV,
+};
+pub use resource::{
+    status_label, Cell, ColumnDef, DetailField, DetailKind, DetailPage, ResourcePage,
+};

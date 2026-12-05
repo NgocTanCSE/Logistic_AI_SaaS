@@ -249,7 +249,10 @@ try {
     const r = res.result?.result?.value;
     if (!r) { problems.push(`${width}px: không đọc được DOM`); continue; }
 
-    if (r.overlaps.length) problems.push(`${width}px: ${r.overlaps.length} cặp chồng chéo`);
+    if (r.overlaps.length) {
+      problems.push(`${width}px: ${r.overlaps.length} cặp chồng chéo`);
+      if (process.env.DEBUG_OVERLAP) console.error(`${width}px`, JSON.stringify(r.overlaps));
+    }
     if (r.tooWide.length) problems.push(`${width}px: ${r.tooWide.length} phần tử tràn`);
     if (r.leaked.length) problems.push(`${width}px: lộ source code: ${r.leaked[0]}`);
     if (r.scrollWidth > r.innerWidth) problems.push(`${width}px: scrollWidth ${r.scrollWidth} > ${r.innerWidth}`);

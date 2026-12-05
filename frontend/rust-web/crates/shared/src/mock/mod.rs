@@ -157,6 +157,7 @@ pub struct ListQuery {
     pub limit: usize,
     pub status: String,
     pub search: String,
+    pub category: String,
 }
 
 impl ListQuery {
@@ -177,6 +178,7 @@ impl ListQuery {
                 "page" => list.page = value.parse().unwrap_or(1).max(1),
                 "limit" => list.limit = value.parse().unwrap_or(20).clamp(1, 200),
                 "status" => list.status = value,
+                "category" => list.category = value,
                 "search" | "q" => list.search = value,
                 _ => {}
             }
@@ -353,6 +355,7 @@ mod tests {
             limit: 1,
             status: "NEW".to_string(),
             search: String::new(),
+            category: String::new(),
         };
 
         let (items, total) = query(&rows, &params);
@@ -370,6 +373,7 @@ mod tests {
             limit: 20,
             status: String::new(),
             search: "nguyễn".to_string(),
+            category: String::new(),
         };
 
         let (items, total) = query(&rows, &params);
@@ -387,6 +391,7 @@ mod tests {
             limit: 20,
             status: "NEW".to_string(),
             search: String::new(),
+            category: String::new(),
         };
 
         let (items, total) = query(&rows, &params);
@@ -452,6 +457,11 @@ mod tests {
             "warehouses",
             "products",
             "inventory",
+            "cycle_counts",
+            "adjustments",
+            "pack_logs",
+            "equipment_logs",
+            "api_keys",
             "trips",
             "vehicles",
             "drivers",

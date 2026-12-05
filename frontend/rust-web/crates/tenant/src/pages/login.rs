@@ -206,7 +206,10 @@ pub fn Login() -> impl IntoView {
                     </Button>
 
                     <p class="pt-1 text-[11px] text-ink-faint">
-                        "Quên mật khẩu? Liên hệ quản trị viên doanh nghiệp để đặt lại."
+                        "Quên mật khẩu? "
+                        <a href="/forgot-password" class="font-medium text-accent underline decoration-accent/30 underline-offset-2">
+                            "Đặt lại bằng email"
+                        </a>
                     </p>
                 </form>
             </div>

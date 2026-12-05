@@ -13,14 +13,18 @@ use leptos_router::hooks::use_location;
 
 use crate::nav::{active_group, is_active, NavGroup, TENANT_NAV};
 
-/// Nav ngang. `subtitle` là phụ đề portal dưới wordmark.
+/// Nav ngang. `subtitle` là phụ đề portal dưới wordmark; `nav` cho phép
+/// portal khác dùng cùng layout với menu riêng.
 #[component]
-pub fn TopNav(#[prop(into, default = String::from("Tenant"))] subtitle: String) -> impl IntoView {
+pub fn TopNav(
+    #[prop(into, default = String::from("Tenant"))] subtitle: String,
+    #[prop(default = TENANT_NAV)] nav: &'static [NavGroup],
+) -> impl IntoView {
     let location = use_location();
     let path = move || location.pathname.get();
 
     // Menu desktop: 7 nhóm cấp 1.
-    let desktop = TENANT_NAV
+    let desktop = nav
         .iter()
         .map(|group| {
             let group = *group;
@@ -30,7 +34,7 @@ pub fn TopNav(#[prop(into, default = String::from("Tenant"))] subtitle: String) 
         .collect_view();
 
     // Menu mobile: một panel dọc, mỗi nhóm là một khối có tiêu đề.
-    let mobile = TENANT_NAV
+    let mobile = nav
         .iter()
         .map(|group| {
             let group = *group;
@@ -201,9 +205,19 @@ fn UserBadge() -> impl IntoView {
 /// Khung trang: nav trên, nội dung canh giữa. Page KHÔNG tự thêm padding.
 #[component]
 pub fn AppShell(children: Children) -> impl IntoView {
+    view! { <AppShellFor nav=TENANT_NAV subtitle="Tenant">{children()}</AppShellFor> }
+}
+
+/// Như `AppShell` nhưng đổi menu + phụ đề — dùng cho customer/pack/admin.
+#[component]
+pub fn AppShellFor(
+    nav: &'static [NavGroup],
+    #[prop(into)] subtitle: String,
+    children: Children,
+) -> impl IntoView {
     view! {
         <div class="min-h-[100dvh] bg-canvas text-ink">
-            <TopNav />
+            <TopNav subtitle=subtitle nav=nav />
             <main class="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6">{children()}</main>
         </div>
     }

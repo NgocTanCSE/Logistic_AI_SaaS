@@ -1,7 +1,9 @@
+mod app;
+mod pages;
+
 use leptos::mount::mount_to_body;
 
 fn main() {
-    mount_to_body(|| {
-        leptos::prelude::view! { <main></main> }
-    });
+    console_error_panic_hook::set_once();
+    mount_to_body(app::AppRouter);
 }

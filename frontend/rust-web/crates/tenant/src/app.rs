@@ -1,33 +1,77 @@
 //! Bảng route: path → trang. Dùng `leptos_router` với `StaticSegment`/`ParamSegment`.
+//!
+//! Trang có luồng riêng (`login`, `orders`, `dashboard`) giữ component riêng.
+//! 50 trang còn lại render qua `GenericPage` với cấu hình trong `pages/specs.rs`,
+//! nên không lặp 4 trạng thái/phân trang ở từng file.
 
 use leptos::prelude::*;
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
 
-use shell::TENANT_NAV;
+use crate::pages::generic::GenericPage;
 
-/// Trang đã port. Trang chưa port render `NotPorted` với đường dẫn hiện tại.
-///
-/// `PORTED` và `route_table` là nguồn sự thật cho test độ phủ: thêm route vào
-/// router mà quên khai ở đây sẽ fail test.
 /// Tất cả path tenant portal cần có. Dùng để dựng route + test độ phủ.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn route_table() -> Vec<&'static str> {
-    let mut paths: Vec<&'static str> = vec!["/login", "/forgot-password", "/reset-password", "/"];
-    for group in TENANT_NAV {
-        paths.push(group.href);
-        for item in group.children {
-            paths.push(item.href);
-        }
-    }
+    let mut paths: Vec<&'static str> = vec![
+        "/",
+        "/login",
+        "/forgot-password",
+        "/reset-password",
+        "/dashboard",
+        "/orders",
+        "/orders/forecast",
+        "/orders/rate-estimation",
+        "/orders/:trackingCode",
+        "/inventory",
+        "/inventory/putaway",
+        "/inventory/stock-alerts",
+        "/inventory/locking",
+        "/inventory/cycle-count",
+        "/inventory/adjustments",
+        "/warehouses",
+        "/warehouses/:id",
+        "/wms",
+        "/wms/waves",
+        "/wms/tasks",
+        "/wms/packing",
+        "/wms/products",
+        "/wms/equipment",
+        "/logistics/control-tower",
+        "/logistics/optimize",
+        "/logistics/dispatch",
+        "/logistics/vehicles",
+        "/logistics/vehicles/:id/fuel",
+        "/logistics/vehicles/:id/maintenance",
+        "/logistics/geofences",
+        "/logistics/sos",
+        "/logistics/returns",
+        "/logistics/expenses",
+        "/logistics/reports",
+        "/logistics/trips/:id/pod",
+        "/drivers",
+        "/drivers/:id/ranking",
+        "/drivers/:id/trip-log",
+        "/drivers/my-trips",
+        "/finance/cod",
+        "/finance/reports",
+        "/admin/billing",
+        "/admin/clients",
+        "/admin/ai-insights",
+        "/admin/api-keys",
+        "/admin/audit-logs",
+        "/users",
+        "/roles",
+        "/branches",
+        "/settings",
+        "/profile",
+        "/notifications",
+        "/demo",
+    ];
     paths.sort_unstable();
     paths.dedup();
     paths
 }
-
-/// Các path đã có component thật.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const PORTED: &[&str] = &["/login", "/orders", "/dashboard"];
 
 /// Router gốc của portal tenant.
 #[component]
@@ -37,10 +81,69 @@ pub fn AppRouter() -> impl IntoView {
             <Routes fallback=|| view! { <NotFoundPage /> }>
                 // Trang đăng nhập đứng ngoài shell: không có nav khi chưa có phiên.
                 <Route path=path!("/login") view=LoginPage />
-                // Mọi trang sau đăng nhập đều nằm trong `AppShell` (nav ngang +
-                // container). Thiếu wrapper này thì nội dung tràn mép trái.
                 <Route path=path!("/orders") view=|| view! { <Chrome><OrdersPage /></Chrome> } />
                 <Route path=path!("/dashboard") view=|| view! { <Chrome><DashboardPage /></Chrome> } />
+
+                <Route path=path!("/") view=|| view! { <Chrome><GenericPage path="/"/></Chrome> } />
+                <Route path=path!("/forgot-password") view=TenantForgotPassword />
+                <Route path=path!("/reset-password") view=TenantResetPassword />
+                <Route path=path!("/demo") view=|| view! { <Chrome><GenericPage path="/demo"/></Chrome> } />
+
+                <Route path=path!("/orders/forecast") view=|| view! { <Chrome><GenericPage path="/orders/forecast"/></Chrome> } />
+                <Route path=path!("/orders/rate-estimation") view=|| view! { <Chrome><GenericPage path="/orders/rate-estimation"/></Chrome> } />
+                <Route path=path!("/orders/:tracking_code") view=|| view! { <Chrome><crate::pages::order_detail::OrderDetail /></Chrome> } />
+
+                <Route path=path!("/inventory") view=|| view! { <Chrome><GenericPage path="/inventory"/></Chrome> } />
+                <Route path=path!("/inventory/putaway") view=|| view! { <Chrome><GenericPage path="/inventory/putaway"/></Chrome> } />
+                <Route path=path!("/inventory/stock-alerts") view=|| view! { <Chrome><GenericPage path="/inventory/stock-alerts"/></Chrome> } />
+                <Route path=path!("/inventory/locking") view=|| view! { <Chrome><GenericPage path="/inventory/locking"/></Chrome> } />
+                <Route path=path!("/inventory/cycle-count") view=|| view! { <Chrome><GenericPage path="/inventory/cycle-count"/></Chrome> } />
+                <Route path=path!("/inventory/adjustments") view=|| view! { <Chrome><GenericPage path="/inventory/adjustments"/></Chrome> } />
+
+                <Route path=path!("/warehouses") view=|| view! { <Chrome><GenericPage path="/warehouses"/></Chrome> } />
+                <Route path=path!("/warehouses/:id") view=|| view! { <Chrome><crate::pages::details::WarehouseDetail /></Chrome> } />
+
+                <Route path=path!("/wms") view=|| view! { <Chrome><GenericPage path="/wms"/></Chrome> } />
+                <Route path=path!("/wms/waves") view=|| view! { <Chrome><GenericPage path="/wms/waves"/></Chrome> } />
+                <Route path=path!("/wms/tasks") view=|| view! { <Chrome><GenericPage path="/wms/tasks"/></Chrome> } />
+                <Route path=path!("/wms/packing") view=|| view! { <Chrome><GenericPage path="/wms/packing"/></Chrome> } />
+                <Route path=path!("/wms/products") view=|| view! { <Chrome><GenericPage path="/wms/products"/></Chrome> } />
+                <Route path=path!("/wms/equipment") view=|| view! { <Chrome><GenericPage path="/wms/equipment"/></Chrome> } />
+
+                <Route path=path!("/logistics/control-tower") view=|| view! { <Chrome><GenericPage path="/logistics/control-tower"/></Chrome> } />
+                <Route path=path!("/logistics/optimize") view=|| view! { <Chrome><GenericPage path="/logistics/optimize"/></Chrome> } />
+                <Route path=path!("/logistics/dispatch") view=|| view! { <Chrome><GenericPage path="/logistics/dispatch"/></Chrome> } />
+                <Route path=path!("/logistics/vehicles") view=|| view! { <Chrome><GenericPage path="/logistics/vehicles"/></Chrome> } />
+                <Route path=path!("/logistics/vehicles/:id/fuel") view=|| view! { <Chrome><crate::pages::details::VehicleFuel /></Chrome> } />
+                <Route path=path!("/logistics/vehicles/:id/maintenance") view=|| view! { <Chrome><crate::pages::details::VehicleMaintenance /></Chrome> } />
+                <Route path=path!("/logistics/geofences") view=|| view! { <Chrome><GenericPage path="/logistics/geofences"/></Chrome> } />
+                <Route path=path!("/logistics/sos") view=|| view! { <Chrome><GenericPage path="/logistics/sos"/></Chrome> } />
+                <Route path=path!("/logistics/returns") view=|| view! { <Chrome><GenericPage path="/logistics/returns"/></Chrome> } />
+                <Route path=path!("/logistics/expenses") view=|| view! { <Chrome><GenericPage path="/logistics/expenses"/></Chrome> } />
+                <Route path=path!("/logistics/reports") view=|| view! { <Chrome><GenericPage path="/logistics/reports"/></Chrome> } />
+                <Route path=path!("/logistics/trips/:id/pod") view=|| view! { <Chrome><crate::pages::details::TripPod /></Chrome> } />
+
+                <Route path=path!("/drivers") view=|| view! { <Chrome><GenericPage path="/drivers"/></Chrome> } />
+                <Route path=path!("/drivers/:id/ranking") view=|| view! { <Chrome><crate::pages::details::DriverRanking /></Chrome> } />
+                <Route path=path!("/drivers/:id/trip-log") view=|| view! { <Chrome><crate::pages::details::DriverTripLog /></Chrome> } />
+                <Route path=path!("/drivers/my-trips") view=|| view! { <Chrome><GenericPage path="/logistics/control-tower"/></Chrome> } />
+
+                <Route path=path!("/finance/cod") view=|| view! { <Chrome><GenericPage path="/finance/cod"/></Chrome> } />
+                <Route path=path!("/finance/reports") view=|| view! { <Chrome><GenericPage path="/finance/reports"/></Chrome> } />
+
+                <Route path=path!("/admin/billing") view=|| view! { <Chrome><GenericPage path="/admin/billing"/></Chrome> } />
+                <Route path=path!("/admin/clients") view=|| view! { <Chrome><GenericPage path="/admin/clients"/></Chrome> } />
+                <Route path=path!("/admin/ai-insights") view=|| view! { <Chrome><GenericPage path="/admin/ai-insights"/></Chrome> } />
+                <Route path=path!("/admin/api-keys") view=|| view! { <Chrome><GenericPage path="/admin/api-keys"/></Chrome> } />
+                <Route path=path!("/admin/audit-logs") view=|| view! { <Chrome><GenericPage path="/admin/audit-logs"/></Chrome> } />
+
+                <Route path=path!("/users") view=|| view! { <Chrome><GenericPage path="/users"/></Chrome> } />
+                <Route path=path!("/roles") view=|| view! { <Chrome><GenericPage path="/roles"/></Chrome> } />
+                <Route path=path!("/branches") view=|| view! { <Chrome><GenericPage path="/branches"/></Chrome> } />
+                <Route path=path!("/settings") view=|| view! { <Chrome><GenericPage path="/settings"/></Chrome> } />
+                <Route path=path!("/profile") view=|| view! { <Chrome><GenericPage path="/profile"/></Chrome> } />
+                <Route path=path!("/notifications") view=|| view! { <Chrome><GenericPage path="/notifications"/></Chrome> } />
+
                 <Route path=path!("/*any") view=|| view! { <Chrome><NotPortedPage /></Chrome> } />
             </Routes>
         </Router>
@@ -57,6 +160,32 @@ fn Chrome(children: Children) -> impl IntoView {
 #[component]
 fn LoginPage() -> impl IntoView {
     view! { <crate::pages::login::Login /> }
+}
+
+#[component]
+fn TenantForgotPassword() -> impl IntoView {
+    view! {
+        <shell::ForgotPassword
+            portal=shared::auth::Portal::Tenant
+            endpoint="/tenant/auth/forgot-password"
+            login_path="/login"
+            require_slug=true
+            standalone=true
+        />
+    }
+}
+
+#[component]
+fn TenantResetPassword() -> impl IntoView {
+    view! {
+        <shell::ResetPassword
+            portal=shared::auth::Portal::Tenant
+            endpoint="/tenant/auth/reset-password"
+            login_path="/login"
+            require_slug=true
+            standalone=true
+        />
+    }
 }
 
 #[component]
@@ -109,9 +238,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_table_covers_every_nav_target() {
+    fn every_nav_target_has_a_route() {
         let table = route_table();
-        for group in TENANT_NAV {
+        for group in shell::TENANT_NAV {
             assert!(table.contains(&group.href), "thiếu {}", group.href);
             for item in group.children {
                 assert!(table.contains(&item.href), "thiếu {}", item.href);
@@ -120,10 +249,30 @@ mod tests {
     }
 
     #[test]
-    fn ported_routes_exist_in_the_table() {
-        let table = route_table();
-        for path in PORTED {
-            assert!(table.contains(path), "{path} không nằm trong route_table");
+    fn every_route_has_a_spec_or_a_dedicated_page() {
+        let dedicated = [
+            "/login",
+            "/orders",
+            "/dashboard",
+            "/forgot-password",
+            "/reset-password",
+            "/orders/:trackingCode",
+            "/warehouses/:id",
+            "/drivers/:id/ranking",
+            "/drivers/:id/trip-log",
+            "/drivers/my-trips",
+            "/logistics/trips/:id/pod",
+            "/logistics/vehicles/:id/fuel",
+            "/logistics/vehicles/:id/maintenance",
+        ];
+        for path in route_table() {
+            if dedicated.contains(&path) {
+                continue;
+            }
+            assert!(
+                crate::pages::specs::spec_for(path).is_some(),
+                "route {path} chưa có spec"
+            );
         }
     }
 
@@ -133,7 +282,7 @@ mod tests {
         let mut sorted = table.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(table, sorted, "route_table phải đã sort và không trùng");
+        assert_eq!(table, sorted);
     }
 
     #[test]

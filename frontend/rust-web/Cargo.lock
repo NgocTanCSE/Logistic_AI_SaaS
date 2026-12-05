@@ -1409,6 +1409,9 @@ version = "0.1.0"
 dependencies = [
  "leptos",
  "leptos_router",
+ "serde_json",
+ "shared",
+ "ui",
 ]
 
 [[package]]
@@ -1436,33 +1439,42 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 name = "smartlogi-admin"
 version = "0.1.0"
 dependencies = [
+ "console_error_panic_hook",
  "leptos",
  "leptos_router",
+ "serde_json",
  "shared",
  "shell",
  "ui",
+ "web-sys",
 ]
 
 [[package]]
 name = "smartlogi-customer"
 version = "0.1.0"
 dependencies = [
+ "console_error_panic_hook",
  "leptos",
  "leptos_router",
+ "serde_json",
  "shared",
  "shell",
  "ui",
+ "web-sys",
 ]
 
 [[package]]
 name = "smartlogi-pack"
 version = "0.1.0"
 dependencies = [
+ "console_error_panic_hook",
  "leptos",
  "leptos_router",
+ "serde_json",
  "shared",
  "shell",
  "ui",
+ "web-sys",
 ]
 
 [[package]]

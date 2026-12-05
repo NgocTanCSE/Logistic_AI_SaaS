@@ -21,11 +21,13 @@ pub struct DashboardSummary {
     #[serde(default)]
     orders_today: i64,
     #[serde(default)]
-    orders_in_transit: i64,
+    open_orders: i64,
     #[serde(default)]
-    orders_delivered_today: i64,
+    delivered_today: i64,
     #[serde(default)]
-    orders_failed_today: i64,
+    late_orders: i64,
+    #[serde(default)]
+    out_of_stock_skus: i64,
     #[serde(default)]
     cod_pending: f64,
     #[serde(default)]
@@ -33,7 +35,7 @@ pub struct DashboardSummary {
     #[serde(default)]
     sos_open: i64,
     #[serde(default)]
-    low_stock: i64,
+    returns_open: i64,
 }
 
 /// Ba dòng cảnh báo vận hành dựng từ summary. Trả rỗng khi mọi thứ bình thường
@@ -48,17 +50,13 @@ pub fn attention_rows(summary: &DashboardSummary) -> Vec<(&'static str, String, 
             "danger",
         ));
     }
-    if summary.orders_failed_today > 0 {
-        rows.push((
-            "Đơn giao thất bại hôm nay",
-            summary.orders_failed_today.to_string(),
-            "warning",
-        ));
+    if summary.late_orders > 0 {
+        rows.push(("Đơn giao trễ", summary.late_orders.to_string(), "warning"));
     }
-    if summary.low_stock > 0 {
+    if summary.out_of_stock_skus > 0 {
         rows.push((
-            "SKU dưới điểm đặt lại",
-            summary.low_stock.to_string(),
+            "SKU đã hết hàng",
+            summary.out_of_stock_skus.to_string(),
             "warning",
         ));
     }
@@ -76,7 +74,7 @@ pub fn Dashboard() -> impl IntoView {
         set_loading.set(true);
         set_error.set(None);
         spawn_local(async move {
-            match api::get(Portal::Tenant, "/tenant/dashboard").await {
+            match api::get(Portal::Tenant, "/tenant/dashboard/stats").await {
                 Ok(value) => {
                     // Backend có thể bọc trong `{ data: {...} }` hoặc trả phẳng.
                     let payload = value.get("data").cloned().unwrap_or(value);
@@ -111,10 +109,10 @@ pub fn Dashboard() -> impl IntoView {
         let data = summary.get();
         vec![
             EditorialMetric::new("Đơn hôm nay", format_number(data.orders_today as f64)),
-            EditorialMetric::new("Đang giao", format_number(data.orders_in_transit as f64)),
+            EditorialMetric::new("Đơn đang mở", format_number(data.open_orders as f64)),
             EditorialMetric::new(
                 "Giao xong hôm nay",
-                format_number(data.orders_delivered_today as f64),
+                format_number(data.delivered_today as f64),
             )
             .with_tone(ui::MetricTone::Success),
             EditorialMetric::new("Doanh thu tháng", format_currency(data.revenue_month)),
@@ -207,7 +205,7 @@ pub fn Dashboard() -> impl IntoView {
                         <li class="flex items-center justify-between py-2">
                             <a href="/inventory/stock-alerts" class="text-accent hover:underline">"Cảnh báo tồn kho"</a>
                             <span class="text-[11px] tabular-nums text-ink-faint">
-                                {move || format!("{} SKU dưới điểm đặt lại", summary.get().low_stock)}
+                                {move || format!("{} SKU đã hết hàng", summary.get().out_of_stock_skus)}
                             </span>
                         </li>
                         <li class="flex items-center justify-between py-2">
@@ -222,6 +220,12 @@ pub fn Dashboard() -> impl IntoView {
                                 {move || format!("{} đang mở", summary.get().sos_open)}
                             </span>
                         </li>
+                        <li class="flex items-center justify-between py-2">
+                            <a href="/logistics/returns" class="text-accent hover:underline">"Trả hàng đang mở"</a>
+                            <span class="text-[11px] tabular-nums text-ink-faint">
+                                {move || format!("{} yêu cầu", summary.get().returns_open)}
+                            </span>
+                        </li>
                     </ul>
                 </EditorialSection>
             </div>
@@ -233,11 +237,11 @@ pub fn Dashboard() -> impl IntoView {
 mod tests {
     use super::*;
 
-    fn summary(sos: i64, failed: i64, low_stock: i64) -> DashboardSummary {
+    fn summary(sos: i64, late: i64, out_of_stock: i64) -> DashboardSummary {
         DashboardSummary {
             sos_open: sos,
-            orders_failed_today: failed,
-            low_stock,
+            late_orders: late,
+            out_of_stock_skus: out_of_stock,
             ..Default::default()
         }
     }
@@ -263,8 +267,8 @@ mod tests {
             labels,
             vec![
                 "Cảnh báo SOS đang mở",
-                "Đơn giao thất bại hôm nay",
-                "SKU dưới điểm đặt lại",
+                "Đơn giao trễ",
+                "SKU đã hết hàng",
             ]
         );
     }
