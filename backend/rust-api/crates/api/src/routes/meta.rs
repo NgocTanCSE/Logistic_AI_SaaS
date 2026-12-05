@@ -388,6 +388,13 @@ mod tests {
     }
 
     #[test]
+    fn by_module_covers_every_contract_route() {
+        let info = route_info();
+        let total: usize = info.by_module.iter().map(|module| module.total).sum();
+        assert_eq!(total, 287);
+    }
+
+    #[test]
     fn inventory_has_no_duplicate_route() {
         let unique: std::collections::HashSet<_> = PENDING.iter().collect();
         assert_eq!(unique.len(), PENDING.len());
