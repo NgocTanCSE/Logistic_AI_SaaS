@@ -203,13 +203,15 @@ Không gộp 2 module vào một task.
 | T3.1 | Workspace wasm, Trunk, Tailwind, `index.html`, font copy | R2 |
 | T3.2 | `crates/shared`: api client (Bearer + 401 → login), auth store (localStorage), format tiền/ngày | R2 |
 | T3.3 | `crates/ui`: `EditorialPageHeader`, `MetricBand`, `EditorialSection`, `StatusLabel`, `EmptyNote`, `Table`, `Modal`, `Input`, `Select`, `Button`, `TableState`, `Pagination`, `ToastHost` | R2 |
-| T3.4 | `crates/shell`: sidebar theo role, topbar, layout, bảng route | R2 |
+| T3.4 | `crates/shell`: top nav ngang 56px theo nhóm role, layout, bảng route | R2 |
 | T3.5 | 2 trang mẫu chuẩn: `login` (form + lỗi) và `orders` (bảng + lọc + phân trang + 4 trạng thái) | R2 |
-| T3.6 | 51 trang tenant còn lại | R2 |
-| T3.7 | 13 trang customer | R3 |
-| T3.8 | 6 trang pack-station | R3 |
-| T3.9 | 23 trang admin | R3 |
-| T3.10 | `ServeDir` mount trong axum + Dockerfile một container | R1 + R4 |
+| T3.6 | Cổng kiểm bố cục: đo hình học 4 bề rộng, 0 chồng chéo/tràn | R2 |
+| T3.7 | 51 trang tenant còn lại | R2 |
+| T3.8 | 13 trang customer | R3 |
+| T3.9 | 6 trang pack-station | R3 |
+| T3.10 | 23 trang admin | R3 |
+| T3.11 | `ServeDir` mount trong axum + Dockerfile một container | R1 + R4 |
+| T3.12 | Thay model tạm trong `crates/shared` bằng `smartlogi-dto` + test field name | R2 |
 
 **Checkpoint 3**: `trunk build --release` xanh; 4 portal render được; mỗi bảng có đủ loading/rỗng/lỗi/có dữ liệu.
 
@@ -244,7 +246,8 @@ Mỗi agent chỉ nhận **một module hoặc một portal** mỗi lần; tôi 
 | RLS + `search_path` trong axum: transaction phải sống suốt request và commit **sau** handler | Cao | Đã kiểm chứng mẫu `TenantTx(Arc<Mutex<Option<Transaction>>>)` + commit trong middleware: `cargo check` pass (xem `tasks/todo-rust-migration.md` T1.0) |
 | JWT do Nest phát hành phải được Rust verify được (cùng secret, cùng claims) | Cao | T2.1 phải đọc `auth.service.ts`, không đoán; test bằng token thật của seed |
 | Envelope/field name lệch ⇒ FE vỡ im lặng | Cao | T1.3 test 3 chiều + T4.2 corpus |
-| 95 trang × model yếu ⇒ sai pattern lan rộng | Cao | T3.5 làm mẫu, review trước khi mở T3.6 |
+| 95 trang × model yếu ⇒ sai pattern lan rộng | Cao | T3.5 làm mẫu, review trước khi mở T3.7 |
+| Layout vỡ chỉ thấy khi render (Tailwind cache, breakpoint, `details`) | Cao | T3.6: `scripts/layout-check.mjs` đo hình học, exit 1 khi FAIL; build.sh luôn sinh lại CSS |
 | `packages/ui-tokens` là nguồn duy nhất về màu/font | Trung | FE chỉ *đọc* preset, không copy giá trị |
 | Port `Permission` sai tên | Cao | B3, T0.2 |
 | Mất parity route vì `meta.rs` sinh tay | Trung | T1.2 sinh bằng script |

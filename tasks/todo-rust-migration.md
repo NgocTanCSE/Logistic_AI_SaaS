@@ -303,7 +303,7 @@ web-sys = "0.3"
 
 **Chưa khai báo `smartlogi-dto` ở lượt này.** Crate `dto` (T1.1) chưa tồn tại, path-dep vào crate
 không có sẽ làm `trunk build` fail. `crates/shared` tự định nghĩa model trong `src/model.rs`
-(bước này là tạm). Task T3.11 sau đó thay bằng `smartlogi-dto` và thêm test so field name.
+(bước này là tạm). Task T3.12 sau đó thay bằng `smartlogi-dto` và thêm test so field name.
 
 `Trunk.toml` + `index.html` với:
 ```html
@@ -333,7 +333,7 @@ Class Tailwind giữ nguyên chuỗi, không đổi style. Mỗi component một
 Sidebar theo role (copy đúng nhóm + href từ `tenant-portal/src/components/Sidebar.tsx`), topbar, layout,
 bảng route `path → component` khớp danh sách 95 trang của 4 portal.
 
-## T3.5 — Hai trang mẫu (bắt buộc review trước khi mở T3.6)
+## T3.5 — Hai trang mẫu (bắt buộc review trước khi mở T3.7)
 
 1. `login`: form email/password + trạng thái loading/lỗi + chuyển trang khi thành công.
 2. `orders`: bảng 12 dòng/trang, lọc trạng thái, tìm mã, phân trang, **đủ 4 trạng thái**
@@ -389,10 +389,12 @@ cho tất cả trang/trạng thái trên. Kiểm DOM kèm theo:
 `cargo clippy --target wasm32-unknown-unknown -p ui -p shell -p shared -p smartlogi-tenant
 --all-targets -- -D warnings` = 0 warning; `cargo test` 50 test pass.
 
-## T3.7 — 13 trang customer · R3
-## T3.8 — 6 trang pack-station · R3
-## T3.9 — 23 trang admin · R3
-## T3.10 — `ServeDir` + Dockerfile một container · R1/R4
+## T3.7 — 51 trang tenant còn lại · R2
+## T3.8 — 13 trang customer · R3
+## T3.9 — 6 trang pack-station · R3
+## T3.10 — 23 trang admin · R3
+## T3.11 — `ServeDir` + Dockerfile một container · R1/R4
+## T3.12 — Thay model tạm bằng `smartlogi-dto` · R2
 
 ---
 
