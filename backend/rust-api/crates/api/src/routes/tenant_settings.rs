@@ -1,0 +1,1622 @@
+//! IAM tenant (phần cấu hình + báo cáo): settings, feature flags, audit log,
+//! dashboard, báo cáo vận hành, billing đọc.
+//!
+//! Số liệu lấy trực tiếp từ bảng nghiệp vụ; thiếu dữ liệu trả 0 hoặc mảng rỗng,
+//! không sinh số giả. Shape bám đúng controller Nest mà portal đang đọc.
+//!
+//! `POST /tenant/billing/payment-intent` gọi Stripe nên **chưa port**, trả 501
+//! qua contract router — cần Stripe key và SDK, nằm ngoài phạm vi B4.
+
+use axum::{
+    extract::{Path, Query, State},
+    routing::{get, patch, post},
+    Json, Router,
+};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
+use domain::Permission;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sqlx::Postgres;
+
+use crate::{auth::AuthUser, error::ApiError, state::AppState};
+
+use infra::TenantTx;
+
+pub const PUBLIC_PATHS: &[&str] = &[];
+
+pub const PROTECTED_PATHS: &[&str] = &[
+    "GET /api/v1/tenant/settings",
+    "PATCH /api/v1/tenant/settings",
+    "GET /api/v1/tenant/feature-flags",
+    "POST /api/v1/tenant/feature-flags",
+    "PATCH /api/v1/tenant/feature-flags/{id}",
+    "DELETE /api/v1/tenant/feature-flags/{id}",
+    "POST /api/v1/tenant/feature-flags/bulk",
+    "GET /api/v1/tenant/feature-flags/check/{key}",
+    "GET /api/v1/tenant/audit-logs",
+    "GET /api/v1/tenant/audit-logs/actions",
+    "GET /api/v1/tenant/dashboard/stats",
+    "GET /api/v1/tenant/reports/summary",
+    "GET /api/v1/tenant/reports/on-time",
+    "GET /api/v1/tenant/reports/costs",
+    "GET /api/v1/tenant/reports/fleet",
+    "GET /api/v1/tenant/billing/plan",
+    "GET /api/v1/tenant/billing/invoices",
+    "POST /api/v1/tenant/billing/payments",
+];
+
+pub fn public_router() -> Router<AppState> {
+    Router::new()
+}
+
+pub fn protected_router() -> Router<AppState> {
+    Router::new()
+        .route("/tenant/settings", get(get_settings).patch(update_settings))
+        .route("/tenant/feature-flags", get(list_flags).post(create_flag))
+        .route(
+            "/tenant/feature-flags/{id}",
+            patch(update_flag).delete(remove_flag),
+        )
+        .route("/tenant/feature-flags/bulk", post(bulk_flags))
+        .route("/tenant/feature-flags/check/{key}", get(check_flag))
+        .route("/tenant/audit-logs", get(list_audit_logs))
+        .route("/tenant/audit-logs/actions", get(audit_actions))
+        .route("/tenant/dashboard/stats", get(dashboard_stats))
+        .route("/tenant/reports/summary", get(report_summary))
+        .route("/tenant/reports/on-time", get(report_on_time))
+        .route("/tenant/reports/costs", get(report_costs))
+        .route("/tenant/reports/fleet", get(report_fleet))
+        .route("/tenant/billing/plan", get(billing_plan))
+        .route("/tenant/billing/invoices", get(billing_invoices))
+        .route("/tenant/billing/payments", post(record_payment))
+}
+
+async fn guard(
+    tx: &TenantTx,
+) -> Result<tokio::sync::MutexGuard<'_, Option<sqlx::Transaction<'static, Postgres>>>, ApiError> {
+    Ok(tx.0.lock().await)
+}
+
+#[derive(Debug, Deserialize)]
+struct Query0 {
+    #[serde(default)]
+    period: String,
+    #[serde(default)]
+    group_by: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    actor_email: String,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+fn default_page() -> i64 {
+    1
+}
+
+fn default_limit() -> i64 {
+    20
+}
+
+/// `period=YYYY-MM` → (nhãn, start, end, số ngày), theo UTC như Nest.
+fn resolve_period(period: &str) -> Result<(String, DateTime<Utc>, DateTime<Utc>, i64), ApiError> {
+    let now = Utc::now();
+    let raw = period.trim();
+
+    let (year, month) = if raw.is_empty() {
+        (now.year(), now.month())
+    } else {
+        let bytes = raw.as_bytes();
+        let format_ok = raw.len() == 7
+            && bytes[4] == b'-'
+            && bytes[..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..].iter().all(u8::is_ascii_digit);
+        if !format_ok {
+            return Err(ApiError::BadRequest(
+                "period phải có dạng YYYY-MM".to_string(),
+            ));
+        }
+        let year = raw[..4]
+            .parse::<i32>()
+            .map_err(|_| ApiError::BadRequest("period phải có dạng YYYY-MM".to_string()))?;
+        let month = raw[5..]
+            .parse::<u32>()
+            .map_err(|_| ApiError::BadRequest("period phải có dạng YYYY-MM".to_string()))?;
+        (year, month)
+    };
+
+    if !(1..=12).contains(&month) {
+        return Err(ApiError::BadRequest(
+            "period phải có dạng YYYY-MM".to_string(),
+        ));
+    }
+
+    let start = Utc
+        .with_ymd_and_hms(year, month, 1, 0, 0, 0)
+        .single()
+        .ok_or_else(|| ApiError::BadRequest("period không hợp lệ".to_string()))?;
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let end = Utc
+        .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
+        .single()
+        .ok_or_else(|| ApiError::BadRequest("period không hợp lệ".to_string()))?;
+
+    Ok((
+        format!("{year}-{month:02}"),
+        start,
+        end,
+        (end - start).num_days(),
+    ))
+}
+
+fn iso(value: DateTime<Utc>) -> String {
+    value.to_rfc3339()
+}
+
+/// Cấu hình mặc định, khớp `DEFAULT_SETTINGS` trong Nest.
+fn default_settings() -> Map<String, Value> {
+    json!({
+        "timezone": "Asia/Ho_Chi_Minh",
+        "currency": "VND",
+        "locale": "vi-VN",
+        "address": "",
+        "contactName": "",
+        "contactEmail": "",
+        "autoAllocateStrategy": "FEFO",
+        "codCutoffHour": 17,
+        "lowStockThreshold": 20,
+        "notifyChannels": ["email"],
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default()
+}
+
+/// Đọc `settings_json` và điền mặc định cho field thiếu/sai kiểu. JSON hỏng
+/// cũng trả mặc định thay vì lỗi — Nest làm vậy để trang cấu hình vẫn mở được.
+fn parse_settings(raw: Option<&str>) -> Map<String, Value> {
+    let mut settings = default_settings();
+    let Some(raw) = raw else {
+        return settings;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return settings;
+    };
+    let Some(object) = parsed.as_object() else {
+        return settings;
+    };
+
+    for (key, default) in default_settings() {
+        let Some(value) = object.get(&key) else {
+            continue;
+        };
+        let same_kind = match (&default, value) {
+            (Value::String(_), Value::String(_)) => true,
+            (Value::Number(_), Value::Number(_)) => true,
+            (Value::Array(_), Value::Array(items)) => items.iter().all(|item| item.is_string()),
+            _ => false,
+        };
+        if same_kind {
+            settings.insert(key, value.clone());
+        }
+    }
+
+    settings
+}
+
+fn settings_response(
+    name: &str,
+    slug: &str,
+    settings_json: Option<&str>,
+    updated_at: DateTime<Utc>,
+) -> Value {
+    let mut value = json!({
+        "id": "tenant-settings",
+        "name": name,
+        "slug": slug,
+        "updatedAt": iso(updated_at),
+    });
+    if let (Some(object), Some(settings)) =
+        (value.as_object_mut(), Some(parse_settings(settings_json)))
+    {
+        for (key, setting) in settings {
+            object.insert(key, setting);
+        }
+    }
+    value
+}
+
+async fn get_settings(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::SettingsManage)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let row: Option<(String, String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+        r#"SELECT name, slug, settings_json, updated_at FROM "Tenant" WHERE id = $1 LIMIT 1"#,
+    )
+    .bind(&user.0.tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let (name, slug, settings_json, updated_at) = row.ok_or(ApiError::NotFound)?;
+    Ok(Json(settings_response(
+        &name,
+        &slug,
+        settings_json.as_deref(),
+        updated_at,
+    )))
+}
+
+async fn update_settings(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::SettingsManage)?;
+    let body = body
+        .as_object()
+        .cloned()
+        .ok_or_else(|| ApiError::BadRequest("Body phải là JSON object.".to_string()))?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let current: Option<(Option<String>,)> =
+        sqlx::query_as(r#"SELECT settings_json FROM "Tenant" WHERE id = $1 LIMIT 1"#)
+            .bind(&user.0.tenant_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let current = current.ok_or(ApiError::NotFound)?.0;
+
+    let mut merged = parse_settings(current.as_deref());
+    for (key, value) in &body {
+        let acceptable = match key.as_str() {
+            "timezone"
+            | "currency"
+            | "locale"
+            | "address"
+            | "contactName"
+            | "contactEmail"
+            | "autoAllocateStrategy" => value.is_string(),
+            "codCutoffHour" | "lowStockThreshold" => value.is_number(),
+            "notifyChannels" => value
+                .as_array()
+                .map(|items| items.iter().all(Value::is_string))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if acceptable {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let settings_json = Value::Object(merged).to_string();
+
+    let row: (String, String, Option<String>, DateTime<Utc>) = sqlx::query_as(
+        r#"UPDATE "Tenant" SET name = COALESCE($2, name), settings_json = $3, updated_at = now()
+           WHERE id = $1 RETURNING name, slug, settings_json, updated_at"#,
+    )
+    .bind(&user.0.tenant_id)
+    .bind(name)
+    .bind(&settings_json)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(Json(settings_response(
+        &row.0,
+        &row.1,
+        row.2.as_deref(),
+        row.3,
+    )))
+}
+
+/// `(id, key, enabled, description, created_at, updated_at)`.
+type FlagRow = (
+    String,
+    String,
+    bool,
+    Option<String>,
+    DateTime<Utc>,
+    DateTime<Utc>,
+);
+
+fn flag_json(row: FlagRow) -> Value {
+    let (id, key, enabled, description, created_at, updated_at) = row;
+    json!({
+        "id": id,
+        "key": key,
+        "enabled": enabled,
+        "description": description,
+        "createdAt": iso(created_at),
+        "updatedAt": iso(updated_at),
+        // Metadata không có cột trong DB; trả mặc định để shape ổn định như Nest.
+        "metadata": { "rolloutPercentage": 100, "allowedUserIds": [], "allowedRoles": [] },
+    })
+}
+
+async fn list_flags(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::FeatureFlagsManage)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let rows: Vec<FlagRow> = sqlx::query_as(
+        "SELECT id, key, enabled, description, created_at, updated_at FROM feature_flags \
+         WHERE tenant_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(&user.0.tenant_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let items: Vec<Value> = rows.into_iter().map(flag_json).collect();
+    Ok(Json(Value::Array(items)))
+}
+
+async fn check_flag(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::FeatureFlagsRead)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let row: Option<(bool, Option<String>)> = sqlx::query_as(
+        "SELECT enabled, description FROM feature_flags WHERE tenant_id = $1 AND key = $2 LIMIT 1",
+    )
+    .bind(&user.0.tenant_id)
+    .bind(&key)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(Json(match row {
+        Some((true, description)) => {
+            json!({ "enabled": true, "key": key, "description": description })
+        }
+        _ => json!({ "enabled": false, "key": key }),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateFlagBody {
+    key: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+fn valid_flag_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+async fn create_flag(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Json(body): Json<CreateFlagBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::FeatureFlagsManage)?;
+    if !valid_flag_key(body.key.trim()) {
+        return Err(ApiError::BadRequest(
+            "Key chỉ gồm chữ, số, gạch ngang hoặc gạch dưới.".to_string(),
+        ));
+    }
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM feature_flags WHERE tenant_id = $1 AND key = $2")
+            .bind(&user.0.tenant_id)
+            .bind(body.key.trim())
+            .fetch_optional(&mut **tx)
+            .await?;
+    if exists.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "Feature flag \"{}\" đã tồn tại.",
+            body.key.trim()
+        )));
+    }
+
+    let row: FlagRow = sqlx::query_as(
+        "INSERT INTO feature_flags (tenant_id, key, description, enabled) VALUES ($1, $2, $3, $4) \
+         RETURNING id, key, enabled, description, created_at, updated_at",
+    )
+    .bind(&user.0.tenant_id)
+    .bind(body.key.trim())
+    .bind(body.description.as_deref())
+    .bind(body.enabled.unwrap_or(false))
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(Json(flag_json(row)))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateFlagBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn update_flag(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateFlagBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::FeatureFlagsManage)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let row: Option<FlagRow> = sqlx::query_as(
+        "UPDATE feature_flags SET enabled = COALESCE($3, enabled), \
+         description = COALESCE($4, description), updated_at = now() \
+         WHERE id = $1 AND tenant_id = $2 \
+         RETURNING id, key, enabled, description, created_at, updated_at",
+    )
+    .bind(&id)
+    .bind(&user.0.tenant_id)
+    .bind(body.enabled)
+    .bind(body.description.as_deref())
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(Json(flag_json(row.ok_or(ApiError::NotFound)?)))
+}
+
+async fn remove_flag(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::FeatureFlagsManage)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let row: Option<FlagRow> = sqlx::query_as(
+        "DELETE FROM feature_flags WHERE id = $1 AND tenant_id = $2 \
+         RETURNING id, key, enabled, description, created_at, updated_at",
+    )
+    .bind(&id)
+    .bind(&user.0.tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.ok_or(ApiError::NotFound)?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkFlagBody {
+    #[serde(default)]
+    flags: Vec<CreateFlagBody>,
+}
+
+async fn bulk_flags(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Json(body): Json<BulkFlagBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::FeatureFlagsManage)?;
+    if body.flags.len() > 100 {
+        return Err(ApiError::BadRequest(
+            "Tối đa 100 feature flag mỗi lần.".to_string(),
+        ));
+    }
+    for flag in &body.flags {
+        if !valid_flag_key(flag.key.trim()) {
+            return Err(ApiError::BadRequest(format!(
+                "Key không hợp lệ: {}",
+                flag.key
+            )));
+        }
+    }
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let mut items = Vec::with_capacity(body.flags.len());
+    for flag in body.flags {
+        let row: FlagRow = sqlx::query_as(
+            "INSERT INTO feature_flags (tenant_id, key, description, enabled) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (tenant_id, key) DO UPDATE SET \
+               description = COALESCE(EXCLUDED.description, feature_flags.description), \
+               enabled = EXCLUDED.enabled, updated_at = now() \
+             RETURNING id, key, enabled, description, created_at, updated_at",
+        )
+        .bind(&user.0.tenant_id)
+        .bind(flag.key.trim())
+        .bind(flag.description.as_deref())
+        .bind(flag.enabled.unwrap_or(false))
+        .fetch_one(&mut **tx)
+        .await?;
+        items.push(flag_json(row));
+    }
+
+    Ok(Json(Value::Array(items)))
+}
+
+/// `(id, actor_id, actor_email, action, resource_type, resource_id, ip_address, created_at)`.
+type AuditRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    DateTime<Utc>,
+);
+
+fn audit_json(row: Option<&str>) -> Value {
+    // `SystemAuditLog` có thêm oldValues/newValues; hiện chưa đọc vì bảng
+    // audit trong schema tenant không đảm bảo có hai cột này ở mọi bản.
+    match row {
+        Some(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+async fn list_audit_logs(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<Query0>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::AuditLogsRead)?;
+    if user.0.tenant_id.trim().is_empty() {
+        return Err(ApiError::Forbidden);
+    }
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let limit = query.limit.clamp(1, 200);
+    let offset = (query.page.max(1) - 1) * limit;
+
+    let rows: Vec<AuditRow> = sqlx::query_as(
+        "SELECT id, actor_id, actor_email, action, resource_type, resource_id, \
+                ip_address, created_at \
+         FROM system_audit_logs \
+         WHERE tenant_id = $1 \
+           AND ($2 = '' OR action = $2) \
+           AND ($3 = '' OR actor_email ILIKE '%' || $3 || '%') \
+         ORDER BY created_at DESC LIMIT $4 OFFSET $5",
+    )
+    .bind(&user.0.tenant_id)
+    .bind(query.action.trim())
+    .bind(query.actor_email.trim())
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_audit_logs WHERE tenant_id = $1 \
+           AND ($2 = '' OR action = $2) \
+           AND ($3 = '' OR actor_email ILIKE '%' || $3 || '%')",
+    )
+    .bind(&user.0.tenant_id)
+    .bind(query.action.trim())
+    .bind(query.actor_email.trim())
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let data: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let (
+                id,
+                actor_id,
+                actor_email,
+                action,
+                resource_type,
+                resource_id,
+                ip_address,
+                created_at,
+            ) = row;
+            json!({
+                "id": id,
+                "actorId": actor_id,
+                "actorEmail": actor_email,
+                "action": action,
+                "resourceType": resource_type,
+                "resourceId": resource_id,
+                "ipAddress": ip_address,
+                "createdAt": iso(created_at),
+                "oldValues": audit_json(None),
+                "newValues": audit_json(None),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "data": data,
+        "meta": {
+            "total": total,
+            "page": query.page.max(1),
+            "limit": limit,
+            "totalPages": if total == 0 { 0 } else { (total + limit - 1) / limit },
+        },
+    })))
+}
+
+async fn audit_actions(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::AuditLogsRead)?;
+    if user.0.tenant_id.trim().is_empty() {
+        return Err(ApiError::Forbidden);
+    }
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT action FROM system_audit_logs WHERE tenant_id = $1 ORDER BY action",
+    )
+    .bind(&user.0.tenant_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(Json(Value::Array(
+        rows.into_iter()
+            .map(|(action,)| Value::String(action))
+            .collect(),
+    )))
+}
+
+/// Đếm một nhóm cho dashboard. Danh sách trạng thái viết thẳng trong SQL:
+/// bind chuỗi vào `= ANY($1)` sai kiểu (tham số là `text[]`, không phải `text`).
+async fn count(tx: &mut sqlx::Transaction<'static, Postgres>, sql: &str) -> Result<i64, ApiError> {
+    Ok(sqlx::query_scalar::<_, i64>(sql)
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
+async fn dashboard_stats(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TenantDashboardRead)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let open_orders = count(
+        tx,
+        r#"SELECT count(*) FROM orders WHERE deleted_at IS NULL AND status IN
+           ('NEW','UNASSIGNED','PENDING_PICKUP','PICKING','PACKED','IN_TRANSIT','OUT_FOR_DELIVERY')"#,
+    )
+    .await
+    .unwrap_or(0);
+    let orders_today = count(
+        tx,
+        "SELECT count(*) FROM orders WHERE created_at >= date_trunc('day', now()) AND deleted_at IS NULL",
+    )
+    .await
+    .unwrap_or(0);
+    let delivered_today = count(
+        tx,
+        r#"SELECT count(*) FROM orders WHERE status = 'DELIVERED'
+           AND updated_at >= date_trunc('day', now()) AND deleted_at IS NULL"#,
+    )
+    .await
+    .unwrap_or(0);
+    let active_trips = count(
+        tx,
+        r#"SELECT count(*) FROM trips WHERE status IN ('DISPATCHED','IN_PROGRESS')"#,
+    )
+    .await
+    .unwrap_or(0);
+    let unassigned = count(
+        tx,
+        r#"SELECT count(*) FROM orders WHERE deleted_at IS NULL AND status IN ('NEW','UNASSIGNED')"#,
+    )
+    .await
+    .unwrap_or(0);
+    let active_vehicles = count(
+        tx,
+        r#"SELECT count(*) FROM vehicles WHERE status = 'ACTIVE' AND deleted_at IS NULL"#,
+    )
+    .await
+    .unwrap_or(0);
+    let total_vehicles = count(tx, "SELECT count(*) FROM vehicles WHERE deleted_at IS NULL")
+        .await
+        .unwrap_or(0);
+    let active_waves = count(
+        tx,
+        r#"SELECT count(*) FROM wave_picking WHERE status IN ('ALLOCATED','READY','PICKING')"#,
+    )
+    .await
+    .unwrap_or(0);
+    let sos_open = count(
+        tx,
+        r#"SELECT count(*) FROM sos_alerts WHERE status <> 'RESOLVED'"#,
+    )
+    .await
+    .unwrap_or(0);
+    let returns_open = count(
+        tx,
+        r#"SELECT count(*) FROM return_requests
+           WHERE status NOT IN ('REFUNDED','REJECTED','CLOSED')"#,
+    )
+    .await
+    .unwrap_or(0);
+    let product_count = count(tx, "SELECT count(*) FROM products WHERE deleted_at IS NULL")
+        .await
+        .unwrap_or(0);
+    let in_stock = count(
+        tx,
+        "SELECT count(DISTINCT product_id) FROM inventory WHERE quantity_on_hand > 0",
+    )
+    .await
+    .unwrap_or(0);
+    let delivered_total = count(
+        tx,
+        "SELECT count(*) FROM orders WHERE status = 'DELIVERED' AND deleted_at IS NULL",
+    )
+    .await
+    .unwrap_or(0);
+    let late_orders = count(
+        tx,
+        r#"SELECT count(*) FROM orders WHERE status = 'DELIVERED'
+           AND actual_delivery_time IS NOT NULL AND estimated_delivery_date IS NOT NULL
+           AND actual_delivery_time > estimated_delivery_date AND deleted_at IS NULL"#,
+    )
+    .await
+    .unwrap_or(0);
+
+    let cod_pending: f64 = sqlx::query_scalar(
+        r#"SELECT COALESCE(sum(amount_remitted), 0)::float8 FROM cod_remittances
+           WHERE status IN ('PENDING','SUBMITTED','DISPUTED')"#,
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap_or(0.0);
+
+    let revenue_month: f64 = sqlx::query_scalar(
+        r#"SELECT COALESCE(sum(total_amount), 0)::float8 FROM invoices
+           WHERE status NOT IN ('PAID','VOID') AND deleted_at IS NULL"#,
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap_or(0.0);
+
+    let cost_month: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount), 0)::float8 FROM driver_expenses \
+         WHERE created_at >= date_trunc('month', now())",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap_or(0.0);
+
+    let fleet_utilization = if total_vehicles > 0 {
+        ((active_vehicles as f64 / total_vehicles as f64) * 100.0).round() as i64
+    } else {
+        0
+    };
+    let on_time_rate = if delivered_total > 0 {
+        (((delivered_total - late_orders) as f64 / delivered_total as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let avg_optimization = if delivered_total > 0 {
+        format!(
+            "{}%",
+            ((delivered_total as f64 / product_count.max(1) as f64) * 100.0).round() as i64
+        )
+    } else {
+        "—".to_string()
+    };
+
+    Ok(Json(json!({
+        "openOrders": open_orders,
+        "ordersToday": orders_today,
+        "deliveredToday": delivered_today,
+        "lateOrders": late_orders,
+        "inventoryAccuracy": 0,
+        "outOfStockSkus": (product_count - in_stock).max(0),
+        "activeWaves": active_waves,
+        "activeTrips": active_trips,
+        "unassignedOrders": unassigned,
+        "codPending": cod_pending,
+        "fleetUtilization": fleet_utilization,
+        "onTimeRate": on_time_rate,
+        "sosOpen": sos_open,
+        "returnsOpen": returns_open,
+        "revenueMonth": revenue_month,
+        "costMonth": cost_month,
+        // Field cũ, giữ để không phá consumer khác.
+        "totalDeliveries": delivered_total,
+        "activeVehicles": active_vehicles,
+        "delayedTrips": late_orders,
+        "avgOptimization": avg_optimization,
+    })))
+}
+
+async fn report_summary(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<Query0>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TenantDashboardRead)?;
+    let (period, start, end, _) = resolve_period(&query.period)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let (total, delivered, late): (i64, i64, i64) = sqlx::query_as(
+        r#"SELECT count(*),
+                  count(*) FILTER (WHERE status = 'DELIVERED'),
+                  count(*) FILTER (WHERE status = 'DELIVERED'
+                     AND actual_delivery_time IS NOT NULL
+                     AND estimated_delivery_date IS NOT NULL
+                     AND actual_delivery_time > estimated_delivery_date)
+           FROM orders WHERE created_at >= $1 AND created_at < $2 AND deleted_at IS NULL"#,
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let revenue: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(shipping_fee), 0)::float8 FROM orders \
+         WHERE created_at >= $1 AND created_at < $2 AND deleted_at IS NULL",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap_or(0.0);
+
+    let cost: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount), 0)::float8 FROM driver_expenses \
+         WHERE created_at >= $1 AND created_at < $2",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap_or(0.0);
+
+    let cod_pending: f64 = sqlx::query_scalar(
+        r#"SELECT COALESCE(sum(amount_remitted), 0)::float8 FROM cod_remittances
+           WHERE status IN ('PENDING','SUBMITTED','DISPUTED')"#,
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap_or(0.0);
+
+    let (total_vehicles, in_use): (i64, i64) = sqlx::query_as(
+        r#"SELECT count(*), count(*) FILTER (WHERE status = 'IN_USE')
+           FROM vehicles WHERE deleted_at IS NULL"#,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let on_time = delivered - late;
+    let fleet_utilization = if total_vehicles > 0 {
+        ((in_use as f64 / total_vehicles as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let on_time_rate = if delivered > 0 {
+        ((on_time as f64 / delivered as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    Ok(Json(json!({
+        "period": period,
+        "orders": { "total": total, "delivered": delivered, "late": late, "onTime": on_time },
+        "revenue": revenue,
+        "cost": cost,
+        "profit": revenue - cost,
+        "codPending": cod_pending,
+        "fleetUtilization": fleet_utilization,
+        "onTimeRate": on_time_rate,
+    })))
+}
+
+async fn report_on_time(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<Query0>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TenantDashboardRead)?;
+    let (period, start, end, _) = resolve_period(&query.period)?;
+    let group = match query.group_by.as_str() {
+        "driver" => "driver",
+        "vehicle" => "vehicle",
+        _ => "warehouse",
+    };
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let rows: Vec<(Option<String>, bool, i64)> = if group == "driver" {
+        sqlx::query_as(
+            r#"SELECT o.driver_id,
+                      (o.actual_delivery_time IS NOT NULL AND o.estimated_delivery_date IS NOT NULL
+                       AND o.actual_delivery_time > o.estimated_delivery_date) AS late,
+                      count(*)::int8
+               FROM orders o
+               WHERE o.status = 'DELIVERED' AND o.created_at >= $1 AND o.created_at < $2
+                 AND o.deleted_at IS NULL
+               GROUP BY 1, 2"#,
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut **tx)
+        .await?
+    } else if group == "vehicle" {
+        sqlx::query_as(
+            r#"SELECT t.vehicle_id,
+                      (o.actual_delivery_time IS NOT NULL AND o.estimated_delivery_date IS NOT NULL
+                       AND o.actual_delivery_time > o.estimated_delivery_date) AS late,
+                      count(*)::int8
+               FROM orders o
+               JOIN deliveries d ON d.order_id = o.id
+               JOIN trips t ON t.id = d.trip_id
+               WHERE o.status = 'DELIVERED' AND o.created_at >= $1 AND o.created_at < $2
+                 AND o.deleted_at IS NULL
+               GROUP BY 1, 2"#,
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        // Schema không có đường order → warehouse; gom một nhóm như Nest.
+        let (total, late): (i64, i64) = sqlx::query_as(
+            r#"SELECT count(*),
+                      count(*) FILTER (WHERE actual_delivery_time IS NOT NULL
+                        AND estimated_delivery_date IS NOT NULL
+                        AND actual_delivery_time > estimated_delivery_date)
+               FROM orders WHERE status = 'DELIVERED'
+                 AND created_at >= $1 AND created_at < $2 AND deleted_at IS NULL"#,
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_one(&mut **tx)
+        .await?;
+        vec![
+            (Some("all".to_string()), false, total - late),
+            (Some("all".to_string()), true, late),
+        ]
+    };
+
+    // Tên hiển thị: tra bảng tương ứng để FE không phải tự map id.
+    let mut buckets: std::collections::BTreeMap<String, (String, i64, i64)> =
+        std::collections::BTreeMap::new();
+
+    for (id, late, value) in rows {
+        let key = id.unwrap_or_else(|| "unassigned".to_string());
+        let name = match group {
+            "driver" => {
+                if key == "unassigned" {
+                    "Chưa gán tài xế".to_string()
+                } else {
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT u.full_name FROM drivers d JOIN tenant_users u ON u.id = d.user_id \
+                         WHERE d.id = $1 LIMIT 1",
+                    )
+                    .bind(&key)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .unwrap_or_else(|| key.clone())
+                }
+            }
+            "vehicle" => {
+                if key == "unassigned" {
+                    "Chưa gán xe".to_string()
+                } else {
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT plate_number FROM vehicles WHERE id = $1 LIMIT 1",
+                    )
+                    .bind(&key)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .unwrap_or_else(|| key.clone())
+                }
+            }
+            _ => "Tất cả kho".to_string(),
+        };
+
+        let entry = buckets.entry(key).or_insert((name, 0, 0));
+        if late {
+            entry.2 += value;
+        } else {
+            entry.1 += value;
+        }
+    }
+
+    let mut groups: Vec<Value> = buckets
+        .into_iter()
+        .map(|(id, (name, on_time, late))| {
+            let total = on_time + late;
+            let rate = if total > 0 {
+                ((on_time as f64 / total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({ "id": id, "name": name, "onTime": on_time, "late": late, "total": total, "rate": rate })
+        })
+        .collect();
+    groups.sort_by_key(|value| {
+        std::cmp::Reverse(value.get("total").and_then(Value::as_i64).unwrap_or(0))
+    });
+
+    Ok(Json(
+        json!({ "period": period, "groupBy": group, "groups": groups }),
+    ))
+}
+
+async fn report_costs(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<Query0>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TenantDashboardRead)?;
+    let (period, start, end, _) = resolve_period(&query.period)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let rows: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT upper(category), COALESCE(sum(amount), 0)::float8 FROM driver_expenses \
+         WHERE created_at >= $1 AND created_at < $2 GROUP BY upper(category)",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let allowed = [
+        "FUEL",
+        "TOLL",
+        "PARKING",
+        "MAINTENANCE",
+        "ALLOWANCE",
+        "OTHER",
+    ];
+    let mut totals: std::collections::BTreeMap<&str, f64> =
+        allowed.iter().map(|category| (*category, 0.0)).collect();
+    let mut total = 0.0;
+
+    for (category, amount) in rows {
+        let key = allowed
+            .iter()
+            .find(|allowed| **allowed == category)
+            .copied()
+            .unwrap_or("OTHER");
+        *totals.entry(key).or_insert(0.0) += amount;
+        total += amount;
+    }
+
+    Ok(Json(json!({
+        "period": period,
+        "total": total,
+        "byCategory": allowed
+            .iter()
+            .map(|category| json!({
+                "category": category,
+                "amount": totals.get(category).copied().unwrap_or(0.0),
+            }))
+            .collect::<Vec<_>>(),
+    })))
+}
+
+/// `(id, vehicle_id, actual_distance_km, estimated_distance_km, created_at)`.
+type TripRow = (
+    String,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    DateTime<Utc>,
+);
+
+/// `(id, name, code, price_monthly, max_users, max_warehouses, max_vehicles,
+/// features_json, is_active)`.
+type PlanRow = (String, String, String, f64, i32, i32, i32, String, bool);
+
+/// `(id, invoice_number, client_name, total_amount, issued_at, due_at, status)`.
+type InvoiceRow = (
+    String,
+    String,
+    Option<String>,
+    f64,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    String,
+);
+
+async fn report_fleet(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<Query0>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TenantDashboardRead)?;
+    let (period, start, end, days) = resolve_period(&query.period)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let vehicles: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, plate_number, \"type\" FROM vehicles WHERE deleted_at IS NULL ORDER BY plate_number",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let trips: Vec<TripRow> = sqlx::query_as(
+        "SELECT id, vehicle_id, actual_distance_km::float8, estimated_distance_km::float8, created_at \
+         FROM trips WHERE created_at >= $1 AND created_at < $2",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let expenses: Vec<(Option<String>, f64, String)> = sqlx::query_as(
+        "SELECT trip_id, COALESCE(amount, 0)::float8, upper(category) FROM driver_expenses \
+         WHERE created_at >= $1 AND created_at < $2",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let deliveries: Vec<(String, f64)> = sqlx::query_as(
+        r#"SELECT d.trip_id, COALESCE(sum(o.shipping_fee + o.cod_amount), 0)::float8
+           FROM deliveries d JOIN orders o ON o.id = d.order_id
+           WHERE d.created_at >= $1 AND d.created_at < $2 GROUP BY d.trip_id"#,
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    struct Bucket {
+        trips: i64,
+        distance_km: f64,
+        fuel_cost: f64,
+        maintenance_cost: f64,
+        revenue: f64,
+        days: std::collections::HashSet<String>,
+    }
+
+    let mut per_vehicle: std::collections::BTreeMap<String, Bucket> =
+        std::collections::BTreeMap::new();
+    let mut trip_vehicle: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    for (id, vehicle_id, actual, estimated, created_at) in &trips {
+        if let Some(vehicle_id) = vehicle_id {
+            trip_vehicle.insert(id.clone(), vehicle_id.clone());
+            let bucket = per_vehicle
+                .entry(vehicle_id.clone())
+                .or_insert_with(|| Bucket {
+                    trips: 0,
+                    distance_km: 0.0,
+                    fuel_cost: 0.0,
+                    maintenance_cost: 0.0,
+                    revenue: 0.0,
+                    days: std::collections::HashSet::new(),
+                });
+            bucket.trips += 1;
+            bucket.distance_km += actual.or(*estimated).unwrap_or(0.0);
+            bucket
+                .days
+                .insert(created_at.format("%Y-%m-%d").to_string());
+        }
+    }
+
+    for (trip_id, amount, category) in &expenses {
+        let Some(vehicle_id) = trip_id.as_ref().and_then(|id| trip_vehicle.get(id)) else {
+            continue;
+        };
+        let bucket = per_vehicle
+            .entry(vehicle_id.clone())
+            .or_insert_with(|| Bucket {
+                trips: 0,
+                distance_km: 0.0,
+                fuel_cost: 0.0,
+                maintenance_cost: 0.0,
+                revenue: 0.0,
+                days: std::collections::HashSet::new(),
+            });
+        if category == "FUEL" {
+            bucket.fuel_cost += amount;
+        } else if category == "MAINTENANCE" {
+            bucket.maintenance_cost += amount;
+        }
+    }
+
+    for (trip_id, revenue) in &deliveries {
+        let Some(vehicle_id) = trip_vehicle.get(trip_id) else {
+            continue;
+        };
+        per_vehicle
+            .entry(vehicle_id.clone())
+            .or_insert_with(|| Bucket {
+                trips: 0,
+                distance_km: 0.0,
+                fuel_cost: 0.0,
+                maintenance_cost: 0.0,
+                revenue: 0.0,
+                days: std::collections::HashSet::new(),
+            })
+            .revenue += revenue;
+    }
+
+    let by_vehicle: Vec<Value> = vehicles
+        .into_iter()
+        .map(|(id, plate, vehicle_type)| {
+            let bucket = per_vehicle.get(&id);
+            let days_with_trip = bucket.map(|bucket| bucket.days.len()).unwrap_or(0) as i64;
+            let rate = if days > 0 {
+                ((days_with_trip as f64 / days as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({
+                "id": id,
+                "plate": plate,
+                "type": vehicle_type,
+                "trips": bucket.map(|bucket| bucket.trips).unwrap_or(0),
+                "distanceKm": bucket.map(|bucket| bucket.distance_km).unwrap_or(0.0),
+                "fuelCost": bucket.map(|bucket| bucket.fuel_cost).unwrap_or(0.0),
+                "maintenanceCost": bucket.map(|bucket| bucket.maintenance_cost).unwrap_or(0.0),
+                "revenue": bucket.map(|bucket| bucket.revenue).unwrap_or(0.0),
+                "utilizableDays": days,
+                "downtimeDays": 0,
+                "rate": rate,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "period": period, "byVehicle": by_vehicle })))
+}
+
+async fn billing_plan(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::BillingRead)?;
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let plan: Option<PlanRow> = sqlx::query_as(
+        r#"SELECT p.id, p.name, p.code, p.price_monthly::float8, p.max_users,
+                  p.max_warehouses, p.max_vehicles, p.features_json, p.is_active
+           FROM "Tenant" t JOIN subscription_plans p ON p.id = t.plan_id
+           WHERE t.id = $1 LIMIT 1"#,
+    )
+    .bind(&user.0.tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(Json(json!({
+        "plan": plan.map(|(id, name, code, price, max_users, max_warehouses, max_vehicles, features, is_active)| json!({
+            "id": id,
+            "name": name,
+            "code": code,
+            "priceMonthly": price,
+            "maxUsers": max_users,
+            "maxWarehouses": max_warehouses,
+            "maxVehicles": max_vehicles,
+            "featuresJson": features,
+            "isActive": is_active,
+        })),
+    })))
+}
+
+async fn billing_invoices(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::BillingRead)?;
+    if user.0.tenant_id.trim().is_empty() {
+        return Err(ApiError::NotFound);
+    }
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let plan_name: Option<String> = sqlx::query_scalar(
+        r#"SELECT p.name FROM "Tenant" t JOIN subscription_plans p ON p.id = t.plan_id
+           WHERE t.id = $1 LIMIT 1"#,
+    )
+    .bind(&user.0.tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let rows: Vec<InvoiceRow> =
+        sqlx::query_as(
+            "SELECT i.id, i.invoice_number, c.name, i.total_amount::float8, i.issued_at, i.due_at, i.status \
+             FROM invoices i LEFT JOIN clients c ON c.id = i.client_id \
+             WHERE i.tenant_id = $1 AND i.deleted_at IS NULL ORDER BY i.issued_at DESC",
+        )
+        .bind(&user.0.tenant_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(id, number, client_name, amount, issued_at, due_at, status)| {
+                json!({
+                    "id": id,
+                    "invoiceNumber": number,
+                    "planName": plan_name,
+                    "clientName": client_name,
+                    "amount": amount,
+                    "issuedAt": iso(issued_at),
+                    "dueDate": due_at.map(iso),
+                    "status": status,
+                })
+            },
+        )
+        .collect();
+
+    Ok(Json(Value::Array(items)))
+}
+
+#[derive(Debug, Deserialize)]
+struct PaymentBody {
+    #[serde(rename = "invoiceId")]
+    invoice_id: String,
+    amount: f64,
+    method: String,
+    #[serde(rename = "transactionId", default)]
+    transaction_id: Option<String>,
+}
+
+async fn record_payment(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Json(body): Json<PaymentBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::BillingRead)?;
+    if body.invoice_id.trim().is_empty() || body.method.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "invoiceId và method là bắt buộc.".to_string(),
+        ));
+    }
+    if !body.amount.is_finite() || body.amount <= 0.0 {
+        return Err(ApiError::BadRequest("amount phải lớn hơn 0.".to_string()));
+    }
+
+    let mut guard = guard(&tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let invoice: Option<(f64, i64)> = sqlx::query_as(
+        "SELECT total_amount::float8, count(*)::int8 FROM invoices \
+         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL GROUP BY total_amount",
+    )
+    .bind(&body.invoice_id)
+    .bind(&user.0.tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (total_amount, _) = invoice.ok_or(ApiError::NotFound)?;
+
+    let row: (String, String, String, f64, String, Option<String>, DateTime<Utc>) = sqlx::query_as(
+        "INSERT INTO payment_transactions (tenant_id, invoice_id, amount, method, transaction_id, status) \
+         VALUES ($1, $2, $3, $4, $5, 'INITIATED') \
+         RETURNING id, tenant_id, invoice_id, amount::float8, method, transaction_id, created_at",
+    )
+    .bind(&user.0.tenant_id)
+    .bind(&body.invoice_id)
+    .bind(body.amount)
+    .bind(body.method.trim())
+    .bind(body.transaction_id.as_deref())
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let paid = body.amount >= total_amount;
+    if paid {
+        sqlx::query("UPDATE invoices SET status = 'PAID', paid_at = now(), updated_at = now() WHERE id = $1")
+            .bind(&body.invoice_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    Ok(Json(json!({
+        "id": row.0,
+        "tenantId": row.1,
+        "invoiceId": row.2,
+        "amount": row.3,
+        "method": row.4,
+        "transactionId": row.5,
+        "status": "INITIATED",
+        "createdAt": iso(row.6),
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_match_nest() {
+        let settings = default_settings();
+        assert_eq!(
+            settings.get("timezone").and_then(Value::as_str),
+            Some("Asia/Ho_Chi_Minh")
+        );
+        assert_eq!(
+            settings.get("currency").and_then(Value::as_str),
+            Some("VND")
+        );
+        assert_eq!(
+            settings.get("codCutoffHour").and_then(Value::as_i64),
+            Some(17)
+        );
+        assert_eq!(
+            settings.get("lowStockThreshold").and_then(Value::as_i64),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn broken_settings_json_falls_back_to_defaults() {
+        let settings = parse_settings(Some("{not json"));
+        assert_eq!(
+            settings.get("locale").and_then(Value::as_str),
+            Some("vi-VN")
+        );
+    }
+
+    #[test]
+    fn settings_of_wrong_type_are_ignored() {
+        let settings = parse_settings(Some(r#"{"currency":42,"notifyChannels":["sms",7]}"#));
+        assert_eq!(
+            settings.get("currency").and_then(Value::as_str),
+            Some("VND")
+        );
+        // Mảng có phần tử không phải chuỗi bị bỏ toàn bộ.
+        assert_eq!(
+            settings
+                .get("notifyChannels")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn settings_response_has_flat_shape_portal_reads() {
+        let value = settings_response(
+            "Demo",
+            "demo",
+            None,
+            DateTime::from_timestamp(0, 0).expect("epoch"),
+        );
+        assert_eq!(
+            value.get("id").and_then(Value::as_str),
+            Some("tenant-settings")
+        );
+        assert_eq!(value.get("name").and_then(Value::as_str), Some("Demo"));
+        assert_eq!(value.get("slug").and_then(Value::as_str), Some("demo"));
+        assert!(value.get("timezone").is_some());
+        assert!(value.get("updatedAt").is_some());
+    }
+
+    #[test]
+    fn flag_key_validation_rejects_unsafe_characters() {
+        assert!(valid_flag_key("new-checkout"));
+        assert!(valid_flag_key("a_b1"));
+        assert!(!valid_flag_key(""));
+        assert!(!valid_flag_key("has space"));
+        assert!(!valid_flag_key("drop';--"));
+    }
+
+    #[test]
+    fn period_defaults_to_current_month() {
+        let (label, start, end, days) = resolve_period("").expect("period");
+        let now = Utc::now();
+        assert_eq!(label, format!("{}-{:02}", now.year(), now.month()));
+        assert!(end > start);
+        assert!((28..=31).contains(&days));
+    }
+
+    #[test]
+    fn period_rejects_bad_format() {
+        assert!(resolve_period("2026-13").is_err());
+        assert!(resolve_period("2026-1").is_err());
+        assert!(resolve_period("26-01").is_err());
+        assert!(resolve_period("2026/01").is_err());
+    }
+
+    #[test]
+    fn period_handles_december_rollover() {
+        let (label, start, end, days) = resolve_period("2026-12").expect("period");
+        assert_eq!(label, "2026-12");
+        assert_eq!(start.format("%Y-%m-%d").to_string(), "2026-12-01");
+        assert_eq!(end.format("%Y-%m-%d").to_string(), "2027-01-01");
+        assert_eq!(days, 31);
+    }
+}

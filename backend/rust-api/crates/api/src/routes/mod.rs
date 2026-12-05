@@ -12,6 +12,7 @@ pub mod contract;
 pub mod health;
 pub mod meta;
 pub mod tenant_iam;
+pub mod tenant_settings;
 pub mod tenant_units;
 
 use axum::{
@@ -57,6 +58,12 @@ pub static MODULES: &[RouteModule] = &[
         protected: tenant_iam::protected_router,
         public_paths: tenant_iam::PUBLIC_PATHS,
         protected_paths: tenant_iam::PROTECTED_PATHS,
+    },
+    RouteModule {
+        public: tenant_settings::public_router,
+        protected: tenant_settings::protected_router,
+        public_paths: tenant_settings::PUBLIC_PATHS,
+        protected_paths: tenant_settings::PROTECTED_PATHS,
     },
     RouteModule {
         public: tenant_units::public_router,
