@@ -2,9 +2,6 @@
 //! access token 1 ngày (`JwtModule` signOptions), refresh token 7 ngày,
 //! refresh payload có `type: 'refresh'` và `tenant_id`.
 //
-// `dead_code`: Cặp sign/verify JWT cho T2.1. Chưa handler nào gọi vì `POST /tenant/auth/login`
-// đang chờ quyết định về bcrypt (xem tasks/todo-rust-migration.md T2.1). Bỏ `allow`
-// ngay khi login được nối.
 use chrono::Utc;
 use domain::Claims;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -58,6 +55,51 @@ pub fn sign_refresh(sub: &str, tenant_id: &str, secret: &str) -> anyhow::Result<
         &EncodingKey::from_secret(secret.as_bytes()),
     )?;
     Ok(token)
+}
+
+/// Refresh token của super admin (platform scope): `{ sub, type, scope, iat, exp }`.
+/// Khớp `refreshAdminSession` trong Nest — không có `tenant_id`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct PlatformRefreshPayload {
+    pub sub: String,
+    #[serde(rename = "type")]
+    pub typ: String,
+    #[serde(default)]
+    pub scope: String,
+    pub iat: usize,
+    pub exp: usize,
+}
+
+pub fn sign_platform_refresh(sub: &str, secret: &str) -> anyhow::Result<String> {
+    let now = Utc::now().timestamp() as usize;
+    let payload = PlatformRefreshPayload {
+        sub: sub.to_string(),
+        typ: "refresh".to_string(),
+        scope: "platform".to_string(),
+        iat: now,
+        exp: now + REFRESH_TOKEN_TTL_SECS as usize,
+    };
+
+    Ok(encode(
+        &Header::new(Algorithm::HS256),
+        &payload,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )?)
+}
+
+pub fn verify_platform_refresh(
+    token: &str,
+    secret: &str,
+) -> anyhow::Result<PlatformRefreshPayload> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = true;
+
+    let data = decode::<PlatformRefreshPayload>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )?;
+    Ok(data.claims)
 }
 
 /// Verify refresh token: kiểm `exp` và trả payload. Sai mọi cách ⇒ lỗi.

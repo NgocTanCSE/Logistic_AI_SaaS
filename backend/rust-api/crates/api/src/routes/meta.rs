@@ -44,6 +44,21 @@ const IMPLEMENTED: &[&str] = &[
     "POST /api/v1/mobile/auth/forgot-password",
     "POST /api/v1/mobile/auth/reset-password",
     "POST /api/v1/api-keys/verify",
+    // B2 — client + admin auth (Google còn pending, xem B1b/B2b).
+    "POST /api/v1/client/auth/login",
+    "POST /api/v1/client/auth/refresh",
+    "POST /api/v1/client/auth/forgot-password",
+    "POST /api/v1/client/auth/reset-password",
+    "POST /api/v1/client/auth/change-password",
+    "GET /api/v1/client/auth/profile",
+    "PATCH /api/v1/client/auth/profile",
+    "POST /api/v1/admin/auth/login",
+    "POST /api/v1/admin/auth/refresh",
+    "POST /api/v1/admin/auth/forgot-password",
+    "POST /api/v1/admin/auth/reset-password",
+    "POST /api/v1/admin/auth/change-password",
+    "GET /api/v1/admin/auth/profile",
+    "PATCH /api/v1/admin/auth/profile",
 ];
 
 /// Không còn route AI synthetic: 8 path cũ không có trong hợp đồng Nest.
@@ -51,7 +66,7 @@ const IMPLEMENTED: &[&str] = &[
 const SYNTHETIC: &[&str] = &[];
 
 const NOTES: &[&str] = &[
-    "Health, meta và 14 route auth đã port; 272 route còn lại trả 501 not_implemented.",
+    "Health, meta và 28 route auth đã port; 258 route còn lại trả 501 not_implemented.",
     "Bảng contract.rs sinh từ controller Nest, đã đổi :id → {id} cho axum 0.8.",
 ];
 
@@ -400,9 +415,9 @@ mod tests {
         assert!(info
             .pending
             .contains(&"GET /api/v1/logistics/drivers/ranking"));
-        // 287 route Nest; 15 route đã port (health + 14 auth) ⇒ còn 272.
-        assert_eq!(info.pending.len(), PENDING.len() - 15);
-        assert_eq!(info.pending.len(), 272);
+        // 287 route Nest; 29 route đã port (health + 28 auth) ⇒ còn 258.
+        assert_eq!(info.pending.len(), PENDING.len() - 29);
+        assert_eq!(info.pending.len(), 258);
     }
 
     #[test]

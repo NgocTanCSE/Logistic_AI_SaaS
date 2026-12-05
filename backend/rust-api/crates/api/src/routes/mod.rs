@@ -37,6 +37,21 @@ const REAL_PATHS: &[&str] = &[
     "/api/v1/mobile/auth/forgot-password",
     "/api/v1/mobile/auth/reset-password",
     "/api/v1/api-keys/verify",
+    // B2 — client + admin auth (Google còn pending).
+    "/api/v1/client/auth/login",
+    "/api/v1/client/auth/google",
+    "/api/v1/client/auth/refresh",
+    "/api/v1/client/auth/forgot-password",
+    "/api/v1/client/auth/reset-password",
+    "/api/v1/client/auth/change-password",
+    "/api/v1/client/auth/profile",
+    "/api/v1/admin/auth/login",
+    "/api/v1/admin/auth/google",
+    "/api/v1/admin/auth/refresh",
+    "/api/v1/admin/auth/forgot-password",
+    "/api/v1/admin/auth/reset-password",
+    "/api/v1/admin/auth/change-password",
+    "/api/v1/admin/auth/profile",
 ];
 
 /// Nhánh công khai: health, meta, login + route public chưa port (501).

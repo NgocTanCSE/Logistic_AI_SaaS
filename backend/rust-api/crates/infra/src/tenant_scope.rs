@@ -132,6 +132,15 @@ where
         return envelope(StatusCode::UNAUTHORIZED);
     };
 
+    // Request platform (super admin): token có `schema_name = "public"`, không có
+    // tenant. Nest bỏ qua transaction cho đúng trường hợp này.
+    if claims.tenant_id.is_empty()
+        || claims.schema_name.is_empty()
+        || claims.schema_name == "public"
+    {
+        return next.run(request).await;
+    }
+
     let tx = match open_tenant_tx(state.db_pool(), &claims).await {
         Ok(tx) => tx,
         Err(status) => return envelope(status),

@@ -65,8 +65,12 @@ pub async fn authenticate(
     };
 
     // Tenant isolation: the schema name comes from the token, never from a
-    // header or query parameter.
-    if decoded.claims.tenant_slug.is_empty() {
+    // header or query parameter. Token super admin (platform) không có tenant
+    // nhưng có `schema_name = "public"`.
+    let claims = &decoded.claims;
+    let has_tenant = !claims.tenant_slug.is_empty() || !claims.schema_name.is_empty();
+    let is_platform = claims.role == "SUPER_ADMIN" && claims.schema_name == "public";
+    if claims.sub.is_empty() || (!has_tenant && !is_platform) {
         return unauthorized();
     }
 

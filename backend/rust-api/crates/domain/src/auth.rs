@@ -324,7 +324,10 @@ pub struct Claims {
     pub sub: String,
     pub email: String,
     pub role: String,
+    /// Token super admin (platform) không có tenant; để `default` cho deserialize.
+    #[serde(default)]
     pub tenant_id: String,
+    #[serde(default)]
     pub tenant_slug: String,
     /// Schema PostgreSQL thật (`Tenant.dbSchemaName`). Token cũ có thể thiếu;
     /// khi đó `tenant_scope` fallback về `tenant_slug`.

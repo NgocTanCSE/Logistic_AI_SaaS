@@ -70,6 +70,17 @@ pub fn public_router() -> Router<AppState> {
         .route("/mobile/auth/forgot-password", post(tenant_forgot))
         .route("/mobile/auth/reset-password", post(tenant_reset))
         .route("/api-keys/verify", post(verify_api_key))
+        // B2 — client + admin (Google còn 501, xem B1b/B2b).
+        .route("/client/auth/login", post(client_login))
+        .route("/client/auth/google", post(google_pending))
+        .route("/client/auth/refresh", post(client_refresh))
+        .route("/client/auth/forgot-password", post(tenant_forgot))
+        .route("/client/auth/reset-password", post(tenant_reset))
+        .route("/admin/auth/login", post(admin_login))
+        .route("/admin/auth/google", post(google_pending))
+        .route("/admin/auth/refresh", post(admin_refresh))
+        .route("/admin/auth/forgot-password", post(admin_forgot))
+        .route("/admin/auth/reset-password", post(admin_reset))
 }
 
 pub fn protected_router() -> Router<AppState> {
@@ -78,6 +89,16 @@ pub fn protected_router() -> Router<AppState> {
         .route(
             "/tenant/auth/profile",
             get(get_profile).patch(update_profile),
+        )
+        .route("/client/auth/change-password", post(change_password))
+        .route(
+            "/client/auth/profile",
+            get(get_profile).patch(update_profile),
+        )
+        .route("/admin/auth/change-password", post(admin_change_password))
+        .route(
+            "/admin/auth/profile",
+            get(admin_profile).patch(admin_update_profile),
         )
 }
 
@@ -149,6 +170,32 @@ struct ProfileResponse {
     phone: Option<String>,
     status: String,
     role: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminLoginResponse {
+    ok: bool,
+    access_token: String,
+    refresh_token: String,
+    role: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminProfileResponse {
+    id: String,
+    email: String,
+    full_name: String,
+    status: String,
+}
+
+struct SystemAdminRow {
+    id: String,
+    email: String,
+    password_hash: String,
+    full_name: String,
+    status: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -941,6 +988,315 @@ async fn verify_api_key(
     }))
 }
 
+async fn client_login(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<MobileLoginResponse>, ApiError> {
+    throttle(&state, peer, "client-login", 5)?;
+    // Customer portal không gửi `x-portal`; portal do route quyết định, đúng Nest.
+    let slug = required_slug(&headers)?;
+    let (email, password) = credentials(&body)?;
+    let session = login_tenant(&state, &slug, &email, &password, "customer").await?;
+
+    Ok(Json(MobileLoginResponse {
+        ok: true,
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        role: session.role,
+    }))
+}
+
+async fn client_refresh(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<RefreshResponse>, ApiError> {
+    refresh_response(&state, peer, &body, "customer").await
+}
+
+fn admin_claims(admin: &SystemAdminRow) -> Claims {
+    Claims {
+        sub: admin.id.clone(),
+        email: admin.email.clone(),
+        role: "SUPER_ADMIN".to_string(),
+        tenant_id: String::new(),
+        tenant_slug: String::new(),
+        schema_name: "public".to_string(),
+        roles: vec!["SUPER_ADMIN".to_string()],
+        permissions: Vec::new(),
+        iat: 0,
+        exp: 0,
+    }
+}
+
+async fn find_admin_by_email(
+    pool: &PgPool,
+    email: &str,
+) -> Result<Option<SystemAdminRow>, ApiError> {
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT id, email, password_hash, full_name, status
+           FROM system_admins WHERE lower(email) = lower($1) LIMIT 1"#,
+    )
+    .bind(email)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(
+        |(id, email, password_hash, full_name, status)| SystemAdminRow {
+            id,
+            email,
+            password_hash,
+            full_name,
+            status,
+        },
+    ))
+}
+
+async fn find_admin_by_id(pool: &PgPool, id: &str) -> Result<Option<SystemAdminRow>, ApiError> {
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT id, email, password_hash, full_name, status
+           FROM system_admins WHERE id = $1 LIMIT 1"#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(
+        |(id, email, password_hash, full_name, status)| SystemAdminRow {
+            id,
+            email,
+            password_hash,
+            full_name,
+            status,
+        },
+    ))
+}
+
+async fn admin_login(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<AdminLoginResponse>, ApiError> {
+    throttle(&state, peer, "admin-login", 5)?;
+    let (email, password) = credentials(&body)?;
+
+    let admin = find_admin_by_email(&state.db, &email)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+
+    // Tài khoản Google-only có hash rỗng ⇒ không đăng nhập bằng mật khẩu được.
+    if admin.password_hash.is_empty() || !bcrypt_verify(password, admin.password_hash.clone()).await
+    {
+        return Err(ApiError::Unauthorized);
+    }
+    if admin.status != "ACTIVE" {
+        return Err(ApiError::Forbidden);
+    }
+
+    let claims = admin_claims(&admin);
+    Ok(Json(AdminLoginResponse {
+        ok: true,
+        access_token: jwt::sign_access(&claims, &state.config.jwt_secret)
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        refresh_token: jwt::sign_platform_refresh(&admin.id, &state.config.jwt_secret)
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        role: "SUPER_ADMIN".to_string(),
+    }))
+}
+
+async fn admin_refresh(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<AdminLoginResponse>, ApiError> {
+    throttle(&state, peer, "admin-refresh", 10)?;
+    let token = body_string(&body, "refreshToken")
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("Missing refresh token".to_string()))?;
+
+    let payload = jwt::verify_platform_refresh(&token, &state.config.jwt_secret)
+        .map_err(|_| ApiError::Unauthorized)?;
+
+    // BẮT BUỘC `scope = "platform"`. Không có kiểm này thì refresh token của
+    // tenant (cũng có `type = "refresh"`) sẽ mint được access token SUPER_ADMIN.
+    // Nest chấp nhận thêm token cũ thiếu `scope`; ở đây không, vì token super
+    // admin cũ cũng chỉ sống 7 ngày và không có trong môi trường mới.
+    if payload.typ != "refresh" || payload.sub.is_empty() || payload.scope != "platform" {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let admin = find_admin_by_id(&state.db, &payload.sub)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    if admin.status != "ACTIVE" {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let claims = admin_claims(&admin);
+    Ok(Json(AdminLoginResponse {
+        ok: true,
+        access_token: jwt::sign_access(&claims, &state.config.jwt_secret)
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        refresh_token: jwt::sign_platform_refresh(&admin.id, &state.config.jwt_secret)
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        role: "SUPER_ADMIN".to_string(),
+    }))
+}
+
+async fn admin_forgot(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    throttle(&state, peer, "admin-forgot", 3)?;
+    let email = body_string(&body, "email").unwrap_or_default();
+    let message = MessageResponse {
+        ok: true,
+        message: "If this email exists, a reset link has been sent.".to_string(),
+    };
+
+    if let Some(admin) = find_admin_by_email(&state.db, &email).await? {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let expiry = Utc::now() + chrono::Duration::minutes(RESET_TOKEN_TTL_MINUTES);
+        sqlx::query(
+            "UPDATE system_admins SET reset_token = $2, reset_token_expiry = $3 WHERE id = $1",
+        )
+        .bind(&admin.id)
+        .bind(&token)
+        .bind(expiry)
+        .execute(&state.db)
+        .await?;
+        tracing::warn!("reset token super admin đã tạo nhưng email delivery chưa port");
+    }
+
+    Ok(Json(message))
+}
+
+async fn admin_reset(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    throttle(&state, peer, "admin-reset", 5)?;
+    let email = body_string(&body, "email").unwrap_or_default();
+    let token = body_string(&body, "token").unwrap_or_default();
+    let password = body_string(&body, "password").unwrap_or_default();
+    require_password(&password)?;
+
+    let admin = find_admin_by_email(&state.db, &email)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest("Invalid or expired reset token.".to_string()))?;
+
+    let stored: Option<(Option<String>, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT reset_token, reset_token_expiry FROM system_admins WHERE id = $1")
+            .bind(&admin.id)
+            .fetch_optional(&state.db)
+            .await?;
+
+    let valid = stored
+        .map(|(stored_token, expiry)| {
+            stored_token.as_deref() == Some(token.as_str())
+                && expiry.map(|value| value > Utc::now()).unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !valid {
+        return Err(ApiError::BadRequest(
+            "Invalid or expired reset token.".to_string(),
+        ));
+    }
+
+    let password_hash = bcrypt_hash(password).await?;
+    sqlx::query(
+        "UPDATE system_admins SET password_hash = $2, reset_token = NULL, \
+         reset_token_expiry = NULL WHERE id = $1",
+    )
+    .bind(&admin.id)
+    .bind(&password_hash)
+    .execute(&state.db)
+    .await?;
+
+    Ok(Json(MessageResponse {
+        ok: true,
+        message: "Password has been reset successfully.".to_string(),
+    }))
+}
+
+async fn admin_change_password(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let old_password = body_string(&body, "oldPassword").unwrap_or_default();
+    let new_password = body_string(&body, "newPassword").unwrap_or_default();
+    require_password(&new_password)?;
+
+    let admin = find_admin_by_id(&state.db, &user.0.sub)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+
+    // Nest đối chiếu hash hiện tại; tài khoản Google-only có hash rỗng nên
+    // không thể đổi mật khẩu bằng mật khẩu cũ.
+    if admin.password_hash.is_empty()
+        || !bcrypt_verify(old_password, admin.password_hash.clone()).await
+    {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let password_hash = bcrypt_hash(new_password).await?;
+    sqlx::query("UPDATE system_admins SET password_hash = $2 WHERE id = $1")
+        .bind(&admin.id)
+        .bind(&password_hash)
+        .execute(&state.db)
+        .await?;
+
+    Ok(Json(MessageResponse {
+        ok: true,
+        message: "Password changed successfully.".to_string(),
+    }))
+}
+
+async fn admin_profile(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<AdminProfileResponse>, ApiError> {
+    let admin = find_admin_by_id(&state.db, &user.0.sub)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+
+    Ok(Json(AdminProfileResponse {
+        id: admin.id,
+        email: admin.email,
+        full_name: admin.full_name,
+        status: admin.status,
+    }))
+}
+
+async fn admin_update_profile(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let full_name = body_string(&body, "fullName").filter(|value| !value.trim().is_empty());
+
+    let result =
+        sqlx::query("UPDATE system_admins SET full_name = COALESCE($2, full_name) WHERE id = $1")
+            .bind(&user.0.sub)
+            .bind(full_name)
+            .execute(&state.db)
+            .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(ApiError::Unauthorized);
+    }
+
+    Ok(Json(MessageResponse {
+        ok: true,
+        message: "Profile updated.".to_string(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,6 +1341,29 @@ mod tests {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|value| value.is_ascii_hexdigit()));
+    }
+
+    /// Chống leo thang đặc quyền: refresh token của tenant cũng có
+    /// `type = "refresh"`, nhưng thiếu `scope = "platform"` nên không được dùng
+    /// để mint access token SUPER_ADMIN.
+    #[test]
+    fn tenant_refresh_token_cannot_pass_platform_check() {
+        let secret = "test-secret-must-be-at-least-32-chars-long";
+        let token = jwt::sign_refresh("tenant-user", "tenant-1", secret).expect("sign");
+
+        let payload = jwt::verify_platform_refresh(&token, secret).expect("deserialize");
+        assert_ne!(payload.scope, "platform");
+        assert_eq!(payload.typ, "refresh");
+    }
+
+    #[test]
+    fn platform_refresh_token_round_trips() {
+        let secret = "test-secret-must-be-at-least-32-chars-long";
+        let token = jwt::sign_platform_refresh("admin-1", secret).expect("sign");
+        let payload = jwt::verify_platform_refresh(&token, secret).expect("verify");
+        assert_eq!(payload.sub, "admin-1");
+        assert_eq!(payload.scope, "platform");
+        assert_eq!(payload.typ, "refresh");
     }
 
     #[tokio::test]

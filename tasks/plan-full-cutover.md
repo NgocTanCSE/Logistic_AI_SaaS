@@ -80,11 +80,11 @@ Ký hiệu: **[ ]** chưa làm · **[~]** đang làm · **[x]** xong · **[!]** 
 | **B0** | Khung route đúng hợp đồng: `contract.rs` 287 route method+path, `{id}`, bỏ `any(guard)`, xoá 87 path thừa + 8 route AI phantom, test parity 2 chiều, test dựng router | 0 | R1 | — | [x] |
 | **B1a** | Auth public + tenant + mobile (trừ Google) + verify API key: login bcrypt, refresh, forgot/reset/change password, profile, danh sách tenant | 14 | R1 | B0 | [x] |
 | B1b | Google login tenant + mobile (verify ID token, client id) | 2 | R1 | B1a | [ ] |
-| B2a | Auth client + admin (trừ Google) | 14 | R1 | B1a | [ ] |
-| B2b | Google login client + admin | 2 | R1 | B2a | [ ] |
-| B3 | Tenant users / roles / branches | 16 | R1 | B1 | [ ] |
+| **B2a** | Auth client + admin (trừ Google): login bcrypt (system_admin + tenant customer), refresh platform scope, forgot/reset/change password, profile | 14 | R1 | B1a | [x] |
+| B2b | Google login client + admin (verify ID token, allow-list super admin) | 2 | R1 | B2a | [ ] |
+| B3 | Tenant users / roles / branches | 16 | R1 | B2a | [ ] |
 | B4 | Tenant settings / feature-flags / audit / billing / dashboard / reports | 19 | R1 | B3 | [ ] |
-| B5 | Orders: list, detail, tạo, sửa, huỷ, status, assign-trip, partial, reschedule, live, SLA, bulk-upload, tracking, order-auth | 16 | R1 | B2 | [ ] |
+| B5 | Orders: list, detail, tạo, sửa, huỷ, status, assign-trip, partial, reschedule, live, SLA, bulk-upload, tracking, order-auth | 16 | R1 | B2a | [ ] |
 | B6 | Returns + clients + webhooks (đơn hàng) | 16 | R1 | B5 | [ ] |
 | B7 | WMS master data: products, locations, bins | 17 | R2 | B0 | [ ] |
 | B8 | Warehouses + branches + inventory | 18 | R2 | B7 | [ ] |
@@ -225,6 +225,7 @@ nếu quota cho phép. Không tính 01/01/2027.
 | 05/12/2026 | M0 | 3 trang + layout-check pass; sửa `meta.rs` báo pending sai (đang tính cả route đã port) | xem `git log` |
 | 05/12/2026 | B0 | `contract.rs` 287/287 route khớp Nest, 0 thừa/0 thiếu; xoá 10 file stub + 8 route AI phantom; test router không panic; 17 test Node + 37 test Rust pass | xem `git log` |
 | 05/12/2026 | B1a | Login bcrypt, refresh 7 ngày, forgot/reset/change password, profile, tenant picker, verify API key; `Claims` thêm `schema_name`/`roles`; tenant_scope dùng schema thật; 17 test Node + 44 test Rust pass | xem `git log` |
+| 05/12/2026 | B2a | Login client (portal customer) + super admin (`system_admins`), refresh platform scope riêng, reset/change password admin, profile; chặn leo thang đặc quyền khi refresh token tenant dùng vào route admin; 17 Node + 46 Rust pass | xem `git log` |
 
 ### Việc làm ngay sau tài liệu này
 
