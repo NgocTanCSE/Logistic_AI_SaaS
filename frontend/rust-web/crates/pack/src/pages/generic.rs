@@ -4,7 +4,6 @@ use leptos::prelude::*;
 use shared::auth::Portal;
 use shell::ResourcePage;
 
-
 #[component]
 pub fn PackLogs() -> impl IntoView {
     view! {
@@ -26,4 +25,3 @@ pub fn PackLogs() -> impl IntoView {
         />
     }
 }
-

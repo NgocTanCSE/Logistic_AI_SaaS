@@ -457,7 +457,14 @@ pub fn spec_for(path: &str) -> Option<Spec> {
                 ColumnDef::new("Lúc", Cell::DateTime("createdAt")).least(),
             ],
             status_key: Some("status"),
-            status_options: &["PENDING", "SUBMITTED", "APPROVED", "REJECTED", "RECONCILED", "SETTLED"],
+            status_options: &[
+                "PENDING",
+                "SUBMITTED",
+                "APPROVED",
+                "REJECTED",
+                "RECONCILED",
+                "SETTLED",
+            ],
             empty_title: "Chưa có quyết toán",
             empty_description: "Quyết toán sinh ra khi tài xế nộp tiền.",
         }),
@@ -466,10 +473,7 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             title: "Báo cáo tài chính",
             description: "Doanh thu, chi phí và lợi nhuận trong tháng.",
             endpoint: "/tenant/reports/costs",
-            fields: &[
-                ("period", "Kỳ"),
-                ("total", "Tổng chi phí"),
-            ],
+            fields: &[("period", "Kỳ"), ("total", "Tổng chi phí")],
         }),
         "/admin/billing" => object(ObjectSpec {
             eyebrow: "QUẢN TRỊ · GÓI DỊCH VỤ",

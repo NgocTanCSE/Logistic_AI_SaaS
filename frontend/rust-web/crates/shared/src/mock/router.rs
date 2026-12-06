@@ -351,6 +351,9 @@ fn special_route(
         ("GET", "/inventory/cycle-counts") => Some(Ok(collection(store, "cycle_counts", empty))),
         ("GET", "/inventory/adjustments") => Some(Ok(collection(store, "adjustments", empty))),
         ("GET", "/inventory/ops/pack-log") => Some(Ok(collection(store, "pack_logs", empty))),
+        // Ghi nhật ký đóng kiện: mock giữ đúng collection `pack_logs`, không rơi
+        // vào nhánh CRUD `inventory` (nơi "ops" bị hiểu là id).
+        ("POST", "/inventory/ops/pack-log") => Some(Ok(create_pack_log(store, body))),
         ("GET", "/inventory/ops/equipment/logs") => {
             Some(Ok(collection(store, "equipment_logs", empty)))
         }
@@ -789,6 +792,29 @@ fn events_for(status: &str) -> Vec<Value> {
     }
     rows.reverse();
     rows
+}
+
+fn create_pack_log(store: &mut Store, body: Option<&Value>) -> Value {
+    let number = store.collection("pack_logs").len() + 1;
+    let order_id = body
+        .and_then(|value| value.get("orderId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let tracking = store
+        .find("orders", order_id)
+        .and_then(|order| order.get("trackingCode").cloned())
+        .unwrap_or(Value::Null);
+    let row = json!({
+        "id": format!("pack-log-{number}"),
+        "orderId": order_id,
+        "trackingCode": tracking,
+        "warehouseId": "warehouse-1",
+        "deviceId": body.and_then(|value| value.get("deviceId")).cloned().unwrap_or(Value::Null),
+        "weightGrams": body.and_then(|value| value.get("weightGrams")).cloned().unwrap_or(Value::Null),
+        "createdAt": crate::mock::now_iso(),
+    });
+    store.insert("pack_logs", row.clone());
+    row
 }
 
 fn create_api_key(store: &mut Store, body: Option<&Value>) -> Value {
