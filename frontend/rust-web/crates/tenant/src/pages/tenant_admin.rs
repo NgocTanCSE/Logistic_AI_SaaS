@@ -2,8 +2,8 @@
 
 use leptos::prelude::*;
 
-use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 use shared::auth::Portal;
+use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 
 const CLIENT_FIELDS: &[FormField] = &[FormField::text(
     "Tên khách hàng",

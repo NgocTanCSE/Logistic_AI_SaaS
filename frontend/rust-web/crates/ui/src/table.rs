@@ -24,12 +24,18 @@ impl Column {
 
     /// Ẩn dưới `sm` (640px).
     pub const fn from_sm(label: &'static str) -> Self {
-        Self { label, class: "hidden sm:table-cell" }
+        Self {
+            label,
+            class: "hidden sm:table-cell",
+        }
     }
 
     /// Ẩn dưới `lg` (1024px) — cho cột ít quan trọng nhất.
     pub const fn from_lg(label: &'static str) -> Self {
-        Self { label, class: "hidden lg:table-cell" }
+        Self {
+            label,
+            class: "hidden lg:table-cell",
+        }
     }
 }
 

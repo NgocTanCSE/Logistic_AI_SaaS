@@ -2,16 +2,17 @@
 
 use leptos::prelude::*;
 
-use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 use shared::auth::Portal;
+use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 
 const WEBHOOK_FIELDS: &[FormField] = &[
-    FormField::text("URL nhận sự kiện", "url", true, "https://example.com/webhooks/smartlogi"),
-    FormField::list(
-        "Sự kiện",
-        "events",
-        "order.created, order.status_changed",
+    FormField::text(
+        "URL nhận sự kiện",
+        "url",
+        true,
+        "https://example.com/webhooks/smartlogi",
     ),
+    FormField::list("Sự kiện", "events", "order.created, order.status_changed"),
 ];
 
 #[component]

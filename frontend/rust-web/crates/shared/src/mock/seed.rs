@@ -147,10 +147,30 @@ fn seed_order_items() -> Vec<Value> {
 
 fn seed_users() -> Vec<Value> {
     let rows = [
-        ("Nguyễn Thị Lan", "lan.nguyen@demo.vn", "TENANT_ADMIN", "ACTIVE"),
-        ("Trần Văn Minh", "minh.tran@demo.vn", "LOGISTICS_MANAGER", "ACTIVE"),
-        ("Lê Hoàng Yến", "yen.le@demo.vn", "WAREHOUSE_MANAGER", "ACTIVE"),
-        ("Phạm Quốc Bảo", "bao.pham@demo.vn", "WAREHOUSE_STAFF", "ACTIVE"),
+        (
+            "Nguyễn Thị Lan",
+            "lan.nguyen@demo.vn",
+            "TENANT_ADMIN",
+            "ACTIVE",
+        ),
+        (
+            "Trần Văn Minh",
+            "minh.tran@demo.vn",
+            "LOGISTICS_MANAGER",
+            "ACTIVE",
+        ),
+        (
+            "Lê Hoàng Yến",
+            "yen.le@demo.vn",
+            "WAREHOUSE_MANAGER",
+            "ACTIVE",
+        ),
+        (
+            "Phạm Quốc Bảo",
+            "bao.pham@demo.vn",
+            "WAREHOUSE_STAFF",
+            "ACTIVE",
+        ),
         ("Võ Thu Hà", "ha.vo@demo.vn", "ACCOUNTANT", "ACTIVE"),
         ("Đặng Minh Tuấn", "tuan.dang@demo.vn", "DRIVER", "INACTIVE"),
     ];
@@ -180,7 +200,12 @@ fn seed_roles() -> Vec<Value> {
             "LOGISTICS_MANAGER",
             "Quản lý vận tải",
             true,
-            vec!["trips:read", "trips:dispatch", "vehicles:manage", "orders:read"],
+            vec![
+                "trips:read",
+                "trips:dispatch",
+                "vehicles:manage",
+                "orders:read",
+            ],
         ),
         (
             "WAREHOUSE_MANAGER",
@@ -194,8 +219,18 @@ fn seed_roles() -> Vec<Value> {
             true,
             vec!["inventory:read", "tasks:read", "pack-station:scan"],
         ),
-        ("ACCOUNTANT", "Kế toán", false, vec!["billing:read", "reports:read"]),
-        ("DRIVER", "Tài xế", true, vec!["trips:read", "mobile:sync:pull"]),
+        (
+            "ACCOUNTANT",
+            "Kế toán",
+            false,
+            vec!["billing:read", "reports:read"],
+        ),
+        (
+            "DRIVER",
+            "Tài xế",
+            true,
+            vec!["trips:read", "mobile:sync:pull"],
+        ),
     ];
 
     rows.iter()
@@ -217,10 +252,30 @@ fn seed_roles() -> Vec<Value> {
 
 fn seed_branches() -> Vec<Value> {
     let rows = [
-        ("CN-HCM", "Chi nhánh Hồ Chí Minh", "12 Lê Lợi, Quận 1", "HUB"),
-        ("CN-HN", "Chi nhánh Hà Nội", "45 Nguyễn Huệ, Hoàn Kiếm", "HUB"),
-        ("CN-DN", "Chi nhánh Đà Nẵng", "88 Bạch Đằng, Hải Châu", "SPOKE"),
-        ("CN-CT", "Chi nhánh Cần Thơ", "7 Hòa Bình, Ninh Kiều", "SPOKE"),
+        (
+            "CN-HCM",
+            "Chi nhánh Hồ Chí Minh",
+            "12 Lê Lợi, Quận 1",
+            "HUB",
+        ),
+        (
+            "CN-HN",
+            "Chi nhánh Hà Nội",
+            "45 Nguyễn Huệ, Hoàn Kiếm",
+            "HUB",
+        ),
+        (
+            "CN-DN",
+            "Chi nhánh Đà Nẵng",
+            "88 Bạch Đằng, Hải Châu",
+            "SPOKE",
+        ),
+        (
+            "CN-CT",
+            "Chi nhánh Cần Thơ",
+            "7 Hòa Bình, Ninh Kiều",
+            "SPOKE",
+        ),
     ];
 
     rows.iter()
@@ -246,7 +301,11 @@ fn seed_branches() -> Vec<Value> {
 
 fn seed_warehouses() -> Vec<Value> {
     let rows = [
-        ("KHO-HCM-01", "Kho trung tâm Hồ Chí Minh", "KCN Tân Bình, TP.HCM"),
+        (
+            "KHO-HCM-01",
+            "Kho trung tâm Hồ Chí Minh",
+            "KCN Tân Bình, TP.HCM",
+        ),
         ("KHO-HN-01", "Kho trung tâm Hà Nội", "KCN Sài Đồng, Hà Nội"),
         ("KHO-DN-01", "Kho miền Trung", "KCN Hòa Khánh, Đà Nẵng"),
     ];
@@ -435,7 +494,13 @@ fn seed_api_keys() -> Vec<Value> {
 }
 
 fn seed_trips() -> Vec<Value> {
-    let statuses = ["PLANNED", "DISPATCHED", "IN_PROGRESS", "COMPLETED", "CANCELLED"];
+    let statuses = [
+        "PLANNED",
+        "DISPATCHED",
+        "IN_PROGRESS",
+        "COMPLETED",
+        "CANCELLED",
+    ];
 
     (0..8)
         .map(|index| {
@@ -469,24 +534,32 @@ fn seed_vehicles() -> Vec<Value> {
 
     rows.iter()
         .enumerate()
-        .map(|(index, (plate, vehicle_type, capacity_kg, capacity_cbm, status))| {
-            json!({
-                "id": format!("vehicle-{}", index + 1),
-                "plateNumber": plate,
-                "type": vehicle_type,
-                "capacityKg": capacity_kg,
-                "capacityCbm": capacity_cbm,
-                "status": status,
-                "createdAt": day(index % 5),
-                "updatedAt": day(index % 5),
-            })
-        })
+        .map(
+            |(index, (plate, vehicle_type, capacity_kg, capacity_cbm, status))| {
+                json!({
+                    "id": format!("vehicle-{}", index + 1),
+                    "plateNumber": plate,
+                    "type": vehicle_type,
+                    "capacityKg": capacity_kg,
+                    "capacityCbm": capacity_cbm,
+                    "status": status,
+                    "createdAt": day(index % 5),
+                    "updatedAt": day(index % 5),
+                })
+            },
+        )
         .collect()
 }
 
 fn seed_drivers() -> Vec<Value> {
     let rows = [
-        ("Nguyễn Văn Hùng", "0911223344", "C", "AVAILABLE", "51C-123.45"),
+        (
+            "Nguyễn Văn Hùng",
+            "0911223344",
+            "C",
+            "AVAILABLE",
+            "51C-123.45",
+        ),
         ("Trần Đức Long", "0922334455", "C", "ON_TRIP", "51C-678.90"),
         ("Lê Quốc Khánh", "0933445566", "B2", "AVAILABLE", ""),
         ("Phạm Anh Dũng", "0944556677", "C", "OFF_DUTY", ""),
@@ -514,7 +587,14 @@ fn seed_drivers() -> Vec<Value> {
 }
 
 fn seed_returns() -> Vec<Value> {
-    let statuses = ["PENDING", "APPROVED", "PICKUP_SCHEDULED", "INSPECTED", "REFUNDED", "REJECTED"];
+    let statuses = [
+        "PENDING",
+        "APPROVED",
+        "PICKUP_SCHEDULED",
+        "INSPECTED",
+        "REFUNDED",
+        "REJECTED",
+    ];
 
     (0..7)
         .map(|index| {
@@ -562,7 +642,11 @@ fn seed_notifications() -> Vec<Value> {
 
 fn seed_invoices() -> Vec<Value> {
     let statuses = ["PAID", "PENDING", "OVERDUE", "VOID"];
-    let clients = ["Công ty TNHH An Phát", "Cửa hàng Minh Anh", "Chuỗi bán lẻ SunMart"];
+    let clients = [
+        "Công ty TNHH An Phát",
+        "Cửa hàng Minh Anh",
+        "Chuỗi bán lẻ SunMart",
+    ];
 
     (0..6)
         .map(|index| {
@@ -638,7 +722,11 @@ fn seed_audit_logs() -> Vec<Value> {
 fn seed_sos() -> Vec<Value> {
     let rows = [
         ("SOS-0001", "OPEN", "Xe hỏng giữa đường, cần hỗ trợ"),
-        ("SOS-0002", "ACKNOWLEDGED", "Khách không nhận hàng, yêu cầu hỗ trợ"),
+        (
+            "SOS-0002",
+            "ACKNOWLEDGED",
+            "Khách không nhận hàng, yêu cầu hỗ trợ",
+        ),
         ("SOS-0003", "RESOLVED", "Đã xử lý xong"),
     ];
 
@@ -793,7 +881,12 @@ fn seed_clients() -> Vec<Value> {
 
 fn seed_tenants() -> Vec<Value> {
     let rows = [
-        ("SmartLogi Demo", "demo_logistics_vn", "ACTIVE", "Gói Vận hành"),
+        (
+            "SmartLogi Demo",
+            "demo_logistics_vn",
+            "ACTIVE",
+            "Gói Vận hành",
+        ),
         ("An Phát Logistics", "an_phat", "ACTIVE", "Gói Cơ bản"),
         ("SunMart Retail", "sunmart", "PENDING", "Gói Vận hành"),
         ("Minh Anh Shop", "minh_anh", "SUSPENDED", "Gói Cơ bản"),
@@ -855,26 +948,36 @@ fn seed_ai_feedbacks() -> Vec<Value> {
 
     rows.iter()
         .enumerate()
-        .map(|(index, (model, resource_type, prediction, corrected, used))| {
-            json!({
-                "id": format!("feedback-{}", index + 1),
-                "modelId": model,
-                "resourceType": resource_type,
-                "resourceId": format!("{resource_type}-{}", index + 1),
-                "aiPrediction": prediction,
-                "humanCorrected": corrected,
-                "confidence": 0.9,
-                "isUsedForTrain": used,
-                "createdAt": day(index % 5),
-            })
-        })
+        .map(
+            |(index, (model, resource_type, prediction, corrected, used))| {
+                json!({
+                    "id": format!("feedback-{}", index + 1),
+                    "modelId": model,
+                    "resourceType": resource_type,
+                    "resourceId": format!("{resource_type}-{}", index + 1),
+                    "aiPrediction": prediction,
+                    "humanCorrected": corrected,
+                    "confidence": 0.9,
+                    "isUsedForTrain": used,
+                    "createdAt": day(index % 5),
+                })
+            },
+        )
         .collect()
 }
 
 fn seed_client_webhooks() -> Vec<Value> {
     let rows = [
-        ("https://hooks.anphat.vn/smartlogi", vec!["order.created", "order.status_changed"], true),
-        ("https://sunmart.vn/api/webhooks/logistics", vec!["order.status_changed"], false),
+        (
+            "https://hooks.anphat.vn/smartlogi",
+            vec!["order.created", "order.status_changed"],
+            true,
+        ),
+        (
+            "https://sunmart.vn/api/webhooks/logistics",
+            vec!["order.status_changed"],
+            false,
+        ),
     ];
 
     rows.iter()
@@ -935,7 +1038,10 @@ mod tests {
         populate(&mut collections);
         let orders = collections.get("orders").expect("orders");
         for order in orders {
-            let code = order.get("trackingCode").and_then(Value::as_str).unwrap_or("");
+            let code = order
+                .get("trackingCode")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             assert!(code.starts_with("SLG-20261205-"), "mã sai: {code}");
             assert_eq!(code.len(), 19);
         }
@@ -974,7 +1080,10 @@ mod tests {
     fn timestamps_are_iso_8601() {
         for order in seed_orders() {
             let created = order.get("createdAt").and_then(Value::as_str).unwrap_or("");
-            assert!(chrono_like_iso(created), "createdAt không phải ISO: {created}");
+            assert!(
+                chrono_like_iso(created),
+                "createdAt không phải ISO: {created}"
+            );
         }
     }
 

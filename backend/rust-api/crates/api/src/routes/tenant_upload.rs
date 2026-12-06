@@ -1,10 +1,12 @@
-//! Upload nhiều đơn (CSV), đối soát sao kê ngân hàng (CSV), Stripe payment-intent
-//! và Stripe webhook.
+//! Upload nhiều đơn (CSV/Excel), đối soát sao kê ngân hàng (CSV), Stripe
+//! payment-intent và Stripe webhook.
 //!
-//! **Vì sao chỉ CSV:** Nest đọc `.xlsx` bằng `exceljs`/`xlsx`. Rust chưa có
-//! crate đọc Excel trong workspace và thêm crate mới phải được duyệt, nên route
-//! nhận CSV và từ chối `.xlsx` bằng 400 kèm hướng dẫn ("xuất CSV"). Không âm
-//! thầm coi file Excel là CSV rỗng — người dùng sẽ tưởng đã import thành công.
+//! **CSV và Excel:** `.csv` đọc bằng bộ tách RFC 4180 viết tay (không kéo crate
+//! `csv`); `.xlsx` đọc bằng `calamine` — thư viện thuần Rust, đọc sheet đầu tiên
+//! thành chuỗi, nên cả hai định dạng đi qua cùng một bước kiểm cột. `.xls` nhị phân
+//! cũ (BIFF) không dùng `calamine` được ổn định, vẫn trả 400 kèm hướng dẫn xuất
+//! `.xlsx`/`.csv`. Không âm thầm coi file Excel là CSV rỗng — người dùng sẽ tưởng
+//! đã import thành công.
 //!
 //! **Stripe:** dùng REST API qua `reqwest` (không cần SDK). Webhook verify chữ
 //! ký HMAC-SHA256 đúng chuẩn `v1=` của Stripe trên chuỗi `timestamp.payload`.
@@ -80,14 +82,81 @@ async fn read_file(multipart: &mut Multipart, field: &str) -> Result<(String, Ve
     Err(ApiError::BadRequest("Thiếu file tải lên.".to_string()))
 }
 
-fn reject_excel(file_name: &str) -> Result<(), ApiError> {
+/// Đuôi file tải lên có thuộc nhóm đọc được không. Chỉ `.xls` (BIFF cũ) bị từ
+/// chối vì `calamine` không đọc ổn định trên mọi biến thể; đổi sang `.xlsx`.
+fn check_extension(file_name: &str) -> Result<(), ApiError> {
     let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".xlsx") || lower.ends_with(".xls") {
+    if lower.ends_with(".xls") {
         return Err(ApiError::BadRequest(
-            "rust-api chưa đọc được Excel; xuất file CSV rồi tải lại.".to_string(),
+            "`.xls` cũ chưa đọc được; lưu lại thành `.xlsx` hoặc `.csv` rồi tải lại.".to_string(),
         ));
     }
     Ok(())
+}
+
+fn is_xlsx(file_name: &str) -> bool {
+    file_name.to_ascii_lowercase().ends_with(".xlsx")
+}
+
+/// Đọc sheet đầu tiên của `.xlsx` thành bảng chuỗi giống `parse_csv`.
+///
+/// Ô trống thành chuỗi rỗng; số nguyên dạng `1.250000` được cắt thành `1250`
+/// để `codAmount` parse được. Dòng hoàn toàn trống bị bỏ, cùng quy tắc CSV.
+pub fn parse_xlsx(bytes: &[u8]) -> Result<Vec<Vec<String>>, ApiError> {
+    use calamine::{open_workbook_from_rs, Reader, Xlsx};
+    use std::io::Cursor;
+
+    let cursor = Cursor::new(bytes);
+    let mut workbook: Xlsx<_> = open_workbook_from_rs(cursor)
+        .map_err(|error| ApiError::BadRequest(format!("Không đọc được file Excel: {error}")))?;
+
+    let range = workbook
+        .worksheet_range_at(0)
+        .ok_or_else(|| ApiError::BadRequest("File Excel không có sheet nào.".to_string()))?
+        .map_err(|error| ApiError::BadRequest(format!("Không đọc được sheet: {error}")))?;
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for row in range.rows() {
+        let mut cells: Vec<String> = row.iter().map(cell_text).collect();
+        while matches!(cells.last(), Some(last) if last.is_empty()) {
+            cells.pop();
+        }
+        rows.push(cells);
+    }
+    rows.retain(|row| !row.iter().all(|value| value.trim().is_empty()));
+    Ok(rows)
+}
+
+/// Đổi một ô Excel thành chuỗi giống cách người dùng gõ.
+fn cell_text(cell: &calamine::Data) -> String {
+    use calamine::Data;
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(value) => value.trim().to_string(),
+        Data::Float(value) => {
+            if value.fract() == 0.0 && value.abs() < 1e15 {
+                format!("{}", *value as i64)
+            } else {
+                value.to_string()
+            }
+        }
+        Data::Int(value) => value.to_string(),
+        Data::Bool(value) => value.to_string(),
+        Data::DateTime(value) => value.to_string(),
+        Data::DateTimeIso(value) => value.clone(),
+        Data::DurationIso(value) => value.clone(),
+        Data::Error(value) => format!("{value:?}"),
+    }
+}
+
+/// Đọc bảng từ file tải lên, chọn cách đọc theo đuôi file.
+fn read_table(file_name: &str, bytes: &[u8]) -> Result<Vec<Vec<String>>, ApiError> {
+    check_extension(file_name)?;
+    if is_xlsx(file_name) {
+        parse_xlsx(bytes)
+    } else {
+        parse_csv(bytes)
+    }
 }
 
 /// Tách CSV có hỗ trợ dấu nháy kép (RFC 4180) và BOM. Không kéo crate `csv`:
@@ -174,9 +243,7 @@ async fn upload_orders(
     user.require(Permission::OrdersCreate)?;
 
     let (file_name, bytes) = read_file(&mut multipart, "file").await?;
-    reject_excel(&file_name)?;
-
-    let rows = parse_csv(&bytes)?;
+    let rows = read_table(&file_name, &bytes)?;
     if rows.len() < 2 {
         return Err(ApiError::BadRequest(
             "CSV phải có dòng tiêu đề và ít nhất một đơn.".to_string(),
@@ -300,9 +367,7 @@ async fn reconcile_statement(
     user.require(Permission::TripsDispatch)?;
 
     let (file_name, bytes) = read_file(&mut multipart, "file").await?;
-    reject_excel(&file_name)?;
-
-    let rows = parse_csv(&bytes)?;
+    let rows = read_table(&file_name, &bytes)?;
     if rows.len() < 2 {
         return Err(ApiError::BadRequest(
             "Sao kê phải có dòng tiêu đề và ít nhất một giao dịch.".to_string(),
@@ -603,10 +668,40 @@ mod tests {
     }
 
     #[test]
-    fn excel_files_are_rejected_with_guidance() {
-        assert!(reject_excel("orders.xlsx").is_err());
-        assert!(reject_excel("orders.XLS").is_err());
-        assert!(reject_excel("orders.csv").is_ok());
+    fn only_legacy_xls_is_rejected() {
+        // `.xlsx` đi qua `calamine`; `.xls` BIFF cũ vẫn bị từ chối kèm hướng dẫn.
+        assert!(check_extension("orders.xlsx").is_ok());
+        assert!(check_extension("orders.XLS").is_err());
+        assert!(check_extension("orders.csv").is_ok());
+        assert!(is_xlsx("orders.XLSX"));
+        assert!(!is_xlsx("orders.csv"));
+    }
+
+    #[test]
+    fn xlsx_fixture_reads_cells_and_numbers() {
+        // Fixture là zip + sheet XML tạo tay: chạy offline, không cần Excel.
+        let bytes = include_bytes!("../../tests/fixtures/orders.xlsx");
+        let rows = parse_xlsx(bytes).expect("đọc được xlsx");
+        assert_eq!(rows.len(), 3, "1 tiêu đề + 2 đơn");
+        assert_eq!(
+            rows[0],
+            vec![
+                "recipientName",
+                "recipientPhone",
+                "recipientAddress",
+                "codAmount"
+            ]
+        );
+        assert_eq!(rows[1][0], "Nguyễn Thị Lan");
+        assert_eq!(rows[1][2], "12 Lê Lợi, Quận 1");
+        // Ô số là float trong Excel; phải ra "1250000" để parse tiền được.
+        assert_eq!(rows[1][3], "1250000");
+    }
+
+    #[test]
+    fn xlsx_reading_reports_corrupt_file_instead_of_empty_success() {
+        // File rác không được coi là "0 dòng" rồi báo import thành công.
+        assert!(parse_xlsx(b"khong-phai-zip").is_err());
     }
 
     #[test]

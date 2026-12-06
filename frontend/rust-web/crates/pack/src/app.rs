@@ -78,7 +78,14 @@ mod tests {
 
     #[test]
     fn routes_cover_the_next_pack_pages() {
-        let next = ["/", "/forgot-password", "/login", "/pack", "/pack/logs", "/reset-password"];
+        let next = [
+            "/",
+            "/forgot-password",
+            "/login",
+            "/pack",
+            "/pack/logs",
+            "/reset-password",
+        ];
         let table = route_table();
         for path in next {
             assert!(table.contains(&path), "thiếu route {path}");

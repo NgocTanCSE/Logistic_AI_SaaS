@@ -55,7 +55,13 @@ fn info(spec: InfoSpec) -> Spec {
     Spec::Info(spec)
 }
 
-const TRIP_STATUSES: &[&str] = &["PLANNED", "DISPATCHED", "IN_PROGRESS", "COMPLETED", "CANCELLED"];
+const TRIP_STATUSES: &[&str] = &[
+    "PLANNED",
+    "DISPATCHED",
+    "IN_PROGRESS",
+    "COMPLETED",
+    "CANCELLED",
+];
 
 /// Cấu hình cho một path. `None` = chưa khai (router sẽ render `NotPorted`).
 pub fn spec_for(path: &str) -> Option<Spec> {

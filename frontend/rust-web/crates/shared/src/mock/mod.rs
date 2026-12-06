@@ -69,7 +69,11 @@ pub fn now_iso() -> String {
         value
     });
 
-    format!("2026-12-05T09:{:02}:{:02}.000Z", (tick / 60) % 60, tick % 60)
+    format!(
+        "2026-12-05T09:{:02}:{:02}.000Z",
+        (tick / 60) % 60,
+        tick % 60
+    )
 }
 
 /// Toàn bộ dữ liệu mock: tên collection → mảng bản ghi.
@@ -118,10 +122,7 @@ impl Store {
         for (key, value) in patch {
             object.insert(key.clone(), value.clone());
         }
-        object.insert(
-            "updatedAt".to_string(),
-            Value::String(now_iso()),
-        );
+        object.insert("updatedAt".to_string(), Value::String(now_iso()));
         Some(row.clone())
     }
 
@@ -242,7 +243,9 @@ pub fn query(rows: &[Value], params: &ListQuery) -> (Vec<Value>, usize) {
                 .map(str::is_empty)
                 .unwrap_or(true)
         })
-        .filter(|row| status.is_empty() || row.get("status").and_then(Value::as_str) == Some(status))
+        .filter(|row| {
+            status.is_empty() || row.get("status").and_then(Value::as_str) == Some(status)
+        })
         .filter(|row| {
             if term.is_empty() {
                 return true;
@@ -418,7 +421,11 @@ mod tests {
             "deletedAt": "2026-12-03T00:00:00Z",
         }));
 
-        let params = ListQuery { page: 1, limit: 20, ..Default::default() };
+        let params = ListQuery {
+            page: 1,
+            limit: 20,
+            ..Default::default()
+        };
         let (items, total) = query(&rows, &params);
         assert_eq!(total, 1);
         assert_eq!(items.len(), 1);
@@ -454,12 +461,19 @@ mod tests {
     fn store_update_and_remove_keep_other_rows() {
         let mut store = Store::seeded();
         let first = store.collection("orders")[0].clone();
-        let id = first.get("id").and_then(Value::as_str).expect("id").to_string();
+        let id = first
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("id")
+            .to_string();
 
         let mut patch = Map::new();
         patch.insert("status".to_string(), Value::String("PACKED".to_string()));
         let updated = store.update("orders", &id, &patch).expect("updated");
-        assert_eq!(updated.get("status").and_then(Value::as_str), Some("PACKED"));
+        assert_eq!(
+            updated.get("status").and_then(Value::as_str),
+            Some("PACKED")
+        );
 
         let before = store.collection("orders").len();
         assert!(store.remove("orders", &id).is_some());

@@ -238,6 +238,102 @@ pub async fn del(portal: Portal, path: &str) -> Result<Value, ApiError> {
     send(portal, "DELETE", path, None).await
 }
 
+/// Gửi file qua `multipart/form-data` dựng tay.
+///
+/// `gloo-net` không có API FormData, và `web_sys::FormData` + `js_sys` là hai
+/// crate mới chỉ để gửi một chuỗi. Multipart là định dạng văn bản có ranh giới
+/// cố định, nên dựng thẳng bytes là đủ và vẫn khớp `multer` phía axum.
+pub async fn post_file(
+    portal: Portal,
+    path: &str,
+    field: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<Value, ApiError> {
+    // Ranh giới phải không xuất hiện trong nội dung file.
+    let mut boundary = "----smartlogi-upload".to_string();
+    let mut counter = 0;
+    while contains_bytes(bytes, boundary.as_bytes()) {
+        counter += 1;
+        boundary = format!("----smartlogi-upload-{counter}");
+    }
+
+    let body = build_multipart(&boundary, field, file_name, content_type, bytes);
+
+    if use_mock() {
+        return Err(ApiError::BadRequest(
+            "Chế độ mock chưa nhận file tải lên.".to_string(),
+        ));
+    }
+
+    let url = format!("{BASE}{path}");
+    let mut request = Request::post(&url).header(
+        "Content-Type",
+        &format!("multipart/form-data; boundary={boundary}"),
+    );
+    if let Some(session) = auth::current(portal) {
+        if !session.token.is_empty() {
+            request = request.header("Authorization", &format!("Bearer {}", session.token));
+        }
+        if portal == Portal::Tenant && !session.slug.is_empty() {
+            request = request.header("x-tenant-slug", &session.slug);
+        }
+    }
+
+    let request = request
+        .body(body)
+        .map_err(|error| ApiError::Network(error.to_string()))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| ApiError::Network(error.to_string()))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| ApiError::Network(error.to_string()))?;
+
+    if (200..300).contains(&status) {
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        return serde_json::from_str(&text)
+            .map_err(|error| ApiError::Server(format!("Phản hồi không phải JSON: {error}")));
+    }
+
+    Err(classify(status, &text))
+}
+
+/// Dựng thân multipart. Tách khỏi `post_file` để test được không cần wasm.
+pub fn build_multipart(
+    boundary: &str,
+    field: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"{field}\"; filename=\"{file_name}\"\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +369,28 @@ mod tests {
             ApiError::Server(message) => assert!(message.contains("Lỗi máy chủ")),
             other => panic!("phải là Server, nhận {other:?}"),
         }
+    }
+
+    #[test]
+    fn multipart_body_is_well_formed() {
+        // Không có DOM nên test phần dựng bytes qua hàm thuần.
+        let bytes = build_multipart("----b", "file", "orders.csv", "text/csv", b"a,b\n1,2\n");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(text.starts_with("------b\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"orders.csv\""));
+        assert!(text.contains("Content-Type: text/csv"));
+        assert!(text.contains("a,b\n1,2\n"));
+        assert!(text.trim_end().ends_with("------b--"));
+    }
+
+    #[test]
+    fn boundary_collision_is_detected() {
+        assert!(contains_bytes(
+            b"xx----smartlogi-uploadxx",
+            b"----smartlogi-upload"
+        ));
+        assert!(!contains_bytes(b"abc", b"----smartlogi-upload"));
+        assert!(!contains_bytes(b"", b"x"));
     }
 
     #[test]

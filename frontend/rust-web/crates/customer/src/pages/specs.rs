@@ -7,8 +7,12 @@ use shell::{Cell, ColumnDef};
 
 use crate::pages::generic::Spec;
 
-fn list(spec: ListSpec) -> Spec { Spec::List(spec) }
-fn info(spec: InfoSpec) -> Spec { Spec::Info(spec) }
+fn list(spec: ListSpec) -> Spec {
+    Spec::List(spec)
+}
+fn info(spec: InfoSpec) -> Spec {
+    Spec::Info(spec)
+}
 
 pub struct ListSpec {
     pub eyebrow: &'static str,

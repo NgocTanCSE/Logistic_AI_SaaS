@@ -4,13 +4,18 @@
 //! `POST /client/orders`. Backend tự sinh mã vận đơn và gắn `clientId` theo tài
 //! khoản, nên FE không gửi hai trường đó.
 //!
-//! Vì `shared::api` chỉ gửi JSON, trang dùng route tạo từng đơn thay vì
-//! multipart `/client/orders/bulk-upload`. Cùng kết quả, sai một dòng vẫn báo
-//! đúng dòng đó thay vì làm hỏng cả file.
+//! Hai đường tải lên:
+//! - **File CSV/Excel**: gửi thẳng `POST /client/orders/bulk-upload` dạng
+//!   multipart, backend đọc `.csv` và `.xlsx` rồi trả số dòng thành công.
+//! - **Dán CSV**: đọc và kiểm từng dòng ở client, rồi tạo từng đơn qua
+//!   `POST /client/orders`. Đường này hữu ích khi không có file trong tay, và
+//!   báo đúng dòng hỏng thay vì làm hỏng cả lô.
 
+use js_sys::wasm_bindgen::JsCast;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::json;
+use serde_json::Value;
 
 use shared::api;
 use shared::auth::Portal;
@@ -71,7 +76,10 @@ fn number(value: &str) -> f64 {
 
 /// Đọc CSV. Trả lỗi có số dòng thay vì im lặng bỏ dòng thiếu.
 pub fn parse_csv(text: &str) -> Result<Vec<Draft>, String> {
-    let mut lines = text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty());
     let Some((_, header_line)) = lines.next() else {
         return Err("Nội dung CSV đang trống.".to_string());
     };
@@ -133,6 +141,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<Draft>, String> {
 struct Outcome {
     total: usize,
     created: usize,
+    failed: usize,
     failures: Vec<String>,
 }
 
@@ -180,8 +189,111 @@ pub fn UploadOrders() -> impl IntoView {
             set_outcome.set(Some(Outcome {
                 total,
                 created,
+                failed: failures.len(),
                 failures,
             }));
+            set_loading.set(false);
+        });
+    });
+
+    // Đọc file người dùng chọn rồi gửi nguyên bytes lên backend. `FileReader`
+    // không có trong `web-sys` feature hiện tại nên dùng `Blob::text()` cho CSV;
+    // file Excel phải giữ nguyên bytes, gửi qua `array_buffer()`.
+    let on_file = Callback::new(move |event: web_sys::Event| {
+        let Some(target) = event.target() else {
+            return;
+        };
+        let Some(input) = target.dyn_ref::<web_sys::HtmlInputElement>() else {
+            return;
+        };
+        let Some(files) = input.files() else {
+            return;
+        };
+        let Some(file) = files.get(0) else {
+            return;
+        };
+        let name = file.name();
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".csv") || lower.ends_with(".xlsx")) {
+            set_error.set(Some(
+                "Chỉ nhận file .csv hoặc .xlsx. File .xls cũ cần lưu lại thành .xlsx.".to_string(),
+            ));
+            return;
+        }
+
+        set_loading.set(true);
+        set_error.set(None);
+        set_outcome.set(None);
+        let content_type = if lower.ends_with(".xlsx") {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        } else {
+            "text/csv"
+        }
+        .to_string();
+
+        spawn_local(async move {
+            let bytes = match file.array_buffer().await {
+                Ok(buffer) => js_sys::Uint8Array::new(&buffer).to_vec(),
+                Err(_) => {
+                    set_error.set(Some("Không đọc được file đã chọn.".to_string()));
+                    set_loading.set(false);
+                    return;
+                }
+            };
+
+            match api::post_file(
+                Portal::Customer,
+                "/client/orders/bulk-upload",
+                "file",
+                &name,
+                &content_type,
+                &bytes,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let total = result
+                        .get("total")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    let success = result
+                        .get("success")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    let failed = result
+                        .get("failed")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    let rows = result
+                        .get("errors")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|item| {
+                                    let line = item
+                                        .get("row")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(0);
+                                    let message = item
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    format!("Dòng {line}: {message}")
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    set_outcome.set(Some(Outcome {
+                        total: total.max(0) as usize,
+                        created: success.max(0) as usize,
+                        failed: failed.max(0) as usize,
+                        failures: rows,
+                    }));
+                }
+                Err(err) => set_error.set(Some(err.message())),
+            }
             set_loading.set(false);
         });
     });
@@ -191,11 +303,26 @@ pub fn UploadOrders() -> impl IntoView {
             <EditorialPageHeader
                 eyebrow="KHÁCH HÀNG · ĐƠN HÀNG"
                 title="Tải đơn lên"
-                description="Mỗi dòng là một đơn: tên, số điện thoại và địa chỉ người nhận là bắt buộc."
+                description="Chọn file .csv/.xlsx hoặc dán CSV. Tên, số điện thoại và địa chỉ người nhận là bắt buộc."
             />
 
             <div class="mt-6 grid max-w-3xl gap-6">
-                <EditorialSection title="Nội dung CSV">
+                <EditorialSection title="Tải file">
+                    <label class="inline-flex cursor-pointer items-center gap-3 rounded-md border border-dashed border-line-strong px-4 py-2.5 text-[12px] font-medium text-ink-soft hover:bg-surface-alt">
+                        <span>"Chọn file CSV/Excel"</span>
+                        <input
+                            type="file"
+                            accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                            class="sr-only"
+                            disabled=loading.get()
+                            on:change=move |event| on_file.run(event)
+                        />
+                    </label>
+                    <p class="mt-2 text-[11px] text-ink-faint">
+                        "Tối đa 1.000 đơn mỗi lần. File Excel cần có dòng tiêu đề ở sheet đầu."
+                    </p>
+                </EditorialSection>
+                <EditorialSection title="Hoặc dán CSV">
                     <p class="mb-3 text-[12px] leading-5 text-ink-soft">
                         "Dòng tiêu đề cần có "
                         <code class="inline-block rounded-sm bg-surface-alt px-1 py-0.5 font-mono text-[11px] text-ink">
@@ -233,10 +360,14 @@ pub fn UploadOrders() -> impl IntoView {
                 })}
 
                 {move || outcome.get().map(|result| {
-                    let summary = format!(
-                        "Đã tạo {} / {} đơn.",
-                        result.created, result.total,
-                    );
+                    let summary = if result.failed > 0 {
+                        format!(
+                            "Đã tạo {} / {} đơn, {} dòng lỗi.",
+                            result.created, result.total, result.failed
+                        )
+                    } else {
+                        format!("Đã tạo {} / {} đơn.", result.created, result.total)
+                    };
                     let failures = result.failures.clone();
                     view! {
                         <EditorialSection title="Kết quả">

@@ -12,5 +12,6 @@ shared.workspace = true
 ui.workspace = true
 shell.workspace = true
 serde_json.workspace = true
+js-sys = "0.3"
 web-sys = { workspace = true, features = ["Window", "Location"] }
 console_error_panic_hook = "0.1"

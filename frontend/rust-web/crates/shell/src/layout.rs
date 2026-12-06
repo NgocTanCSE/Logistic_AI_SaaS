@@ -89,8 +89,11 @@ pub fn TopNav(
                 </div>
 
                 // Desktop: nav ngang. `overflow-visible` để dropdown không bị cắt.
+                // `overflow-x-auto` + `min-w-0`: portal 8 mục (customer/admin) không
+                // vừa 768px; cho nav tự cuộn ngang thay vì tràn đè lên ô tìm kiếm
+                // và nút đổi theme.
                 <nav
-                    class="hidden min-w-0 flex-1 items-center gap-0.5 md:flex"
+                    class="hidden min-w-0 flex-1 items-center gap-0.5 overflow-x-auto md:flex"
                     aria-label="Điều hướng chính"
                 >
                     {desktop}
@@ -109,6 +112,7 @@ pub fn TopNav(
 
                 <div class="ml-auto flex shrink-0 items-center gap-2">
                     <SearchBox />
+                    <crate::theme::ThemeToggle />
                     <UserBadge />
                 </div>
             </div>

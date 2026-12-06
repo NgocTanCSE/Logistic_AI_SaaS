@@ -12,9 +12,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::auth::Portal;
-use crate::mock::{
-    page_envelope, query, ListQuery, Mode, Store,
-};
+use crate::mock::{page_envelope, query, ListQuery, Mode, Store};
 
 /// Tên collection cho từng tiền tố đường dẫn.
 fn collection_for(route: &str) -> Option<&'static str> {
@@ -163,16 +161,18 @@ pub fn dispatch(
 
     match method {
         "GET" => match id {
-            Some(id) => {
-                match store.find(name, id) {
-                    Some(row) => Ok(row),
-                    None => Err(crate::api::ApiError::NotFound(format!(
-                        "Không tìm thấy {name} {id}."
-                    ))),
-                }
-            }
+            Some(id) => match store.find(name, id) {
+                Some(row) => Ok(row),
+                None => Err(crate::api::ApiError::NotFound(format!(
+                    "Không tìm thấy {name} {id}."
+                ))),
+            },
             _ => {
-                let items = if empty { Vec::new() } else { store.collection(name).to_vec() };
+                let items = if empty {
+                    Vec::new()
+                } else {
+                    store.collection(name).to_vec()
+                };
                 let (page, total) = query(&items, params);
                 Ok(page_envelope(page, total, params))
             }
@@ -187,17 +187,17 @@ pub fn dispatch(
                 );
             }
             let now = crate::mock::now_iso();
-            row.entry("createdAt".to_string()).or_insert(Value::String(now.clone()));
+            row.entry("createdAt".to_string())
+                .or_insert(Value::String(now.clone()));
             row.insert("updatedAt".to_string(), Value::String(now));
 
             // Trùng khoá nghiệp vụ là lỗi người dùng, không phải ghi đè im lặng.
             if let Some(unique) = unique_field(name) {
                 let value = row.get(unique).and_then(Value::as_str).unwrap_or_default();
                 let duplicate = !value.is_empty()
-                    && store
-                        .collection(name)
-                        .iter()
-                        .any(|existing| existing.get(unique).and_then(Value::as_str) == Some(value));
+                    && store.collection(name).iter().any(|existing| {
+                        existing.get(unique).and_then(Value::as_str) == Some(value)
+                    });
                 if duplicate {
                     return Err(crate::api::ApiError::Conflict(format!(
                         "{unique} \"{value}\" đã tồn tại."
@@ -234,10 +234,9 @@ pub fn dispatch(
                     "Thiếu id trên đường dẫn.".to_string(),
                 ));
             };
-            let patch = body
-                .and_then(Value::as_object)
-                .cloned()
-                .ok_or_else(|| crate::api::ApiError::BadRequest("Body phải là JSON object.".to_string()))?;
+            let patch = body.and_then(Value::as_object).cloned().ok_or_else(|| {
+                crate::api::ApiError::BadRequest("Body phải là JSON object.".to_string())
+            })?;
             match store.update(name, id, &patch) {
                 Some(row) => Ok(row),
                 None => Err(crate::api::ApiError::NotFound(format!(
@@ -329,15 +328,17 @@ fn special_route(
             let code = route.trim_start_matches("/orders/track/");
             Some(order_detail(store, code, false))
         }
-        ("GET", route)
-            if route.starts_with("/public/track/") || route.starts_with("/track/") =>
-        {
+        ("GET", route) if route.starts_with("/public/track/") || route.starts_with("/track/") => {
             let code = route
                 .trim_start_matches("/public/track/")
                 .trim_start_matches("/track/");
             Some(order_detail(store, code, true))
         }
         ("POST", "/client/orders") => Some(create_client_order(store, body)),
+        // Mock không có file nhị phân: báo rõ thay vì trả `{ok:true}` rỗng.
+        ("POST", "/client/orders/bulk-upload") => Some(Err(crate::api::ApiError::BadRequest(
+            "Chế độ mock không nhận file; dán CSV vào ô bên dưới.".to_string(),
+        ))),
         ("GET", "/orders") => Some(Ok(orders_list(store, params, empty))),
         ("GET", "/inventory/summary") => Some(Ok(inventory_summary(store, empty))),
         ("GET", "/inventory/cycle-counts") => Some(Ok(collection(store, "cycle_counts", empty))),
@@ -377,9 +378,11 @@ fn special_route(
         ("POST", "/inventory/adjust") => Some(adjust(store, body)),
         ("POST", "/inventory/receive") => Some(receive(store, body)),
         ("POST", "/inventory/transfer") => Some(transfer(store, body)),
-        ("GET", "/tenant/feature-flags") => Some(Ok(Value::Array(
-            if empty { Vec::new() } else { store.collection("feature_flags").to_vec() },
-        ))),
+        ("GET", "/tenant/feature-flags") => Some(Ok(Value::Array(if empty {
+            Vec::new()
+        } else {
+            store.collection("feature_flags").to_vec()
+        }))),
         ("GET", "/tenant/audit-logs/actions") => {
             let mut actions: Vec<String> = store
                 .collection("audit_logs")
@@ -436,11 +439,14 @@ fn special_route(
             Some(Ok(profile(store, None)))
         }
         ("GET", "/logistics/reports/trips") => Some(Ok(trip_report(store))),
-        ("GET", "/logistics/reports/fleet") => Some(Ok(json!({ "data": store.collection("vehicles") }))),
+        ("GET", "/logistics/reports/fleet") => {
+            Some(Ok(json!({ "data": store.collection("vehicles") })))
+        }
         ("GET", "/tenant/reports/summary") => Some(Ok(report_summary(store))),
         ("GET", "/tenant/reports/costs") => Some(Ok(report_costs(store))),
-        ("GET", "/tenant/reports/fleet")
-        | ("GET", "/tenant/reports/on-time") => Some(Ok(json!({ "data": store.collection("trips") }))),
+        ("GET", "/tenant/reports/fleet") | ("GET", "/tenant/reports/on-time") => {
+            Some(Ok(json!({ "data": store.collection("trips") })))
+        }
         ("GET", "/logistics/shipments") => Some(Ok(json!({
             "data": store.collection("trips").iter().map(|trip| {
                 let status = trip.get("status").and_then(Value::as_str).unwrap_or_default();
@@ -477,7 +483,9 @@ fn special_route(
                 .collect(),
         ))),
         ("GET", "/logistics/drivers/ranking") => Some(Ok(driver_ranking(store))),
-        ("GET", route) if route.starts_with("/logistics/drivers/") && route.ends_with("/trip-log") => {
+        ("GET", route)
+            if route.starts_with("/logistics/drivers/") && route.ends_with("/trip-log") =>
+        {
             let id = route
                 .trim_start_matches("/logistics/drivers/")
                 .trim_end_matches("/trip-log");
@@ -486,12 +494,12 @@ fn special_route(
         ("GET", "/logistics/finance/remittances") | ("GET", "/finance/cod") => {
             Some(Ok(json!({ "data": store.collection("invoices") })))
         }
-        ("GET", "/logistics/ai/feedbacks") => Some(Ok(Value::Array(
-            store.collection("ai_feedbacks").to_vec(),
-        ))),
-        ("GET", "/ai/models") | ("GET", "/logistics/ai/models") => Some(Ok(Value::Array(
-            store.collection("ai_models").to_vec(),
-        ))),
+        ("GET", "/logistics/ai/feedbacks") => {
+            Some(Ok(Value::Array(store.collection("ai_feedbacks").to_vec())))
+        }
+        ("GET", "/ai/models") | ("GET", "/logistics/ai/models") => {
+            Some(Ok(Value::Array(store.collection("ai_models").to_vec())))
+        }
         ("GET", "/tenant/audit-logs") | ("GET", "/admin/audit-logs") => {
             Some(Ok(json!({ "data": store.collection("audit_logs") })))
         }
@@ -527,7 +535,11 @@ fn login(body: Option<&Value>, route: &str) -> Value {
 }
 
 fn profile(store: &Store, body: Option<&Value>) -> Value {
-    let first = store.collection("users").first().cloned().unwrap_or_else(|| json!({}));
+    let first = store
+        .collection("users")
+        .first()
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     match body.and_then(Value::as_object) {
         Some(patch) => {
             let mut value = first;
@@ -553,7 +565,15 @@ fn dashboard(store: &Store, empty: bool) -> Value {
     }
 
     let orders = store.collection("orders");
-    let open = ["NEW", "UNASSIGNED", "PENDING_PICKUP", "PICKING", "PACKED", "IN_TRANSIT", "OUT_FOR_DELIVERY"];
+    let open = [
+        "NEW",
+        "UNASSIGNED",
+        "PENDING_PICKUP",
+        "PICKING",
+        "PACKED",
+        "IN_TRANSIT",
+        "OUT_FOR_DELIVERY",
+    ];
     let count = |status: &str| {
         orders
             .iter()
@@ -626,11 +646,7 @@ fn dashboard(store: &Store, empty: bool) -> Value {
 
 /// Chi tiết đơn theo mã vận tôn trọng dữ liệu seed: dòng hàng ghép từ
 /// `order_items` + `products`, sự kiện suy ra từ trạng thái hiện tại.
-fn order_detail(
-    store: &Store,
-    code: &str,
-    public: bool,
-) -> Result<Value, crate::api::ApiError> {
+fn order_detail(store: &Store, code: &str, public: bool) -> Result<Value, crate::api::ApiError> {
     let order = store
         .collection("orders")
         .iter()
@@ -639,9 +655,7 @@ fn order_detail(
                 || row.get("id").and_then(Value::as_str) == Some(code)
         })
         .cloned()
-        .ok_or_else(|| {
-            crate::api::ApiError::NotFound(format!("Không tìm thấy đơn {code}."))
-        })?;
+        .ok_or_else(|| crate::api::ApiError::NotFound(format!("Không tìm thấy đơn {code}.")))?;
 
     if public {
         let recipient = order
@@ -700,7 +714,10 @@ fn order_detail(
         })
         .collect::<Vec<_>>();
 
-    let status = order.get("status").and_then(Value::as_str).unwrap_or_default();
+    let status = order
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let mut value = order.clone();
     if let Some(object) = value.as_object_mut() {
         object.insert("items".to_string(), Value::Array(items));
@@ -712,8 +729,14 @@ fn order_detail(
 
 fn events_for(status: &str) -> Vec<Value> {
     let flow = [
-        "NEW", "UNASSIGNED", "PENDING_PICKUP", "PICKING", "PACKED", "IN_TRANSIT",
-        "OUT_FOR_DELIVERY", "DELIVERED",
+        "NEW",
+        "UNASSIGNED",
+        "PENDING_PICKUP",
+        "PICKING",
+        "PACKED",
+        "IN_TRANSIT",
+        "OUT_FOR_DELIVERY",
+        "DELIVERED",
     ];
     let labels = [
         "Đơn mới được tạo",
@@ -728,7 +751,10 @@ fn events_for(status: &str) -> Vec<Value> {
     let stopped = match status {
         "FAILED" => flow.len().saturating_sub(1),
         "RETURN_REQUESTED" | "RETURNED" => flow.len(),
-        other => flow.iter().position(|item| *item == other).map_or(0, |i| i + 1),
+        other => flow
+            .iter()
+            .position(|item| *item == other)
+            .map_or(0, |i| i + 1),
     };
     let mut rows: Vec<Value> = flow
         .iter()
@@ -883,9 +909,11 @@ fn driver_ranking(store: &Store) -> Value {
 
 fn driver_trip_log(store: &Store, driver_id: &str) -> Vec<Value> {
     let mut rows = Vec::new();
-    for trip in store.collection("trips").iter().filter(|trip| {
-        trip.get("driverId").and_then(Value::as_str) == Some(driver_id)
-    }) {
+    for trip in store
+        .collection("trips")
+        .iter()
+        .filter(|trip| trip.get("driverId").and_then(Value::as_str) == Some(driver_id))
+    {
         let trip_code = trip.get("tripCode").cloned().unwrap_or(Value::Null);
         if let Some(at) = trip.get("departureTime").and_then(Value::as_str) {
             if !at.is_empty() {
@@ -911,8 +939,7 @@ fn driver_trip_log(store: &Store, driver_id: &str) -> Vec<Value> {
         }
     }
     for expense in store.collection("expenses").iter().filter(|expense| {
-        let same_driver =
-            expense.get("driverId").and_then(Value::as_str) == Some(driver_id);
+        let same_driver = expense.get("driverId").and_then(Value::as_str) == Some(driver_id);
         let relevant = matches!(
             expense.get("category").and_then(Value::as_str),
             Some("FUEL") | Some("MAINTENANCE")
@@ -995,7 +1022,11 @@ fn collection(store: &Store, name: &str, empty: bool) -> Value {
 }
 
 fn orders_list(store: &Store, params: &ListQuery, empty: bool) -> Value {
-    let items = if empty { Vec::new() } else { store.collection("orders").to_vec() };
+    let items = if empty {
+        Vec::new()
+    } else {
+        store.collection("orders").to_vec()
+    };
     let (page, total) = query(&items, params);
     page_envelope(page, total, params)
 }
@@ -1012,7 +1043,9 @@ fn inventory_summary(store: &Store, empty: bool) -> Value {
     let low = rows
         .iter()
         .filter(|row| {
-            row.get("quantityOnHand").and_then(Value::as_i64).unwrap_or(0)
+            row.get("quantityOnHand")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
                 <= row.get("minQuantity").and_then(Value::as_i64).unwrap_or(0)
         })
         .count();
@@ -1042,9 +1075,7 @@ fn find_inventory(store: &Store, body: Option<&Value>) -> Option<(usize, Value)>
             id.map(|id| row.get("id").and_then(Value::as_str) == Some(id))
                 .unwrap_or(false)
                 || sku
-                    .map(|sku| {
-                        row.get("sku").and_then(Value::as_str) == Some(sku)
-                    })
+                    .map(|sku| row.get("sku").and_then(Value::as_str) == Some(sku))
                     .unwrap_or(false)
         })
         .map(|index| (index, store.collection("inventory")[index].clone()))
@@ -1065,7 +1096,10 @@ fn adjust(store: &mut Store, body: Option<&Value>) -> Result<Value, crate::api::
         crate::api::ApiError::NotFound("Không tìm thấy dòng tồn kho.".to_string())
     })?;
 
-    let current = row.get("quantityOnHand").and_then(Value::as_i64).unwrap_or(0);
+    let current = row
+        .get("quantityOnHand")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let next = current + change;
     if next < 0 {
         return Err(crate::api::ApiError::BadRequest(format!(
@@ -1079,7 +1113,14 @@ fn adjust(store: &mut Store, body: Option<&Value>) -> Result<Value, crate::api::
         object.insert("version".to_string(), Value::from(version));
         object.insert(
             "status".to_string(),
-            Value::String(if next == 0 { "OUT_OF_STOCK" } else { "AVAILABLE" }.to_string()),
+            Value::String(
+                if next == 0 {
+                    "OUT_OF_STOCK"
+                } else {
+                    "AVAILABLE"
+                }
+                .to_string(),
+            ),
         );
     }
 
@@ -1108,7 +1149,11 @@ fn receive(store: &mut Store, body: Option<&Value>) -> Result<Value, crate::api:
         .find(|row| row.get("sku").and_then(Value::as_str) == Some(sku))
         .cloned()
         .ok_or_else(|| crate::api::ApiError::NotFound(format!("Không tìm thấy sản phẩm {sku}.")))?;
-    let product_id = product.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let product_id = product
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
 
     let existing = store
         .collection("inventory")
@@ -1118,9 +1163,15 @@ fn receive(store: &mut Store, body: Option<&Value>) -> Result<Value, crate::api:
     match existing {
         Some(index) => {
             let mut row = store.collection("inventory")[index].clone();
-            let current = row.get("quantityOnHand").and_then(Value::as_i64).unwrap_or(0);
+            let current = row
+                .get("quantityOnHand")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             if let Some(object) = row.as_object_mut() {
-                object.insert("quantityOnHand".to_string(), Value::from(current + quantity));
+                object.insert(
+                    "quantityOnHand".to_string(),
+                    Value::from(current + quantity),
+                );
                 object.insert("status".to_string(), Value::String("AVAILABLE".to_string()));
             }
             store.collection_mut("inventory")[index] = row.clone();
@@ -1199,11 +1250,21 @@ fn transfer(store: &mut Store, body: Option<&Value>) -> Result<Value, crate::api
         object.insert("quantityOnHand".to_string(), Value::from(next));
         object.insert(
             "status".to_string(),
-            Value::String(if next == 0 { "OUT_OF_STOCK" } else { "AVAILABLE" }.to_string()),
+            Value::String(
+                if next == 0 {
+                    "OUT_OF_STOCK"
+                } else {
+                    "AVAILABLE"
+                }
+                .to_string(),
+            ),
         );
     }
-    let target_next =
-        target.get("quantityOnHand").and_then(Value::as_i64).unwrap_or(0) + quantity;
+    let target_next = target
+        .get("quantityOnHand")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        + quantity;
     if let Some(object) = target.as_object_mut() {
         object.insert("quantityOnHand".to_string(), Value::from(target_next));
         object.insert("status".to_string(), Value::String("AVAILABLE".to_string()));
@@ -1238,7 +1299,8 @@ fn tenant_settings(store: &Store) -> Value {
 
 fn patch_tenant_settings(store: &mut Store, body: Option<&Value>) -> Value {
     let mut current = tenant_settings(store);
-    if let (Some(object), Some(patch)) = (current.as_object_mut(), body.and_then(Value::as_object)) {
+    if let (Some(object), Some(patch)) = (current.as_object_mut(), body.and_then(Value::as_object))
+    {
         for (key, value) in patch {
             // `id`/`slug`/`updatedAt` không cho client sửa qua màn cấu hình.
             if matches!(key.as_str(), "id" | "slug") {
@@ -1246,7 +1308,10 @@ fn patch_tenant_settings(store: &mut Store, body: Option<&Value>) -> Value {
             }
             object.insert(key.clone(), value.clone());
         }
-        object.insert("updatedAt".to_string(), Value::String(crate::mock::now_iso()));
+        object.insert(
+            "updatedAt".to_string(),
+            Value::String(crate::mock::now_iso()),
+        );
     }
     store.replace("settings", vec![current.clone()]);
     current
@@ -1353,7 +1418,10 @@ fn assign_trip(store: &mut Store, body: Option<&Value>) -> Result<Value, crate::
     let mut assigned = 0;
     for id in &order_ids {
         let mut patch = Map::new();
-        patch.insert("status".to_string(), Value::String("UNASSIGNED".to_string()));
+        patch.insert(
+            "status".to_string(),
+            Value::String("UNASSIGNED".to_string()),
+        );
         if store.update("orders", id, &patch).is_some() {
             assigned += 1;
         }
@@ -1681,7 +1749,10 @@ mod tests {
             .collect();
         for id in packed {
             let mut patch = Map::new();
-            patch.insert("status".to_string(), Value::String("IN_TRANSIT".to_string()));
+            patch.insert(
+                "status".to_string(),
+                Value::String("IN_TRANSIT".to_string()),
+            );
             store.update("orders", &id, &patch);
         }
 
@@ -1720,7 +1791,10 @@ mod tests {
         let store_value = store();
         let value = dashboard(&store_value, false);
         let orders = store_value.collection("orders").len();
-        assert_eq!(value["ordersToday"].as_u64().unwrap_or_default() as usize, orders);
+        assert_eq!(
+            value["ordersToday"].as_u64().unwrap_or_default() as usize,
+            orders
+        );
     }
 
     #[test]

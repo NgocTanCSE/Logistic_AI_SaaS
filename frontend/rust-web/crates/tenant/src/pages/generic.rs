@@ -10,8 +10,8 @@ use shared::auth::Portal;
 use shared::format::{format_currency, format_date, format_datetime, format_number};
 use ui::{EditorialPageHeader, EditorialSection, EmptyNote};
 
-use shell::resource::{status_label, ResourcePage};
 use crate::pages::specs::{InfoSpec, ListSpec, ObjectSpec, Spec};
+use shell::resource::{status_label, ResourcePage};
 
 /// Lấy giá trị theo đường dẫn `a.b.c` trong JSON.
 fn path_value<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
@@ -76,7 +76,11 @@ pub fn GenericPage(#[prop(into)] path: String) -> impl IntoView {
 fn ListPage(spec: ListSpec) -> impl IntoView {
     // `spec` là `&'static` nên chuyển sang owned String cho prop component.
     let columns = spec.columns.to_vec();
-    let status_options = spec.status_options.iter().map(|value| value.to_string()).collect();
+    let status_options = spec
+        .status_options
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
     let status_key = spec.status_key.unwrap_or_default().to_string();
 
     view! {

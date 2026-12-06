@@ -47,7 +47,14 @@ pub fn Login() -> impl IntoView {
         set_error.set(None);
         spawn_local(async move {
             let body = json!({ "email": email_value.trim(), "password": password_value });
-            match api::post_with_tenant_slug(Portal::Customer, "/client/auth/login", &body, slug_value.trim()).await {
+            match api::post_with_tenant_slug(
+                Portal::Customer,
+                "/client/auth/login",
+                &body,
+                slug_value.trim(),
+            )
+            .await
+            {
                 Ok(value) => match serde_json::from_value::<LoginResponse>(value) {
                     Ok(login) if login.ok && !login.access_token.is_empty() => {
                         auth::save(
@@ -64,7 +71,9 @@ pub fn Login() -> impl IntoView {
                         }
                     }
                     Ok(_) => set_error.set(Some("Máy chủ không trả access token.".to_string())),
-                    Err(err) => set_error.set(Some(format!("Phản hồi không đúng định dạng: {err}"))),
+                    Err(err) => {
+                        set_error.set(Some(format!("Phản hồi không đúng định dạng: {err}")))
+                    }
                 },
                 Err(ApiError::Unauthorized) => {
                     set_error.set(Some("Email hoặc mật khẩu không đúng.".to_string()))

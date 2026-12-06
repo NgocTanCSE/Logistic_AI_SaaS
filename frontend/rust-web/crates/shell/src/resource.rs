@@ -15,7 +15,8 @@ use shared::api;
 use shared::auth::Portal;
 use shared::format::{format_currency, format_date, format_datetime, format_number};
 use ui::{
-    EditorialPageHeader, EditorialSection, Modal, Pagination, Select, StatusLabel, Table, TableState,
+    EditorialPageHeader, EditorialSection, Modal, Pagination, Select, StatusLabel, Table,
+    TableState,
 };
 
 /// Cách đọc và định dạng một cột từ JSON backend.
@@ -140,35 +141,83 @@ impl FormField {
         required: bool,
         placeholder: &'static str,
     ) -> Self {
-        Self { label, key, kind: FieldKind::Text, required, placeholder }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Text,
+            required,
+            placeholder,
+        }
     }
 
     pub const fn password(label: &'static str, key: &'static str) -> Self {
-        Self { label, key, kind: FieldKind::Password, required: false, placeholder: "" }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Password,
+            required: false,
+            placeholder: "",
+        }
     }
 
     pub const fn number(label: &'static str, key: &'static str, required: bool) -> Self {
-        Self { label, key, kind: FieldKind::Number, required, placeholder: "" }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Number,
+            required,
+            placeholder: "",
+        }
     }
 
     pub const fn money(label: &'static str, key: &'static str) -> Self {
-        Self { label, key, kind: FieldKind::Money, required: false, placeholder: "" }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Money,
+            required: false,
+            placeholder: "",
+        }
     }
 
     pub const fn date(label: &'static str, key: &'static str) -> Self {
-        Self { label, key, kind: FieldKind::Date, required: false, placeholder: "" }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Date,
+            required: false,
+            placeholder: "",
+        }
     }
 
     pub const fn textarea(label: &'static str, key: &'static str) -> Self {
-        Self { label, key, kind: FieldKind::Textarea, required: false, placeholder: "" }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Textarea,
+            required: false,
+            placeholder: "",
+        }
     }
 
     pub const fn boolean(label: &'static str, key: &'static str) -> Self {
-        Self { label, key, kind: FieldKind::Bool, required: false, placeholder: "" }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Bool,
+            required: false,
+            placeholder: "",
+        }
     }
 
     pub const fn list(label: &'static str, key: &'static str, placeholder: &'static str) -> Self {
-        Self { label, key, kind: FieldKind::List, required: false, placeholder }
+        Self {
+            label,
+            key,
+            kind: FieldKind::List,
+            required: false,
+            placeholder,
+        }
     }
 
     pub const fn select(
@@ -177,7 +226,13 @@ impl FormField {
         required: bool,
         options: &'static [(&'static str, &'static str)],
     ) -> Self {
-        Self { label, key, kind: FieldKind::Select(options), required, placeholder: "" }
+        Self {
+            label,
+            key,
+            kind: FieldKind::Select(options),
+            required,
+            placeholder: "",
+        }
     }
 }
 
@@ -247,7 +302,11 @@ fn form_default(field: FormField) -> Value {
     match field.kind {
         FieldKind::Bool => Value::Bool(false),
         FieldKind::Select(options) => Value::String(
-            options.first().map(|(value, _)| *value).unwrap_or_default().to_string(),
+            options
+                .first()
+                .map(|(value, _)| *value)
+                .unwrap_or_default()
+                .to_string(),
         ),
         _ => Value::String(String::new()),
     }
@@ -286,8 +345,8 @@ fn tone(value: &str) -> ui::StatusTone {
     match value {
         "ACTIVE" | "AVAILABLE" | "PAID" | "COMPLETED" | "APPROVED" | "OK" | "ENABLED"
         | "RECONCILED" => ui::StatusTone::Success,
-        "PENDING" | "PLANNED" | "IN_PROGRESS" | "INSPECTED" | "SUBMITTED"
-        | "PICKUP_SCHEDULED" | "PICKED_UP" | "LOW_STOCK" | "DRAFT" => ui::StatusTone::Warning,
+        "PENDING" | "PLANNED" | "IN_PROGRESS" | "INSPECTED" | "SUBMITTED" | "PICKUP_SCHEDULED"
+        | "PICKED_UP" | "LOW_STOCK" | "DRAFT" => ui::StatusTone::Warning,
         "FAILED" | "REJECTED" | "RETURNED" | "OUT_OF_STOCK" | "SUSPENDED" | "OVERDUE"
         | "INACTIVE" | "OFFLINE" | "MAINTENANCE" => ui::StatusTone::Danger,
         _ => ui::StatusTone::Neutral,
@@ -494,7 +553,10 @@ pub fn ResourcePage(
         };
         let mut initial = Map::new();
         for field in config.fields {
-            let value = row.get(field.key).cloned().unwrap_or_else(|| form_default(*field));
+            let value = row
+                .get(field.key)
+                .cloned()
+                .unwrap_or_else(|| form_default(*field));
             initial.insert(field.key.to_string(), value);
         }
         set_editing.set(Some(row));
@@ -1006,14 +1068,10 @@ fn detail_value(root: &Value, field: DetailField) -> String {
                 value.to_string()
             }
         }
-        DetailKind::Currency => {
-            format_currency(raw.and_then(Value::as_f64).unwrap_or(0.0))
-        }
+        DetailKind::Currency => format_currency(raw.and_then(Value::as_f64).unwrap_or(0.0)),
         DetailKind::Number => format_number(raw.and_then(Value::as_f64).unwrap_or(0.0)),
         DetailKind::Date => format_date(raw.and_then(Value::as_str).unwrap_or_default()),
-        DetailKind::DateTime => {
-            format_datetime(raw.and_then(Value::as_str).unwrap_or_default())
-        }
+        DetailKind::DateTime => format_datetime(raw.and_then(Value::as_str).unwrap_or_default()),
         DetailKind::Bool => {
             if raw.and_then(Value::as_bool) == Some(true) {
                 "Có".to_string()

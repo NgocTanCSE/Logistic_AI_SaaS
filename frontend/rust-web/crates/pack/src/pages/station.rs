@@ -16,7 +16,10 @@ use serde_json::{json, Value};
 use shared::api;
 use shared::auth::Portal;
 use shared::format::{format_currency, format_datetime};
-use ui::{Button, ButtonVariant, EditorialPageHeader, EditorialSection, EmptyNote, Input, StatusLabel, TableState, Table};
+use ui::{
+    Button, ButtonVariant, EditorialPageHeader, EditorialSection, EmptyNote, Input, StatusLabel,
+    Table, TableState,
+};
 
 fn text(row: &Value, key: &str) -> String {
     row.get(key)
@@ -382,18 +385,27 @@ mod tests {
 
     #[test]
     fn scan_matches_case_insensitively_and_trims() {
-        assert_eq!(compare_scan(Some("SP-ARO-001"), " sp-aro-001 "), ScanVerdict::Match);
+        assert_eq!(
+            compare_scan(Some("SP-ARO-001"), " sp-aro-001 "),
+            ScanVerdict::Match
+        );
     }
 
     #[test]
     fn scan_reports_mismatch() {
-        assert_eq!(compare_scan(Some("SP-ARO-001"), "SP-QUA-002"), ScanVerdict::Mismatch);
+        assert_eq!(
+            compare_scan(Some("SP-ARO-001"), "SP-QUA-002"),
+            ScanVerdict::Mismatch
+        );
     }
 
     #[test]
     fn order_without_items_never_matches() {
         assert_eq!(compare_scan(None, ""), ScanVerdict::MissingExpected);
-        assert_eq!(compare_scan(None, "SP-ARO-001"), ScanVerdict::MissingExpected);
+        assert_eq!(
+            compare_scan(None, "SP-ARO-001"),
+            ScanVerdict::MissingExpected
+        );
     }
 
     #[test]

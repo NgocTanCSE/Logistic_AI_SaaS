@@ -24,6 +24,10 @@ pub struct Config {
     pub stripe_secret_key: Option<String>,
     /// Stripe webhook signing secret. Thiếu ⇒ từ chối mọi webhook.
     pub stripe_webhook_secret: Option<String>,
+    /// Thư mục `dist` của một portal Leptos. Có giá trị ⇒ binary phục vụ luôn
+    /// file tĩnh và fallback SPA, đúng mô hình "một binary, một cổng".
+    /// Để trống ⇒ chỉ phục vụ `/api/v1`, gateway/CDN lo phần tĩnh.
+    pub static_dir: Option<String>,
 }
 
 fn parse_or<T>(key: &str, default: T) -> Result<T>
@@ -83,6 +87,10 @@ impl Config {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty()),
             stripe_webhook_secret: env::var("STRIPE_WEBHOOK_SECRET")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            static_dir: env::var("STATIC_DIR")
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty()),

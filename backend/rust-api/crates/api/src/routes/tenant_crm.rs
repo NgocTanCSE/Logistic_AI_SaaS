@@ -827,7 +827,7 @@ const FEEDBACK_SELECT: &str = "id, model_id, resource_type, resource_id, ai_pred
      human_corrected, confidence::float8, is_used_for_train, created_at";
 
 async fn create_ai_feedback(
-    _state: State<AppState>,
+    State(state): State<AppState>,
     user: AuthUser,
     tx: TenantTx,
     Json(body): Json<Value>,
@@ -894,12 +894,17 @@ async fn create_ai_feedback(
     .fetch_one(&mut **tx)
     .await?;
 
-    // AI Worker (Cloudflare) chưa nối từ Rust: ghi DB là phần bắt buộc, phần
-    // đẩy sang Worker báo rõ là chưa làm thay vì giả "đã gửi".
+    // Đẩy cùng nội dung sang AI Worker. Lưu DB là phần bắt buộc và đã xong;
+    // nếu Worker chưa cấu hình hoặc lỗi thì nói rõ `workerSynced: false` thay
+    // vì trả `{ok:true}` khiến người vận hành tưởng mô hình đã nhận phản hồi.
+    let payload = crate::ai_worker::feedback_payload(&feedback_json(&row));
+    let sync = crate::ai_worker::push_feedback(&state.config, &payload).await;
+
     Ok(Json(json!({
         "ok": true,
         "localId": row.0,
-        "warning": "AI Worker chưa nối từ rust-api; phản hồi đã lưu cục bộ.",
+        "workerSynced": sync.synced,
+        "workerDetail": sync.detail,
     })))
 }
 

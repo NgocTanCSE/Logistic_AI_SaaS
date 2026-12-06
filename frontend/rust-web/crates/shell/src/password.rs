@@ -24,10 +24,7 @@ fn portal_label(portal: Portal) -> &'static str {
 
 fn valid_email(email: &str) -> bool {
     let email = email.trim();
-    !email.is_empty()
-        && email.contains('@')
-        && !email.starts_with('@')
-        && !email.ends_with('@')
+    !email.is_empty() && email.contains('@') && !email.starts_with('@') && !email.ends_with('@')
 }
 
 async fn post_public(
@@ -167,7 +164,8 @@ pub fn ForgotPassword(
             <section class="mx-auto flex min-h-[100dvh] max-w-md flex-col justify-center px-4">
                 {body}
             </section>
-        }.into_any()
+        }
+        .into_any()
     } else {
         view! {
             <section class="py-2">
@@ -178,7 +176,8 @@ pub fn ForgotPassword(
                 />
                 <div class="mt-6 max-w-md">{body}</div>
             </section>
-        }.into_any()
+        }
+        .into_any()
     }
 }
 
@@ -342,7 +341,8 @@ pub fn ResetPassword(
             <section class="mx-auto flex min-h-[100dvh] max-w-md flex-col justify-center px-4">
                 {body}
             </section>
-        }.into_any()
+        }
+        .into_any()
     } else {
         view! {
             <section class="py-2">
@@ -353,7 +353,8 @@ pub fn ResetPassword(
                 />
                 <div class="mt-6 max-w-md">{body}</div>
             </section>
-        }.into_any()
+        }
+        .into_any()
     }
 }
 

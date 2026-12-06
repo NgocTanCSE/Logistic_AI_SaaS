@@ -7,8 +7,8 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 
-use shell::{Cell, ColumnDef, DetailField, DetailKind, DetailPage, ResourcePage};
 use shared::auth::Portal;
+use shell::{Cell, ColumnDef, DetailField, DetailKind, DetailPage, ResourcePage};
 
 fn last_segment() -> String {
     use_location()

@@ -1,0 +1,165 @@
+/* Chế độ tối — chép đúng kỹ thuật trong ảnh tham chiếu: đổi bằng thuộc tính
+   `data-theme` trên `<html>`, lưu lựa chọn, **không** animation, đổi tức thì.
+
+   Không viết lại component: bảng màu sáng dùng token (`bg-surface`, `text-ink`…),
+   nên chỉ cần ánh xạ lại **cùng bộ token** cho nền tối. Nhờ vậy toàn bộ 4 portal
+   đổi theme mà không phải thêm biến thể Tailwind cho từng file.
+
+   Tỉ lệ 60/30/10 giữ nguyên: nền tối (paper → ink), chữ sáng (ink → paper),
+   teal đổi sang sắc nhạt hơn để vẫn đủ tương phản trên nền tối. */
+
+:root {
+  color-scheme: light;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* 60%: mặt giấy -> ba tầng nền tối, chênh rất nhẹ. */
+  --dark-canvas: #0b0d0c;
+  --dark-surface: #121514;
+  --dark-surface-alt: #1b1f1d;
+  --dark-line: #2a2f2c;
+  --dark-line-strong: #3c423e;
+
+  /* 30%: mực -> chữ sáng. */
+  --dark-ink: #eef1ee;
+  --dark-ink-soft: #b3b9b4;
+  --dark-ink-faint: #8a908b;
+
+  /* 10%: teal nhạt hơn để đọc được trên nền tối. */
+  --dark-accent: #86b3a6;
+  --dark-accent-soft: #1f2f2b;
+
+  /* Tín hiệu: đất nung sáng hơn, vẫn cùng họ. */
+  --dark-danger: #d98b7d;
+  --dark-warning: #d99c8e;
+}
+
+[data-theme='dark'] body,
+[data-theme='dark'] .bg-canvas,
+[data-theme='dark'] .bg-background {
+  background-color: var(--dark-canvas);
+  color: var(--dark-ink);
+}
+
+[data-theme='dark'] .bg-surface {
+  background-color: var(--dark-surface);
+}
+
+[data-theme='dark'] .bg-surface-alt,
+[data-theme='dark'] .bg-rose-100 {
+  background-color: var(--dark-surface-alt);
+}
+
+[data-theme='dark'] .bg-accent-soft {
+  background-color: var(--dark-accent-soft);
+}
+
+[data-theme='dark'] .bg-ink {
+  background-color: var(--dark-ink);
+}
+
+[data-theme='dark'] .bg-ink\/40 {
+  background-color: rgb(0 0 0 / 0.6);
+}
+
+[data-theme='dark'] .bg-accent,
+[data-theme='dark'] .bg-success {
+  background-color: var(--dark-accent);
+}
+
+[data-theme='dark'] .bg-danger {
+  background-color: var(--dark-danger);
+}
+
+[data-theme='dark'] .bg-warning {
+  background-color: var(--dark-warning);
+}
+
+[data-theme='dark'] .bg-ink-faint {
+  background-color: var(--dark-ink-faint);
+}
+
+[data-theme='dark'] .border-line,
+[data-theme='dark'] .divide-line > :not([hidden]) ~ :not([hidden]) {
+  border-color: var(--dark-line);
+}
+
+/* Tailwind base đặt `border-color: #ecefec` cho mọi phần tử; nếu không đổi,
+   hairline mặc định (kể cả `divide-y`) vẫn sáng trên nền tối. */
+[data-theme='dark'] *,
+[data-theme='dark'] ::backdrop,
+[data-theme='dark'] :after,
+[data-theme='dark'] :before {
+  border-color: var(--dark-line);
+}
+
+[data-theme='dark'] .border-line-strong {
+  border-color: var(--dark-line-strong);
+}
+
+[data-theme='dark'] .border-accent {
+  border-color: var(--dark-accent);
+}
+
+[data-theme='dark'] .border-danger {
+  border-color: var(--dark-danger);
+}
+
+[data-theme='dark'] .text-ink {
+  color: var(--dark-ink);
+}
+
+[data-theme='dark'] .text-ink-soft {
+  color: var(--dark-ink-soft);
+}
+
+[data-theme='dark'] .text-ink-faint {
+  color: var(--dark-ink-faint);
+}
+
+[data-theme='dark'] .text-accent,
+[data-theme='dark'] .text-success {
+  color: var(--dark-accent);
+}
+
+[data-theme='dark'] .text-danger {
+  color: var(--dark-danger);
+}
+
+[data-theme='dark'] .text-warning {
+  color: var(--dark-warning);
+}
+
+/* Nút nền ink chữ paper: đảo lại để vẫn tương phản. */
+[data-theme='dark'] .text-surface {
+  color: var(--dark-surface);
+}
+
+[data-theme='dark'] .hover\:bg-ink\/90:hover {
+  background-color: var(--dark-ink);
+  opacity: 0.9;
+}
+
+[data-theme='dark'] .hover\:bg-surface-alt:hover,
+[data-theme='dark'] .hover\:bg-surface-alt\/60:hover {
+  background-color: var(--dark-surface-alt);
+}
+
+[data-theme='dark'] input,
+[data-theme='dark'] select,
+[data-theme='dark'] textarea {
+  background-color: var(--dark-surface);
+  color: var(--dark-ink);
+}
+
+[data-theme='dark'] input::placeholder,
+[data-theme='dark'] textarea::placeholder {
+  color: var(--dark-ink-faint);
+}
+
+/* Modal dùng nền surface, giữ hairline thay vì bóng đổ lớn. */
+[data-theme='dark'] .shadow-floating {
+  box-shadow: none;
+}

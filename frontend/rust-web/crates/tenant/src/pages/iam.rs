@@ -6,8 +6,8 @@
 
 use leptos::prelude::*;
 
-use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 use shared::auth::Portal;
+use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 
 const USER_FIELDS: &[FormField] = &[
     FormField::text("Họ tên", "fullName", true, "Nguyễn Văn A"),
@@ -18,11 +18,19 @@ const USER_FIELDS: &[FormField] = &[
         "Trạng thái",
         "status",
         false,
-        &[("ACTIVE", "Đang hoạt động"), ("INACTIVE", "Ngừng hoạt động")],
+        &[
+            ("ACTIVE", "Đang hoạt động"),
+            ("INACTIVE", "Ngừng hoạt động"),
+        ],
     ),
 ];
 
-const ROLE_FIELDS: &[FormField] = &[FormField::text("Tên vai trò", "name", true, "Quản lý kho ca sáng")];
+const ROLE_FIELDS: &[FormField] = &[FormField::text(
+    "Tên vai trò",
+    "name",
+    true,
+    "Quản lý kho ca sáng",
+)];
 
 const BRANCH_FIELDS: &[FormField] = &[
     FormField::select(
@@ -39,7 +47,10 @@ const BRANCH_FIELDS: &[FormField] = &[
         "Trạng thái",
         "status",
         false,
-        &[("ACTIVE", "Đang hoạt động"), ("INACTIVE", "Ngừng hoạt động")],
+        &[
+            ("ACTIVE", "Đang hoạt động"),
+            ("INACTIVE", "Ngừng hoạt động"),
+        ],
     ),
 ];
 

@@ -91,10 +91,19 @@ mod tests {
     fn routes_cover_the_next_customer_pages() {
         // Danh sách trang Next của customer portal (13 trang); FE Rust phải phủ hết.
         let next = [
-            "/", "/client/dashboard", "/client/forgot-password", "/client/inventory",
-            "/client/invoices", "/client/login", "/client/orders", "/client/orders/upload",
-            "/client/profile", "/client/reset-password", "/client/returns",
-            "/client/webhooks", "/track/:code",
+            "/",
+            "/client/dashboard",
+            "/client/forgot-password",
+            "/client/inventory",
+            "/client/invoices",
+            "/client/login",
+            "/client/orders",
+            "/client/orders/upload",
+            "/client/profile",
+            "/client/reset-password",
+            "/client/returns",
+            "/client/webhooks",
+            "/track/:code",
         ];
         let table = route_table();
         for path in next {

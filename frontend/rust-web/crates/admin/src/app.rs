@@ -43,8 +43,8 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/admin/login") view=LoginPage />
                 <Route path=path!("/login") view=LoginPage />
 
-                <Route path=path!("/") view=|| view! { <Shell><GenericPage path="/"/></Shell> } />
-                <Route path=path!("/tenant") view=|| view! { <Shell><GenericPage path="/tenant"/></Shell> } />
+                <Route path=path!("/") view=RedirectDashboard />
+                <Route path=path!("/tenant") view=RedirectDashboard />
                 <Route path=path!("/admin/forgot-password") view=|| view! {
                     <shell::ForgotPassword
                         portal=shared::auth::Portal::Admin
@@ -67,11 +67,11 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/admin/billing") view=|| view! { <Shell><GenericPage path="/admin/billing"/></Shell> } />
                 <Route path=path!("/admin/audit-logs") view=|| view! { <Shell><GenericPage path="/admin/audit-logs"/></Shell> } />
                 <Route path=path!("/admin/orders") view=|| view! { <Shell><GenericPage path="/admin/orders"/></Shell> } />
-                <Route path=path!("/admin/orders/new") view=|| view! { <Shell><GenericPage path="/admin/orders/new"/></Shell> } />
+                <Route path=path!("/admin/orders/new") view=|| view! { <Shell><crate::pages::new_order::NewOrder /></Shell> } />
                 <Route path=path!("/admin/orders/upload") view=|| view! { <Shell><GenericPage path="/admin/orders/upload"/></Shell> } />
                 <Route path=path!("/admin/shipments") view=|| view! { <Shell><GenericPage path="/admin/shipments"/></Shell> } />
                 <Route path=path!("/admin/control-tower") view=|| view! { <Shell><GenericPage path="/admin/control-tower"/></Shell> } />
-                <Route path=path!("/admin/pricing") view=|| view! { <Shell><GenericPage path="/admin/pricing"/></Shell> } />
+                <Route path=path!("/admin/pricing") view=|| view! { <Shell><crate::pages::pricing::Pricing /></Shell> } />
                 <Route path=path!("/admin/ai-insights") view=|| view! { <Shell><GenericPage path="/admin/ai-insights"/></Shell> } />
                 <Route path=path!("/admin/ai-models") view=|| view! { <Shell><GenericPage path="/admin/ai-models"/></Shell> } />
                 <Route path=path!("/admin/customer-support") view=|| view! { <Shell><GenericPage path="/admin/customer-support"/></Shell> } />
@@ -82,6 +82,22 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/*any") view=|| view! { <Shell><NotFound /></Shell> } />
             </Routes>
         </Router>
+    }
+}
+
+/// `/` và `/tenant` chỉ là lối vào dashboard, giống `redirect()` của Next.
+#[component]
+fn RedirectDashboard() -> impl IntoView {
+    leptos_router::hooks::use_navigate()("/admin/dashboard", Default::default());
+    view! { <Shell><Redirecting /></Shell> }
+}
+
+#[component]
+fn Redirecting() -> impl IntoView {
+    view! {
+        <section class="py-2">
+            <p class="text-[12px] text-ink-soft">"Đang chuyển tới dashboard…"</p>
+        </section>
     }
 }
 
@@ -112,13 +128,28 @@ mod tests {
     #[test]
     fn routes_cover_the_next_admin_pages() {
         let next = [
-            "/", "/admin/ai-insights", "/admin/ai-models", "/admin/audit-logs",
-            "/admin/billing", "/admin/control-tower", "/admin/customer-support",
-            "/admin/driver-assistant", "/admin/forgot-password", "/admin/login",
-            "/admin/managerial-insights", "/admin/orders", "/admin/orders/new",
-            "/admin/orders/upload", "/admin/pricing", "/admin/profile",
-            "/admin/reset-password", "/admin/shipments", "/admin/tenants",
-            "/admin/tenants/:id", "/login", "/tenant",
+            "/",
+            "/admin/ai-insights",
+            "/admin/ai-models",
+            "/admin/audit-logs",
+            "/admin/billing",
+            "/admin/control-tower",
+            "/admin/customer-support",
+            "/admin/driver-assistant",
+            "/admin/forgot-password",
+            "/admin/login",
+            "/admin/managerial-insights",
+            "/admin/orders",
+            "/admin/orders/new",
+            "/admin/orders/upload",
+            "/admin/pricing",
+            "/admin/profile",
+            "/admin/reset-password",
+            "/admin/shipments",
+            "/admin/tenants",
+            "/admin/tenants/:id",
+            "/login",
+            "/tenant",
         ];
         let table = route_table();
         for path in next {

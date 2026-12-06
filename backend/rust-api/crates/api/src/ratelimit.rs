@@ -4,8 +4,8 @@
 //! nên hành vi tương đương cho mục tiêu triển khai hiện tại (một container).
 //! Không thêm crate nào: chỉ `std::sync::Mutex` + `HashMap`.
 //
-// `dead_code`: Rate limit cho login/refresh (T2.1). Chưa gắn middleware vì login chưa có.
-// Có test riêng nên logic đã được kiểm; bỏ `allow` khi gắn vào route.
+// Đã gắn vào mọi route auth (login 5/phút, refresh 10/phút, forgot 3/phút) —
+// xem `routes/auth.rs::throttle`.
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

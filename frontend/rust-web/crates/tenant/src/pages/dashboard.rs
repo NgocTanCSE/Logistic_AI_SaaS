@@ -10,9 +10,7 @@ use leptos::task::spawn_local;
 use shared::api::{self, ApiError};
 use shared::auth::Portal;
 use shared::format::{format_currency, format_number};
-use ui::{
-    EditorialMetric, EditorialPageHeader, EditorialSection, MetricBand, StatusLabel,
-};
+use ui::{EditorialMetric, EditorialPageHeader, EditorialSection, MetricBand, StatusLabel};
 
 /// Shape `GET /api/v1/tenant/dashboard` trả về (một phần trường FE dùng).
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -265,11 +263,7 @@ mod tests {
         let labels: Vec<&str> = rows.iter().map(|row| row.0).collect();
         assert_eq!(
             labels,
-            vec![
-                "Cảnh báo SOS đang mở",
-                "Đơn giao trễ",
-                "SKU đã hết hàng",
-            ]
+            vec!["Cảnh báo SOS đang mở", "Đơn giao trễ", "SKU đã hết hàng",]
         );
     }
 

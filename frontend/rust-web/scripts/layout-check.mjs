@@ -94,15 +94,41 @@ const COLLECT = `(() => {
     return [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
   });
 
-  const rects = nodes.map((el) => ({ el, r: el.getBoundingClientRect() }));
+  // Vùng thực sự nhìn thấy: giao với mọi tổ tiên có overflow cắt nội dung.
+  // Mục bị cuộn ra ngoài khung vẫn có rect (và vẫn checkVisibility=true), nên
+  // không lọc thì bảng cuộn ngang hoặc nav cuộn sẽ báo chồng chéo giả.
+  const visibleRect = (el, r) => {
+    let box = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+      const style = getComputedStyle(p);
+      if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+      const pr = p.getBoundingClientRect();
+      box = {
+        left: Math.max(box.left, pr.left),
+        top: Math.max(box.top, pr.top),
+        right: Math.min(box.right, pr.right),
+        bottom: Math.min(box.bottom, pr.bottom),
+      };
+      if (box.right - box.left <= 0 || box.bottom - box.top <= 0) return null;
+    }
+    return box;
+  };
+
+  const rects = nodes
+    .map((el) => {
+      const r = el.getBoundingClientRect();
+      return { el, r, visible: visibleRect(el, r) };
+    })
+    .filter((item) => item.visible);
   const overlaps = [];
   for (let i = 0; i < rects.length; i += 1) {
     for (let j = i + 1; j < rects.length; j += 1) {
       const a = rects[i];
       const b = rects[j];
       if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-      const ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
-      const iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+      // So trên vùng nhìn thấy, không phải rect gốc.
+      const ix = Math.min(a.visible.right, b.visible.right) - Math.max(a.visible.left, b.visible.left);
+      const iy = Math.min(a.visible.bottom, b.visible.bottom) - Math.max(a.visible.top, b.visible.top);
       if (ix > 2 && iy > 2) {
         overlaps.push({
           a: a.el.textContent.trim().slice(0, 40),

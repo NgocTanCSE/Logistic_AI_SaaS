@@ -212,35 +212,37 @@ async fn mark_all_read(
 }
 
 async fn send_notification(
-    _state: State<AppState>,
+    State(state): State<AppState>,
     user: AuthUser,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::NotificationsRead)?;
 
-    let kind = body
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-
     // Webhook nhận URL tuỳ ý từ body là SSRF vào mạng nội bộ / metadata cloud.
     // Webhook nghiệp vụ đi qua webhook-service + outbox.
-    if kind == "WEBHOOK" {
+    if body
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|kind| kind.trim().eq_ignore_ascii_case("WEBHOOK"))
+        .unwrap_or(false)
+    {
         return Err(ApiError::BadRequest(
             "Webhook được gửi qua webhook-service, không nhận URL tuỳ ý ở endpoint này."
                 .to_string(),
         ));
     }
-    if !matches!(kind, "EMAIL" | "SMS" | "PUSH") {
-        return Err(ApiError::BadRequest(
-            "Loại thông báo phải là EMAIL, SMS hoặc PUSH.".to_string(),
-        ));
-    }
 
-    // Transport email/SMS/push chưa port sang Rust. Trả 501 để người vận hành
-    // biết thông báo CHƯA được gửi, thay vì trả `{ok:true}` giả.
-    Err(ApiError::NotImplemented)
+    let delivery = crate::notify_transport::from_body(&body)?;
+    // Gửi thật qua provider đã cấu hình. Lỗi mạng/HTTP trả 503 kèm chi tiết:
+    // người vận hành phải phân biệt được "đã gửi" và "chưa gửi".
+    crate::notify_transport::deliver(&state.config, &delivery).await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "channel": delivery.kind.as_str(),
+        "to": delivery.to,
+        "message": format!("Đã gửi {} tới {}.", delivery.kind.as_str(), delivery.to),
+    })))
 }
 
 // ---------------------------------------------------------------------------

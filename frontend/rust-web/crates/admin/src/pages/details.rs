@@ -3,8 +3,8 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 
-use shell::{DetailField, DetailKind, DetailPage};
 use shared::auth::Portal;
+use shell::{DetailField, DetailKind, DetailPage};
 
 #[component]
 pub fn TenantDetail() -> impl IntoView {

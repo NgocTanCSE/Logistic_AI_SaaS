@@ -3,8 +3,8 @@
 use leptos::prelude::*;
 
 use shared::auth::Portal;
-use ui::{EditorialPageHeader, EditorialSection, EmptyNote};
 use shell::ResourcePage;
+use ui::{EditorialPageHeader, EditorialSection, EmptyNote};
 
 use crate::pages::specs::{InfoSpec, ListSpec};
 
@@ -32,7 +32,8 @@ pub fn GenericPage(#[prop(into)] path: String) -> impl IntoView {
                     empty_title=spec.empty_title.to_string()
                     empty_description=spec.empty_description.to_string()
                 />
-            }.into_any()
+            }
+            .into_any()
         }
         Some(Spec::Info(spec)) => view! {
             <section class="py-2">
@@ -45,13 +46,15 @@ pub fn GenericPage(#[prop(into)] path: String) -> impl IntoView {
                     <EmptyNote>{spec.note}</EmptyNote>
                 </div>
             </section>
-        }.into_any(),
+        }
+        .into_any(),
         None => view! {
             <section class="py-2">
                 <EditorialSection title="Chưa khai báo">
                     <EmptyNote>{path}</EmptyNote>
                 </EditorialSection>
             </section>
-        }.into_any(),
+        }
+        .into_any(),
     }
 }

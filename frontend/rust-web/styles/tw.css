@@ -1,3 +1,9 @@
+/* Chế độ tối: cùng bộ token, chỉ đổi giá trị.
+   Import nằm ở đầu file vì CSS bắt buộc `@import` đứng trước mọi rule; các
+   selector trong file đó có độ ưu tiên cao hơn (`[data-theme] .x` = 2 class)
+   nên vẫn thắng utility nền sáng dù xuất hiện trước. */
+@import './theme.css';
+
 /* @@SMARTLOGI_FONTS_START@@ */
 /* Self-hosted variable fonts (latin / latin-ext / vietnamese), giữ nguyên
    khối @font-face của packages/ui-tokens để mọi portal render giống nhau.
@@ -55,3 +61,4 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+

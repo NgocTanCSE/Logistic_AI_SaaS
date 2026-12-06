@@ -79,7 +79,7 @@ pub fn router(state: AppState) -> Router {
             auth::authenticate,
         ));
 
-    Router::new()
+    let api = Router::new()
         .nest("/api/v1", routes::public_router().merge(protected))
         .layer(PropagateRequestIdLayer::new(HeaderName::from_static(
             "x-request-id",
@@ -91,7 +91,21 @@ pub fn router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::new(timeout))
         .layer(cors)
-        .with_state(state)
+        .with_state(state.clone());
+
+    // Một binary phục vụ cả API và tĩnh: `STATIC_DIR` trỏ tới `crates/<portal>/dist`.
+    // Route không khớp file thì trả `index.html` để router phía client xử lý
+    // (deep link `/orders/SLG-...` không được 404).
+    match state.config.static_dir.as_deref() {
+        Some(dir) => {
+            let index = format!("{}/index.html", dir.trim_end_matches('/'));
+            api.fallback_service(
+                tower_http::services::ServeDir::new(dir)
+                    .fallback(tower_http::services::ServeFile::new(index)),
+            )
+        }
+        None => api,
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +129,7 @@ mod tests {
             google_client_id: None,
             stripe_secret_key: None,
             stripe_webhook_secret: None,
+            static_dir: None,
         };
 
         let db = sqlx::PgPool::connect_lazy(&config.database_url).expect("DATABASE_URL hợp lệ");
@@ -132,6 +147,22 @@ mod tests {
     async fn router_builds_without_path_panic() {
         // `connect_lazy` cần Tokio context; test async để có runtime.
         let _router = router(test_state());
+    }
+
+    /// `STATIC_DIR` bật nhánh phục vụ tĩnh; router vẫn dựng được (không panic
+    /// vì fallback service) và API vẫn giữ nguyên dưới `/api/v1`.
+    #[tokio::test]
+    async fn router_accepts_static_dir_without_panic() {
+        let mut state = test_state();
+        let dir = std::env::temp_dir().join("smartlogi-static-test");
+        std::fs::create_dir_all(&dir).expect("tạo thư mục");
+        std::fs::write(dir.join("index.html"), "<!doctype html><title>t</title>").expect("ghi");
+
+        let mut config = (*state.config).clone();
+        config.static_dir = Some(dir.to_string_lossy().to_string());
+        state.config = Arc::new(config);
+
+        let _router = router(state);
     }
 
     #[test]

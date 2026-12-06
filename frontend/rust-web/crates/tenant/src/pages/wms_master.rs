@@ -5,8 +5,8 @@
 
 use leptos::prelude::*;
 
-use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 use shared::auth::Portal;
+use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 
 const WAREHOUSE_FIELDS: &[FormField] = &[
     FormField::text("Mã kho", "code", true, "KHO-HCM-01"),
@@ -17,7 +17,10 @@ const WAREHOUSE_FIELDS: &[FormField] = &[
         "Trạng thái",
         "status",
         false,
-        &[("ACTIVE", "Đang hoạt động"), ("INACTIVE", "Ngừng hoạt động")],
+        &[
+            ("ACTIVE", "Đang hoạt động"),
+            ("INACTIVE", "Ngừng hoạt động"),
+        ],
     ),
 ];
 

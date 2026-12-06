@@ -2,8 +2,8 @@
 
 use leptos::prelude::*;
 
-use shell::{DetailField, DetailKind, DetailPage};
 use shared::auth::Portal;
+use shell::{DetailField, DetailKind, DetailPage};
 
 #[component]
 pub fn Profile() -> impl IntoView {

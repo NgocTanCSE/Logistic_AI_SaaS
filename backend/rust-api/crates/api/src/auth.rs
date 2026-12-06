@@ -138,6 +138,7 @@ mod tests {
                 google_client_id: None,
                 stripe_secret_key: None,
                 stripe_webhook_secret: None,
+                static_dir: None,
             }),
             rate_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new()),
         }

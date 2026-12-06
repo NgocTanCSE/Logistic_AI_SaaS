@@ -1412,6 +1412,8 @@ dependencies = [
  "serde_json",
  "shared",
  "ui",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -1454,6 +1456,7 @@ name = "smartlogi-customer"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
+ "js-sys",
  "leptos",
  "leptos_router",
  "serde_json",

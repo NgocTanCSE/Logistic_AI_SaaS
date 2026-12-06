@@ -249,8 +249,6 @@ pub fn active_group(path: &str) -> Option<&'static str> {
     best.map(|(href, _)| href)
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Menu 3 portal còn lại
 // ---------------------------------------------------------------------------
@@ -258,30 +256,102 @@ pub fn active_group(path: &str) -> Option<&'static str> {
 /// Menu phẳng: mỗi mục là một lá, không cần dropdown. Portal ít mục nên hiện
 /// thẳng trên nav giúp một bấm là tới, không phải mở menu.
 pub const CUSTOMER_NAV: &[NavGroup] = &[
-    NavGroup { label: "Tổng quan", href: "/client/dashboard", children: &[] },
-    NavGroup { label: "Đơn hàng", href: "/client/orders", children: &[] },
-    NavGroup { label: "Tải đơn lên", href: "/client/orders/upload", children: &[] },
-    NavGroup { label: "Tồn kho", href: "/client/inventory", children: &[] },
-    NavGroup { label: "Hoá đơn", href: "/client/invoices", children: &[] },
-    NavGroup { label: "Trả hàng", href: "/client/returns", children: &[] },
-    NavGroup { label: "Webhook", href: "/client/webhooks", children: &[] },
-    NavGroup { label: "Hồ sơ", href: "/client/profile", children: &[] },
+    NavGroup {
+        label: "Tổng quan",
+        href: "/client/dashboard",
+        children: &[],
+    },
+    NavGroup {
+        label: "Đơn hàng",
+        href: "/client/orders",
+        children: &[],
+    },
+    NavGroup {
+        label: "Tải đơn lên",
+        href: "/client/orders/upload",
+        children: &[],
+    },
+    NavGroup {
+        label: "Tồn kho",
+        href: "/client/inventory",
+        children: &[],
+    },
+    NavGroup {
+        label: "Hoá đơn",
+        href: "/client/invoices",
+        children: &[],
+    },
+    NavGroup {
+        label: "Trả hàng",
+        href: "/client/returns",
+        children: &[],
+    },
+    NavGroup {
+        label: "Webhook",
+        href: "/client/webhooks",
+        children: &[],
+    },
+    NavGroup {
+        label: "Hồ sơ",
+        href: "/client/profile",
+        children: &[],
+    },
 ];
 
 pub const PACK_NAV: &[NavGroup] = &[
-    NavGroup { label: "Đóng gói", href: "/pack", children: &[] },
-    NavGroup { label: "Nhật ký", href: "/pack/logs", children: &[] },
+    NavGroup {
+        label: "Đóng gói",
+        href: "/pack",
+        children: &[],
+    },
+    NavGroup {
+        label: "Nhật ký",
+        href: "/pack/logs",
+        children: &[],
+    },
 ];
 
 pub const ADMIN_NAV: &[NavGroup] = &[
-    NavGroup { label: "Dashboard", href: "/admin/dashboard", children: &[] },
-    NavGroup { label: "Tenant", href: "/admin/tenants", children: &[] },
-    NavGroup { label: "Billing", href: "/admin/billing", children: &[] },
-    NavGroup { label: "Audit log", href: "/admin/audit-logs", children: &[] },
-    NavGroup { label: "Đơn hàng", href: "/admin/orders", children: &[] },
-    NavGroup { label: "Vận đơn", href: "/admin/shipments", children: &[] },
-    NavGroup { label: "AI models", href: "/admin/ai-models", children: &[] },
-    NavGroup { label: "Hồ sơ", href: "/admin/profile", children: &[] },
+    NavGroup {
+        label: "Dashboard",
+        href: "/admin/dashboard",
+        children: &[],
+    },
+    NavGroup {
+        label: "Tenant",
+        href: "/admin/tenants",
+        children: &[],
+    },
+    NavGroup {
+        label: "Billing",
+        href: "/admin/billing",
+        children: &[],
+    },
+    NavGroup {
+        label: "Audit log",
+        href: "/admin/audit-logs",
+        children: &[],
+    },
+    NavGroup {
+        label: "Đơn hàng",
+        href: "/admin/orders",
+        children: &[],
+    },
+    NavGroup {
+        label: "Vận đơn",
+        href: "/admin/shipments",
+        children: &[],
+    },
+    NavGroup {
+        label: "AI models",
+        href: "/admin/ai-models",
+        children: &[],
+    },
+    NavGroup {
+        label: "Hồ sơ",
+        href: "/admin/profile",
+        children: &[],
+    },
 ];
 
 #[cfg(test)]

@@ -6,8 +6,8 @@
 
 use leptos::prelude::*;
 
-use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 use shared::auth::Portal;
+use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 
 const TENANT_FIELDS: &[FormField] = &[
     FormField::text("Tên tenant", "name", true, "An Phát Logistics"),

@@ -71,7 +71,9 @@ pub fn Login() -> impl IntoView {
                         }
                     }
                     Ok(_) => set_error.set(Some("Máy chủ không trả access token.".to_string())),
-                    Err(err) => set_error.set(Some(format!("Phản hồi không đúng định dạng: {err}"))),
+                    Err(err) => {
+                        set_error.set(Some(format!("Phản hồi không đúng định dạng: {err}")))
+                    }
                 },
                 Err(ApiError::Unauthorized) => {
                     set_error.set(Some("Email hoặc mật khẩu không đúng.".to_string()))

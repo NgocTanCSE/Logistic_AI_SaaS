@@ -2,8 +2,8 @@
 
 use leptos::prelude::*;
 
-use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 use shared::auth::Portal;
+use shell::{Cell, ColumnDef, CrudConfig, FormField, ResourcePage};
 
 const DRIVER_FIELDS: &[FormField] = &[
     FormField::text("Mã người dùng", "userId", false, "user-4"),
