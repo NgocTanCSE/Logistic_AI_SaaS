@@ -13,6 +13,59 @@
  */
 export const CORE_API_URL = process.env.CORE_API_URL || 'http://core-api:8081';
 
+/**
+ * Rust API thay thế dần core-api.
+ *
+ * `RUST_API_URL` trỏ tới binary Rust. `RUST_PREFIXES` là danh sách tiền tố
+ * (phân tách bằng dấu phẩy, khớp trên ranh giới segment) được chuyển sang Rust;
+ * mọi path khác vẫn về core-api. Nhờ vậy canary 10% → 50% → 100% chỉ là đổi
+ * biến môi trường, không sửa code và rollback là bỏ tiền tố khỏi danh sách.
+ *
+ * `RUST_CANARY_PERCENT` (0–100) chia theo hash ổn định của
+
+ * `tenantSlug + path`, nên cùng một tenant luôn đi cùng một backend — không
+ * nhảy qua lại giữa hai nguồn dữ liệu trong một phiên.
+ */
+export const RUST_API_URL = process.env.RUST_API_URL || 'http://rust-api:8080';
+
+export const RUST_PREFIXES: string[] = (process.env.RUST_PREFIXES || '')
+  .split(',')
+  .map((value) => value.trim())
+  .filter(Boolean);
+
+export const RUST_CANARY_PERCENT = Math.max(
+  0,
+  Math.min(100, parseInt(process.env.RUST_CANARY_PERCENT || '0', 10) || 0),
+);
+
+/** Hash FNV-1a 32-bit — ổn định giữa các tiến trình, không cần crypto. */
+function stableHash(value: string): number {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash;
+}
+
+/**
+ * Path này có đi sang Rust không.
+ *
+ * Chỉ chuyển khi **cả** tiền tố khớp **và** tenant rơi vào phần trăm canary.
+ * Không có tenant (super admin) thì dùng chính path làm khoá để vẫn phân bổ
+ * ổn định.
+ */
+export function shouldUseRust(path: string, tenantSlug?: string): boolean {
+  if (RUST_PREFIXES.length === 0 || RUST_CANARY_PERCENT <= 0) return false;
+  const matches = RUST_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
+  if (!matches) return false;
+  if (RUST_CANARY_PERCENT >= 100) return true;
+  const bucket = stableHash(`${tenantSlug || 'platform'}:${path}`) % 100;
+  return bucket < RUST_CANARY_PERCENT;
+}
+
 export const SERVICES: ServiceConfig[] = [
   {
     name: 'core-api',

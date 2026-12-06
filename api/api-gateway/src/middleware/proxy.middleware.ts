@@ -1,6 +1,12 @@
 ﻿import { Injectable, Logger, NestMiddleware } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
-import { SERVICES, PROXY_SKIP_PATHS, matchRoute } from '../config/services.config';
+import {
+  SERVICES,
+  PROXY_SKIP_PATHS,
+  RUST_API_URL,
+  matchRoute,
+  shouldUseRust,
+} from '../config/services.config';
 import { isPublicPath, verifyBearerToken } from '../auth/token-verifier';
 
 interface CircuitState {
@@ -37,6 +43,9 @@ export class ProxyMiddleware implements NestMiddleware {
       return next();
     }
 
+    // Canary Rust: cùng path nhưng sang tiến trình khác. Quyết định dựa trên
+    // tiền tố trong `RUST_PREFIXES` và tỉ lệ ổn định theo tenant, xem
+    // `shouldUseRust`. Header tenant vẫn do edge kiểm và gắn bên dưới.
     const rule = matchRoute(path);
     if (!rule) {
       return next();
@@ -84,9 +93,19 @@ export class ProxyMiddleware implements NestMiddleware {
     const forwardPath = rule.mapPath ? rule.mapPath(path) : path;
     const queryIndex = req.originalUrl.indexOf('?');
     const query = queryIndex >= 0 ? req.originalUrl.slice(queryIndex) : '';
-    const fullUrl = `${service.url}${forwardPath}${query}`;
 
-    this.logger.debug(`Proxying ${req.method} ${path} -> ${fullUrl}`);
+    // Tenant lấy từ token đã xác thực hoặc `x-tenant-slug` (login chưa có token).
+    const tenantSlug =
+      (req as any).user?.tenant_slug ||
+      (req as any).user?.slug ||
+      (req.headers['x-tenant-slug'] as string | undefined);
+    const useRust = shouldUseRust(path, tenantSlug);
+    const upstream = useRust ? RUST_API_URL : service.url;
+    const fullUrl = `${upstream}${forwardPath}${query}`;
+
+    this.logger.debug(
+      `Proxying ${req.method} ${path} -> ${fullUrl}${useRust ? ' (rust)' : ''}`,
+    );
 
     const headers: Record<string, string> = {};
     for (const [key, value] of Object.entries(req.headers)) {

@@ -188,9 +188,9 @@ node scripts/layout-check.mjs <route> data|empty|error|loading
 
 | ID | Nội dung | Phụ thuộc | Trạng thái |
 |---|---|---|---|
-| **C1** | Harness parity: gọi cùng corpus lên Nest và Rust, diff JSON theo key, báo % khớp; ma trận quyền 401/403; cần **Postgres staging** | B15, F17 | [ ] |
-| **C2** | Load + bảo mật: rate limit login/refresh, tenant isolation, SQL injection, JWT hết hạn, CORS | C1 | [ ] |
-| **C3** | Binary một cổng: `ServeDir` + fallback SPA, Dockerfile, deploy cạnh Nest, gateway `RUST_PREFIXES` canary 10% → 50% → 100% | C2 | [ ] |
+| **C1** | Harness parity: `scripts/rust/parity.mjs` gọi cùng corpus lên Nest và Rust, diff JSON theo key (bỏ `id`/`createdAt`), báo % khớp, fail nếu < 99% | B15, F17 | [~] code xong, **chờ DB staging** |
+| **C2** | `scripts/rust/security.mjs`: 401 không token/token hỏng, refresh không dùng như access, cách ly tenant (đơn chéo + slug đổi), 401 sai mật khẩu, 429 quá 5/phút, tracking công khai không lộ SĐT/COD | C1 | [~] code xong, **chờ DB staging** |
+| **C3** | Binary một cổng: `STATIC_DIR` + `ServeDir` fallback `index.html`, Dockerfile `--locked`, gateway `RUST_PREFIXES` + `RUST_CANARY_PERCENT` hash ổn định theo tenant | C2 | [x] |
 | **C4** | Soak 7 ngày, đo error rate/p95, thử rollback, lưu trữ Next, **báo cáo hoàn tất** | C3 | [ ] |
 
 **Điều kiện cutover:** parity đọc ≥ 99%, ghi 100%, 0 sai envelope, 0 rò tenant, p95 ≤ 1,5× Nest,
@@ -215,7 +215,7 @@ nếu quota cho phép. Không tính 01/01/2027.
 | M7 | Mock + auth + tenant core | F0a–F1b | xong 06/12/2026 |
 | M8 | Tenant modules | F2–F9 | xong 06/12/2026 |
 | M9 | Customer + pack + admin | F10–F17 | xong 06/12/2026 |
-| M10 | Parity + load + canary | C1–C3 | **chặn ở C1 — cần DB staging** |
+| M10 | Parity + load + canary | C1–C3 | C3 xong; C1/C2 chờ DB staging |
 | M11 | Soak 7 ngày + báo cáo | C4 | chưa bắt đầu |
 
 - **Mốc cam kết: 05/02/2027** (dự phòng 2 ngày).
@@ -255,13 +255,12 @@ nếu quota cho phép. Không tính 01/01/2027.
 
 | 06/12/2026 | F0a–F17 | 95/95 route có view Leptos (53 tenant · 13 customer · 6 pack · 23 admin). Mock 26 collection + router theo tiền tố; trang chi tiết đơn/kho/tenant/chuyến; tra cứu công khai; quên/đặt lại mật khẩu 4 portal; Customer dashboard/hồ sơ/tải CSV; Pack Station sửa endpoint `PICKING`; layout-check pass 4 bề rộng + empty/error cho bảng chính; clippy `-D warnings` + 84 test frontend pass | xem `git log` |
 
+| 06/12/2026 | F18 | Thay mọi trang "chỉ giải thích" bằng trang chạy được: dự báo nhu cầu (nhóm đơn theo ngày), định giá (bảng giá + quy đổi 1 m³ = 167 kg), khoá lạc quan (đọc `version` thật), demo (đổi chế độ mock + trả seed), trợ lý AI (`/ai/v1/chat` qua gateway), tải đơn `.xlsx`, tạo đơn admin (chọn sản phẩm thật), `/` redirect dashboard, pack `/` → `/pack` | xem `git log` |
+| 06/12/2026 | C3 | `STATIC_DIR` + `ServeDir` fallback SPA trong axum (test dựng router với thư mục tĩnh thật); Dockerfile `rust:1.88` + `--locked`; gateway thêm `RUST_API_URL`, `RUST_PREFIXES`, `RUST_CANARY_PERCENT` hash FNV-1a ổn định theo tenant, 8 test Jest | 13 test Jest |
+
 ### Việc làm ngay sau tài liệu này
 
-1. **C1** — cần DB staging. Chưa có DB thì chưa chạy được parity/tenant-isolation thật.
-2. **CRUD tầng ghi** — users, roles, branches, warehouses, products, drivers, vehicles, clients,
-   api-keys, webhooks; hiện mới có danh sách và action đơn hàng tenant.
-3. **Pack Station** — port luồng quét/cân/sửa kiện; hiện mới có hàng chờ và nhật ký.
-4. **Dark mode** — chưa chốt; hiện chỉ có light.
-5. **Excel** — backend từ chối file Excel, chỉ nhận CSV; cần quyết định có thêm crate đọc Excel không.
+1. **C1/C2** — cần DB staging. Scripts đã có (`scripts/rust/parity.mjs`, `scripts/rust/security.mjs`), tự dừng mã 2 nếu thiếu `EMAIL`/`PASSWORD`.
+2. **C4** — soak 7 ngày sau khi C1/C2 xanh trên staging.
 
 Chỉ khi **C4** xong mới gửi báo cáo "đã chuyển hết".
