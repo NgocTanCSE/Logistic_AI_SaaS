@@ -37,7 +37,10 @@ Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; c
 | Route trả dữ liệu thật | **2/287** | `GET /health`, `GET /logistics/drivers/ranking` (synthetic) |
 | Route AI synthetic | 0 | 8 route phantom đã xoá; B14b port đúng `/ai/models`, `/logistics/ai/*` |
 | Path param | 287/287 `{id}` | trước B0 dùng `:id` → axum 0.8 panic khi dựng router |
-| Test backend | 63 pass | `cargo test -p api -p domain -p dto -p infra` |
+| Test backend | **133 pass** | `cargo test` trong `backend/rust-api` |
+| Test FE | **113 pass** | `cargo test --workspace` trong `frontend/rust-web` |
+| Test hợp đồng Node | **17 pass** | `node --test backend/core-api/test/*.cjs` |
+| Test gateway | **13 pass** | `jest` trong `api/api-gateway` |
 
 **Kết luận:** trước B0 khung route không phải bản sao hợp đồng (36/226 path, `:id` làm axum panic).
 B0 đã dựng lại `contract.rs` 287/287 và test router dựng thật; từ đây mỗi gói B chỉ thay handler
