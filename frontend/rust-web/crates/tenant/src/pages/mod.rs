@@ -1,7 +1,11 @@
 pub mod dashboard;
 pub mod details;
+pub mod fleet;
 pub mod generic;
+pub mod iam;
 pub mod login;
 pub mod order_detail;
 pub mod orders;
 pub mod specs;
+pub mod tenant_admin;
+pub mod wms_master;

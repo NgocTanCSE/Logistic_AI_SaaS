@@ -55,7 +55,7 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/client/inventory") view=|| view! { <Shell><GenericPage path="/client/inventory"/></Shell> } />
                 <Route path=path!("/client/invoices") view=|| view! { <Shell><GenericPage path="/client/invoices"/></Shell> } />
                 <Route path=path!("/client/returns") view=|| view! { <Shell><GenericPage path="/client/returns"/></Shell> } />
-                <Route path=path!("/client/webhooks") view=|| view! { <Shell><GenericPage path="/client/webhooks"/></Shell> } />
+                <Route path=path!("/client/webhooks") view=|| view! { <Shell><crate::pages::webhooks::Webhooks /></Shell> } />
                 <Route path=path!("/client/profile") view=|| view! { <Shell><crate::pages::profile::Profile /></Shell> } />
                 <Route path=path!("/*any") view=|| view! { <Shell><NotFound /></Shell> } />
             </Routes>

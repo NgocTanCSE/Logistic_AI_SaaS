@@ -9,13 +9,13 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use shared::api;
 use shared::auth::Portal;
 use shared::format::{format_currency, format_date, format_datetime, format_number};
 use ui::{
-    EditorialPageHeader, EditorialSection, Pagination, Select, StatusLabel, Table, TableState,
+    EditorialPageHeader, EditorialSection, Modal, Pagination, Select, StatusLabel, Table, TableState,
 };
 
 /// Cách đọc và định dạng một cột từ JSON backend.
@@ -105,6 +105,160 @@ impl ColumnDef {
     pub const fn least(mut self) -> Self {
         self.class = "hidden lg:table-cell";
         self
+    }
+}
+
+/// Kiểu ô nhập trong form tạo/sửa.
+#[derive(Debug, Clone, Copy)]
+pub enum FieldKind {
+    Text,
+    Password,
+    Number,
+    Money,
+    Date,
+    Textarea,
+    Bool,
+    /// Chuỗi phân tách bằng dấu phẩy, gửi lên dạng mảng chuỗi.
+    List,
+    Select(&'static [(&'static str, &'static str)]),
+}
+
+/// Một trường của form CRUD. `required` chặn gửi khi để trống.
+#[derive(Debug, Clone, Copy)]
+pub struct FormField {
+    pub label: &'static str,
+    pub key: &'static str,
+    pub kind: FieldKind,
+    pub required: bool,
+    pub placeholder: &'static str,
+}
+
+impl FormField {
+    pub const fn text(
+        label: &'static str,
+        key: &'static str,
+        required: bool,
+        placeholder: &'static str,
+    ) -> Self {
+        Self { label, key, kind: FieldKind::Text, required, placeholder }
+    }
+
+    pub const fn password(label: &'static str, key: &'static str) -> Self {
+        Self { label, key, kind: FieldKind::Password, required: false, placeholder: "" }
+    }
+
+    pub const fn number(label: &'static str, key: &'static str, required: bool) -> Self {
+        Self { label, key, kind: FieldKind::Number, required, placeholder: "" }
+    }
+
+    pub const fn money(label: &'static str, key: &'static str) -> Self {
+        Self { label, key, kind: FieldKind::Money, required: false, placeholder: "" }
+    }
+
+    pub const fn date(label: &'static str, key: &'static str) -> Self {
+        Self { label, key, kind: FieldKind::Date, required: false, placeholder: "" }
+    }
+
+    pub const fn textarea(label: &'static str, key: &'static str) -> Self {
+        Self { label, key, kind: FieldKind::Textarea, required: false, placeholder: "" }
+    }
+
+    pub const fn boolean(label: &'static str, key: &'static str) -> Self {
+        Self { label, key, kind: FieldKind::Bool, required: false, placeholder: "" }
+    }
+
+    pub const fn list(label: &'static str, key: &'static str, placeholder: &'static str) -> Self {
+        Self { label, key, kind: FieldKind::List, required: false, placeholder }
+    }
+
+    pub const fn select(
+        label: &'static str,
+        key: &'static str,
+        required: bool,
+        options: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        Self { label, key, kind: FieldKind::Select(options), required, placeholder: "" }
+    }
+}
+
+/// Hành vi ghi của một danh sách. Không khai `crud` thì trang chỉ đọc.
+#[derive(Debug, Clone, Copy)]
+pub struct CrudConfig {
+    pub fields: &'static [FormField],
+    /// Cho phép tạo mới bằng `POST {endpoint}`.
+    pub create: bool,
+    /// Cho phép sửa bằng `PATCH {endpoint}/{id}`.
+    pub update: bool,
+    /// Cho phép xoá bằng `DELETE {delete_path}`; mặc định `{endpoint}/{id}`.
+    pub delete: bool,
+    /// Đường dẫn xoá riêng, dùng `{id}`. Ví dụ `/warehouses/{id}/soft-delete`.
+    pub delete_path: &'static str,
+    /// Nhãn nút tạo mới.
+    pub create_label: &'static str,
+}
+
+impl CrudConfig {
+    pub const fn new(fields: &'static [FormField]) -> Self {
+        Self {
+            fields,
+            create: true,
+            update: true,
+            delete: true,
+            delete_path: "",
+            create_label: "Thêm mới",
+        }
+    }
+
+    pub const fn read_only(fields: &'static [FormField]) -> Self {
+        Self {
+            fields,
+            create: false,
+            update: false,
+            delete: false,
+            delete_path: "",
+            create_label: "",
+        }
+    }
+
+    pub const fn create_only(fields: &'static [FormField], label: &'static str) -> Self {
+        Self {
+            fields,
+            create: true,
+            update: false,
+            delete: false,
+            delete_path: "",
+            create_label: label,
+        }
+    }
+
+    pub const fn create_delete(fields: &'static [FormField], label: &'static str) -> Self {
+        Self {
+            fields,
+            create: true,
+            update: false,
+            delete: true,
+            delete_path: "",
+            create_label: label,
+        }
+    }
+}
+
+fn form_default(field: FormField) -> Value {
+    match field.kind {
+        FieldKind::Bool => Value::Bool(false),
+        FieldKind::Select(options) => Value::String(
+            options.first().map(|(value, _)| *value).unwrap_or_default().to_string(),
+        ),
+        _ => Value::String(String::new()),
+    }
+}
+
+fn form_text(form: &Map<String, Value>, key: &str) -> String {
+    match form.get(key) {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => value.to_string(),
+        Some(Value::Bool(value)) => value.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -224,6 +378,7 @@ pub fn ResourcePage(
     #[prop(optional)] status_options: Vec<String>,
     #[prop(optional, into, default = String::new())] empty_title: String,
     #[prop(optional, into, default = String::new())] empty_description: String,
+    #[prop(optional)] crud: Option<CrudConfig>,
     #[prop(default = 20)] per_page: usize,
 ) -> impl IntoView {
     let (rows, set_rows) = signal(Vec::<Value>::new());
@@ -232,8 +387,17 @@ pub fn ResourcePage(
     let (status_filter, set_status_filter) = signal(String::new());
     let (query, set_query) = signal(String::new());
     let (page, set_page) = signal(1usize);
+    let (form_open, set_form_open) = signal(false);
+    let (editing, set_editing) = signal(None::<Value>);
+    let (form, set_form) = signal(Map::<String, Value>::new());
+    let (saving, set_saving) = signal(false);
+    let (form_error, set_form_error) = signal(None::<String>);
+    let (notice, set_notice) = signal(None::<String>);
+    let (pending_delete, set_pending_delete) = signal(None::<Value>);
+    let (deleting, set_deleting) = signal(false);
 
     let endpoint_stored = StoredValue::new(endpoint);
+    let crud = StoredValue::new(crud);
 
     let reload = move || {
         let endpoint = endpoint_stored.get_value();
@@ -279,8 +443,9 @@ pub fn ResourcePage(
             .collect::<Vec<_>>()
     });
 
-    let col_count = columns.len();
-    let table_columns = columns
+    let has_actions = crud.get_value().is_some();
+    let col_count = columns.len() + usize::from(has_actions);
+    let mut table_columns = columns
         .iter()
         .map(|column| {
             if column.class.contains("lg") {
@@ -292,6 +457,9 @@ pub fn ResourcePage(
             }
         })
         .collect::<Vec<_>>();
+    if has_actions {
+        table_columns.push(ui::Column::always("Thao tác"));
+    }
     let columns = StoredValue::new(columns);
     let status_key = StoredValue::new(status_key);
     let status_options = StoredValue::new(status_options);
@@ -304,6 +472,150 @@ pub fn ResourcePage(
     let empty_description = StoredValue::new(empty_description);
 
     let retry = Callback::new(move |_| reload());
+
+    let open_create = move |_| {
+        let Some(config) = crud.get_value() else {
+            return;
+        };
+        let mut initial = Map::new();
+        for field in config.fields {
+            initial.insert(field.key.to_string(), form_default(*field));
+        }
+        set_editing.set(None);
+        set_form.set(initial);
+        set_form_error.set(None);
+        set_notice.set(None);
+        set_form_open.set(true);
+    };
+
+    let open_edit = Callback::new(move |row: Value| {
+        let Some(config) = crud.get_value() else {
+            return;
+        };
+        let mut initial = Map::new();
+        for field in config.fields {
+            let value = row.get(field.key).cloned().unwrap_or_else(|| form_default(*field));
+            initial.insert(field.key.to_string(), value);
+        }
+        set_editing.set(Some(row));
+        set_form.set(initial);
+        set_form_error.set(None);
+        set_notice.set(None);
+        set_form_open.set(true);
+    });
+
+    let submit = Callback::new(move |_: ()| {
+        if saving.get_untracked() {
+            return;
+        }
+        let Some(config) = crud.get_value() else {
+            return;
+        };
+        let current = form.get_untracked();
+        let mut body = Map::new();
+
+        for field in config.fields {
+            let key = field.key;
+            let raw = regex_text(&current, key);
+            if field.required && raw.trim().is_empty() {
+                set_form_error.set(Some(format!("Vui lòng nhập {}.", field.label)));
+                return;
+            }
+            if matches!(field.kind, FieldKind::Password) && raw.trim().is_empty() {
+                // Mật khẩu chỉ gửi khi người dùng thực sự nhập; bỏ trống là giữ nguyên.
+                continue;
+            }
+            let value = match field.kind {
+                FieldKind::Number | FieldKind::Money => {
+                    let cleaned = raw.trim().replace(['.', ','], "");
+                    match cleaned.parse::<f64>() {
+                        Ok(number) => Value::from(number),
+                        Err(_) => {
+                            set_form_error.set(Some(format!("{} phải là số.", field.label)));
+                            return;
+                        }
+                    }
+                }
+                FieldKind::Bool => {
+                    Value::Bool(current.get(key).and_then(Value::as_bool).unwrap_or(false))
+                }
+                FieldKind::List => Value::Array(
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .map(|item| Value::String(item.to_string()))
+                        .collect(),
+                ),
+                _ => Value::String(raw),
+            };
+            body.insert(key.to_string(), value);
+        }
+
+        let path = base_endpoint(&endpoint_stored.get_value());
+        let editing_row = editing.get_untracked();
+        let payload = Value::Object(body);
+        set_saving.set(true);
+        set_form_error.set(None);
+        spawn_local(async move {
+            let result = match editing_row {
+                Some(row) => match row.get("id").and_then(Value::as_str) {
+                    Some(id) => api::patch(portal, &format!("{path}/{id}"), &payload).await,
+                    None => Err(api::ApiError::BadRequest("Bản ghi thiếu id.".to_string())),
+                },
+                None => api::post(portal, &path, &payload).await,
+            };
+
+            match result {
+                Ok(_) => {
+                    set_form_open.set(false);
+                    set_notice.set(Some("Đã lưu thay đổi.".to_string()));
+                    reload();
+                }
+                Err(err) => set_form_error.set(Some(err.message())),
+            }
+            set_saving.set(false);
+        });
+    });
+
+    let ask_delete = Callback::new(move |row: Value| {
+        set_pending_delete.set(Some(row));
+        set_notice.set(None);
+    });
+
+    let confirm_delete = Callback::new(move |_: ()| {
+        if deleting.get_untracked() {
+            return;
+        }
+        let Some(config) = crud.get_value() else {
+            return;
+        };
+        let Some(row) = pending_delete.get_untracked() else {
+            return;
+        };
+        let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_string) else {
+            set_notice.set(Some("Bản ghi thiếu id, không thể xoá.".to_string()));
+            return;
+        };
+
+        let path = if config.delete_path.is_empty() {
+            format!("{}/{}", base_endpoint(&endpoint_stored.get_value()), id)
+        } else {
+            config.delete_path.replace("{id}", &id)
+        };
+
+        set_deleting.set(true);
+        spawn_local(async move {
+            match api::del(portal, &path).await {
+                Ok(_) => {
+                    set_pending_delete.set(None);
+                    set_notice.set(Some("Đã xoá bản ghi.".to_string()));
+                    reload();
+                }
+                Err(err) => set_notice.set(Some(format!("Không xoá được: {}", err.message()))),
+            }
+            set_deleting.set(false);
+        });
+    });
 
     view! {
         <section class="py-2">
@@ -353,7 +665,37 @@ pub fn ResourcePage(
                                 }
                             />
                         </label>
+
+                        {move || {
+                            let Some(config) = crud.get_value() else {
+                                return ().into_any();
+                            };
+                            if !config.create {
+                                return ().into_any();
+                            }
+                            view! {
+                                <button
+                                    type="button"
+                                    class="h-9 rounded-md bg-ink px-3 text-[12px] font-medium text-surface transition-colors hover:bg-ink/90"
+                                    on:click=move |_| open_create(())
+                                >
+                                    {config.create_label}
+                                </button>
+                            }.into_any()
+                        }}
                     </div>
+
+                    {move || notice.get().map(|message| view! {
+                        <div class="mb-3 flex items-center justify-between gap-3 border-l-2 border-accent bg-surface px-3 py-2 text-[11px] text-ink-soft">
+                            <span>{message}</span>
+                            <button
+                                type="button"
+                                class="text-ink-faint hover:text-ink"
+                                aria-label="Đóng thông báo"
+                                on:click=move |_| set_notice.set(None)
+                            >"×"</button>
+                        </div>
+                    })}
 
                     <Table columns=table_columns>
                         <TableState
@@ -366,43 +708,63 @@ pub fn ResourcePage(
                             on_retry=retry
                         >
                             {move || {
-                                // Clone trong thân closure: `page_rows` là `Fn`, nên
-                                // không được move `columns`/`status_key` ra ngoài.
                                 let columns_now = columns.get_value();
                                 let status_key_now = status_key.get_value();
+                                let config = crud.get_value();
                                 page_rows.get().into_iter().map(|row| {
-                                let cells = columns_now.iter().map(|column| {
-                                    // Phải gộp cả class responsive của cột: chỉ dùng
-                                    // class định dạng thì `<td>` vẫn hiện dù `<th>` đã ẩn.
-                                    let class =
-                                        format!("px-3 {} {}", column.class, column.cell.class());
-                                    let is_status =
-                                        !status_key_now.is_empty() && status_key_now == column.cell.key();
+                                    let cells = columns_now.iter().map(|column| {
+                                        let class =
+                                            format!("px-3 {} {}", column.class, column.cell.class());
+                                        let is_status =
+                                            !status_key_now.is_empty() && status_key_now == column.cell.key();
 
-                                    if is_status {
-                                        let value = row
-                                            .get(column.cell.key())
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_string();
-                                        let label = status_label(&value);
-                                        let tone = tone(&value);
+                                        if is_status {
+                                            let value = row
+                                                .get(column.cell.key())
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_string();
+                                            let label = status_label(&value);
+                                            let tone = tone(&value);
+                                            view! {
+                                                <td class=class>
+                                                    <StatusLabel tone=tone>{label}</StatusLabel>
+                                                </td>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <td class=class>{column.cell.value(&row)}</td>
+                                            }.into_any()
+                                        }
+                                    }).collect_view();
+
+                                    let action_cell = config.map(|config| {
+                                        let row_edit = row.clone();
+                                        let row_delete = row.clone();
                                         view! {
-                                            <td class=class>
-                                                <StatusLabel tone=tone>{label}</StatusLabel>
+                                            <td class="whitespace-nowrap px-3 text-right">
+                                                {config.update.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="mr-2 text-[11px] font-medium text-accent underline decoration-accent/30 underline-offset-2 hover:decoration-accent"
+                                                        on:click=move |_| open_edit.run(row_edit.clone())
+                                                    >"Sửa"</button>
+                                                })}
+                                                {config.delete.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="text-[11px] font-medium text-danger underline decoration-danger/30 underline-offset-2 hover:decoration-danger"
+                                                        on:click=move |_| ask_delete.run(row_delete.clone())
+                                                    >"Xoá"</button>
+                                                })}
                                             </td>
                                         }.into_any()
-                                    } else {
-                                        view! {
-                                            <td class=class>{column.cell.value(&row)}</td>
-                                        }.into_any()
-                                    }
-                                }).collect_view();
+                                    });
 
-                                view! {
-                                    <tr class="h-9 hover:bg-surface-alt/60">{cells}</tr>
-                                }
-                            }).collect_view()
+                                    view! {
+                                        <tr class="h-9 hover:bg-surface-alt/60">{cells}{action_cell}</tr>
+                                    }
+                                }).collect_view()
                             }}
                         </TableState>
                     </Table>
@@ -414,7 +776,180 @@ pub fn ResourcePage(
                     />
                 </EditorialSection>
             </div>
+
+            {move || {
+                let Some(config) = crud.get_value() else {
+                    return ().into_any();
+                };
+                // Modal form chỉ render khi mở; lúc đó `form` đã có giá trị khởi tạo
+                // nên không cần đồng bộ hai chiều từ signal vào từng ô.
+                if !form_open.get() {
+                    return ().into_any();
+                }
+                let modal_title = if editing.get().is_some() { "Sửa bản ghi" } else { "Thêm mới" };
+                let fields = config.fields.iter().map(|field| {
+                    let field = *field;
+                    let key = field.key;
+                    let id = format!("crud-{key}");
+                    let input_class = "h-9 w-full rounded-md border border-line bg-surface px-2.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent focus:ring-2 focus:ring-accent/15";
+                    match field.kind {
+                        FieldKind::Select(options) => view! {
+                            <div class="flex flex-col gap-1">
+                                <label for=id.clone() class="text-[11px] font-medium text-ink-soft">{field.label}</label>
+                                <select
+                                    id=id
+                                    class=input_class
+                                    prop:value=move || form_text(&form.get(), key)
+                                    on:change=move |event| {
+                                        let value = event_target_value(&event);
+                                        set_form.update(|map| { map.insert(key.to_string(), Value::String(value)); });
+                                    }
+                                >
+                                    {options.iter().map(|(value, label)| view! {
+                                        <option value=*value>{*label}</option>
+                                    }).collect_view()}
+                                </select>
+                            </div>
+                        }.into_any(),
+                        FieldKind::Bool => view! {
+                            <label class="flex items-center gap-2 text-[12px] text-ink">
+                                <input
+                                    type="checkbox"
+                                    class="h-4 w-4 rounded-sm border border-line text-accent focus:ring-accent/30"
+                                    prop:checked=move || form.get().get(key).and_then(Value::as_bool).unwrap_or(false)
+                                    on:change=move |event| {
+                                        let checked = event_target_checked(&event);
+                                        set_form.update(|map| { map.insert(key.to_string(), Value::Bool(checked)); });
+                                    }
+                                />
+                                {field.label}
+                            </label>
+                        }.into_any(),
+                        FieldKind::Textarea => view! {
+                            <div class="flex flex-col gap-1">
+                                <label for=id.clone() class="text-[11px] font-medium text-ink-soft">{field.label}</label>
+                                <textarea
+                                    id=id
+                                    class="h-20 w-full rounded-md border border-line bg-surface p-2.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent focus:ring-2 focus:ring-accent/15"
+                                    placeholder=field.placeholder
+                                    prop:value=move || form_text(&form.get(), key)
+                                    on:input=move |event| {
+                                        let value = event_target_value(&event);
+                                        set_form.update(|map| { map.insert(key.to_string(), Value::String(value)); });
+                                    }
+                                ></textarea>
+                            </div>
+                        }.into_any(),
+                        kind => {
+                            let type_ = match kind {
+                                FieldKind::Number | FieldKind::Money => "number",
+                                FieldKind::Date => "date",
+                                FieldKind::Password => "password",
+                                _ => "text",
+                            };
+                            view! {
+                                <div class="flex flex-col gap-1">
+                                    <label for=id.clone() class="text-[11px] font-medium text-ink-soft">{field.label}</label>
+                                    <input
+                                        id=id
+                                        type=type_
+                                        class=input_class
+                                        placeholder=field.placeholder
+                                        prop:value=move || form_text(&form.get(), key)
+                                        on:input=move |event| {
+                                            let value = event_target_value(&event);
+                                            set_form.update(|map| { map.insert(key.to_string(), Value::String(value)); });
+                                        }
+                                    />
+                                </div>
+                            }.into_any()
+                        }
+                    }
+                }).collect_view();
+
+                view! {
+                    <Modal open=true title=modal_title on_close=Callback::new(move |_| set_form_open.set(false))>
+                        <form class="flex flex-col gap-3" on:submit=move |event| {
+                            event.prevent_default();
+                            submit.run(());
+                        }>
+                            {fields}
+                            {move || form_error.get().map(|message| view! {
+                                <p role="alert" class="border-l-2 border-danger py-1 pl-3 text-[11px] text-danger">{message}</p>
+                            })}
+                            <div class="mt-2 flex items-center justify-end gap-2">
+                                <button
+                                    type="button"
+                                    class="h-9 rounded-md border border-line-strong px-3 text-[12px] font-medium text-ink hover:bg-surface-alt"
+                                    on:click=move |_| set_form_open.set(false)
+                                >"Huỷ"</button>
+                                <button
+                                    type="submit"
+                                    class="h-9 rounded-md bg-ink px-3 text-[12px] font-medium text-surface hover:bg-ink/90 disabled:opacity-50"
+                                    disabled=move || saving.get()
+                                >
+                                    {move || if saving.get() { "Đang lưu…" } else { "Lưu" }}
+                                </button>
+                            </div>
+                        </form>
+                    </Modal>
+                }.into_any()
+            }}
+
+            {move || {
+                let Some(row) = pending_delete.get() else {
+                    return ().into_any();
+                };
+                let code = row.get("trackingCode").or_else(|| row.get("name")).or_else(|| row.get("email")).and_then(Value::as_str).unwrap_or("bản ghi này").to_string();
+                view! {
+                    <Modal open=true title="Xác nhận xoá" on_close=Callback::new(move |_| set_pending_delete.set(None))>
+                        <p class="text-[12px] leading-5 text-ink-soft">
+                            "Xoá " <strong class="text-ink">{code}</strong> "? Hành động này không hoàn tác được."
+                        </p>
+                        <div class="mt-4 flex items-center justify-end gap-2">
+                            <button
+                                type="button"
+                                class="h-9 rounded-md border border-line-strong px-3 text-[12px] font-medium text-ink hover:bg-surface-alt"
+                                on:click=move |_| set_pending_delete.set(None)
+                            >"Huỷ"</button>
+                            <button
+                                type="button"
+                                class="h-9 rounded-md bg-danger px-3 text-[12px] font-medium text-surface hover:bg-danger/90 disabled:opacity-50"
+                                disabled=move || deleting.get()
+                                on:click=move |_| confirm_delete.run(())
+                            >
+                                {move || if deleting.get() { "Đang xoá…" } else { "Xoá" }}
+                            </button>
+                        </div>
+                    </Modal>
+                }.into_any()
+            }}
         </section>
+    }
+}
+
+/// Bỏ query string trước khi ghép `PATCH/DELETE {endpoint}/{id}`.
+fn base_endpoint(endpoint: &str) -> String {
+    endpoint
+        .split('?')
+        .next()
+        .unwrap_or(endpoint)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Đọc giá trị form dạng chuỗi; số/bool cũng đổi được để hiển thị lại khi sửa.
+fn regex_text(form: &Map<String, Value>, key: &str) -> String {
+    match form.get(key) {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => value.to_string(),
+        Some(Value::Bool(value)) => value.to_string(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
     }
 }
 

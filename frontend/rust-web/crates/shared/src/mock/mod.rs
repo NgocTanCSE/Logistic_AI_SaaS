@@ -234,6 +234,14 @@ pub fn query(rows: &[Value], params: &ListQuery) -> (Vec<Value>, usize) {
 
     let mut filtered: Vec<Value> = rows
         .iter()
+        // Bản ghi đã xoá mềm (`deletedAt` có giá trị) không còn trong danh sách,
+        // đúng như `WHERE deleted_at IS NULL` của backend.
+        .filter(|row| {
+            row.get("deletedAt")
+                .and_then(Value::as_str)
+                .map(str::is_empty)
+                .unwrap_or(true)
+        })
         .filter(|row| status.is_empty() || row.get("status").and_then(Value::as_str) == Some(status))
         .filter(|row| {
             if term.is_empty() {
@@ -397,6 +405,24 @@ mod tests {
         let (items, total) = query(&rows, &params);
         assert_eq!(total, 50);
         assert_eq!(items.len(), 20);
+    }
+
+    #[test]
+    fn soft_deleted_rows_disappear_from_the_list() {
+        let mut rows = vec![row("1", "ACTIVE", "A", "2026-12-01T00:00:00Z")];
+        rows.push(json!({
+            "id": "2",
+            "status": "ACTIVE",
+            "name": "B",
+            "createdAt": "2026-12-02T00:00:00Z",
+            "deletedAt": "2026-12-03T00:00:00Z",
+        }));
+
+        let params = ListQuery { page: 1, limit: 20, ..Default::default() };
+        let (items, total) = query(&rows, &params);
+        assert_eq!(total, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "1");
     }
 
     #[test]

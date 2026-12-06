@@ -4,7 +4,8 @@ use leptos::prelude::*;
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
 
-use crate::pages::generic::{PackInfo, PackLogs, PackQueue};
+use crate::pages::generic::{PackInfo, PackLogs};
+use crate::pages::station::PackStation;
 
 #[cfg(test)]
 pub fn route_table() -> Vec<&'static str> {
@@ -25,7 +26,7 @@ pub fn AppRouter() -> impl IntoView {
             <Routes fallback=|| view! { <NotFound /> }>
                 <Route path=path!("/login") view=LoginPage />
                 <Route path=path!("/") view=|| view! { <Shell><PackInfo /></Shell> } />
-                <Route path=path!("/pack") view=|| view! { <Shell><PackQueue /></Shell> } />
+                <Route path=path!("/pack") view=|| view! { <Shell><PackStation /></Shell> } />
                 <Route path=path!("/pack/logs") view=|| view! { <Shell><PackLogs /></Shell> } />
                 <Route path=path!("/forgot-password") view=|| view! {
                     <shell::ForgotPassword

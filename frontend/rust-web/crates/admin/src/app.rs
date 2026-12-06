@@ -62,7 +62,7 @@ pub fn AppRouter() -> impl IntoView {
                     />
                 } />
                 <Route path=path!("/admin/dashboard") view=|| view! { <Shell><GenericPage path="/admin/dashboard"/></Shell> } />
-                <Route path=path!("/admin/tenants") view=|| view! { <Shell><GenericPage path="/admin/tenants"/></Shell> } />
+                <Route path=path!("/admin/tenants") view=|| view! { <Shell><crate::pages::tenants::Tenants /></Shell> } />
                 <Route path=path!("/admin/tenants/:id") view=|| view! { <Shell><crate::pages::details::TenantDetail /></Shell> } />
                 <Route path=path!("/admin/billing") view=|| view! { <Shell><GenericPage path="/admin/billing"/></Shell> } />
                 <Route path=path!("/admin/audit-logs") view=|| view! { <Shell><GenericPage path="/admin/audit-logs"/></Shell> } />

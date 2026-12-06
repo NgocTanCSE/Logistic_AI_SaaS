@@ -100,20 +100,20 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/inventory/cycle-count") view=|| view! { <Chrome><GenericPage path="/inventory/cycle-count"/></Chrome> } />
                 <Route path=path!("/inventory/adjustments") view=|| view! { <Chrome><GenericPage path="/inventory/adjustments"/></Chrome> } />
 
-                <Route path=path!("/warehouses") view=|| view! { <Chrome><GenericPage path="/warehouses"/></Chrome> } />
+                <Route path=path!("/warehouses") view=|| view! { <Chrome><crate::pages::wms_master::Warehouses /></Chrome> } />
                 <Route path=path!("/warehouses/:id") view=|| view! { <Chrome><crate::pages::details::WarehouseDetail /></Chrome> } />
 
-                <Route path=path!("/wms") view=|| view! { <Chrome><GenericPage path="/wms"/></Chrome> } />
+                <Route path=path!("/wms") view=|| view! { <Chrome><crate::pages::wms_master::Products /></Chrome> } />
                 <Route path=path!("/wms/waves") view=|| view! { <Chrome><GenericPage path="/wms/waves"/></Chrome> } />
                 <Route path=path!("/wms/tasks") view=|| view! { <Chrome><GenericPage path="/wms/tasks"/></Chrome> } />
                 <Route path=path!("/wms/packing") view=|| view! { <Chrome><GenericPage path="/wms/packing"/></Chrome> } />
-                <Route path=path!("/wms/products") view=|| view! { <Chrome><GenericPage path="/wms/products"/></Chrome> } />
+                <Route path=path!("/wms/products") view=|| view! { <Chrome><crate::pages::wms_master::Products /></Chrome> } />
                 <Route path=path!("/wms/equipment") view=|| view! { <Chrome><GenericPage path="/wms/equipment"/></Chrome> } />
 
                 <Route path=path!("/logistics/control-tower") view=|| view! { <Chrome><GenericPage path="/logistics/control-tower"/></Chrome> } />
                 <Route path=path!("/logistics/optimize") view=|| view! { <Chrome><GenericPage path="/logistics/optimize"/></Chrome> } />
                 <Route path=path!("/logistics/dispatch") view=|| view! { <Chrome><GenericPage path="/logistics/dispatch"/></Chrome> } />
-                <Route path=path!("/logistics/vehicles") view=|| view! { <Chrome><GenericPage path="/logistics/vehicles"/></Chrome> } />
+                <Route path=path!("/logistics/vehicles") view=|| view! { <Chrome><crate::pages::fleet::Vehicles /></Chrome> } />
                 <Route path=path!("/logistics/vehicles/:id/fuel") view=|| view! { <Chrome><crate::pages::details::VehicleFuel /></Chrome> } />
                 <Route path=path!("/logistics/vehicles/:id/maintenance") view=|| view! { <Chrome><crate::pages::details::VehicleMaintenance /></Chrome> } />
                 <Route path=path!("/logistics/geofences") view=|| view! { <Chrome><GenericPage path="/logistics/geofences"/></Chrome> } />
@@ -123,7 +123,7 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/logistics/reports") view=|| view! { <Chrome><GenericPage path="/logistics/reports"/></Chrome> } />
                 <Route path=path!("/logistics/trips/:id/pod") view=|| view! { <Chrome><crate::pages::details::TripPod /></Chrome> } />
 
-                <Route path=path!("/drivers") view=|| view! { <Chrome><GenericPage path="/drivers"/></Chrome> } />
+                <Route path=path!("/drivers") view=|| view! { <Chrome><crate::pages::fleet::Drivers /></Chrome> } />
                 <Route path=path!("/drivers/:id/ranking") view=|| view! { <Chrome><crate::pages::details::DriverRanking /></Chrome> } />
                 <Route path=path!("/drivers/:id/trip-log") view=|| view! { <Chrome><crate::pages::details::DriverTripLog /></Chrome> } />
                 <Route path=path!("/drivers/my-trips") view=|| view! { <Chrome><GenericPage path="/logistics/control-tower"/></Chrome> } />
@@ -132,14 +132,14 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/finance/reports") view=|| view! { <Chrome><GenericPage path="/finance/reports"/></Chrome> } />
 
                 <Route path=path!("/admin/billing") view=|| view! { <Chrome><GenericPage path="/admin/billing"/></Chrome> } />
-                <Route path=path!("/admin/clients") view=|| view! { <Chrome><GenericPage path="/admin/clients"/></Chrome> } />
+                <Route path=path!("/admin/clients") view=|| view! { <Chrome><crate::pages::tenant_admin::Clients /></Chrome> } />
                 <Route path=path!("/admin/ai-insights") view=|| view! { <Chrome><GenericPage path="/admin/ai-insights"/></Chrome> } />
-                <Route path=path!("/admin/api-keys") view=|| view! { <Chrome><GenericPage path="/admin/api-keys"/></Chrome> } />
+                <Route path=path!("/admin/api-keys") view=|| view! { <Chrome><crate::pages::tenant_admin::ApiKeys /></Chrome> } />
                 <Route path=path!("/admin/audit-logs") view=|| view! { <Chrome><GenericPage path="/admin/audit-logs"/></Chrome> } />
 
-                <Route path=path!("/users") view=|| view! { <Chrome><GenericPage path="/users"/></Chrome> } />
-                <Route path=path!("/roles") view=|| view! { <Chrome><GenericPage path="/roles"/></Chrome> } />
-                <Route path=path!("/branches") view=|| view! { <Chrome><GenericPage path="/branches"/></Chrome> } />
+                <Route path=path!("/users") view=|| view! { <Chrome><crate::pages::iam::Users /></Chrome> } />
+                <Route path=path!("/roles") view=|| view! { <Chrome><crate::pages::iam::Roles /></Chrome> } />
+                <Route path=path!("/branches") view=|| view! { <Chrome><crate::pages::iam::Branches /></Chrome> } />
                 <Route path=path!("/settings") view=|| view! { <Chrome><GenericPage path="/settings"/></Chrome> } />
                 <Route path=path!("/profile") view=|| view! { <Chrome><GenericPage path="/profile"/></Chrome> } />
                 <Route path=path!("/notifications") view=|| view! { <Chrome><GenericPage path="/notifications"/></Chrome> } />
@@ -264,6 +264,16 @@ mod tests {
             "/logistics/trips/:id/pod",
             "/logistics/vehicles/:id/fuel",
             "/logistics/vehicles/:id/maintenance",
+            "/users",
+            "/roles",
+            "/branches",
+            "/warehouses",
+            "/wms",
+            "/wms/products",
+            "/drivers",
+            "/logistics/vehicles",
+            "/admin/clients",
+            "/admin/api-keys",
         ];
         for path in route_table() {
             if dedicated.contains(&path) {

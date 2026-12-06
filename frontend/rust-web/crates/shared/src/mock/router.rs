@@ -58,6 +58,7 @@ fn collection_for(route: &str) -> Option<&'static str> {
         "waves" => "waves",
         "geofences" => "geofences",
         "clients" => "clients",
+        "api-keys" => "api_keys",
         "client" => {
             let rest = route.strip_prefix("client/").unwrap_or_default();
             match rest.split('/').next().unwrap_or_default() {
@@ -208,6 +209,25 @@ pub fn dispatch(
             store.insert(name, row.clone());
             Ok(row)
         }
+        // Xoá mềm của backend là PATCH `.../soft-delete`, không phải DELETE.
+        "PATCH" | "PUT" if route.ends_with("/soft-delete") => {
+            let Some(id) = id else {
+                return Err(crate::api::ApiError::BadRequest(
+                    "Thiếu id trên đường dẫn.".to_string(),
+                ));
+            };
+            let field = if matches!(name, "products" | "warehouses" | "branches") {
+                "deletedAt"
+            } else {
+                "status"
+            };
+            match store.soft_remove(name, id, field) {
+                Some(row) => Ok(row),
+                None => Err(crate::api::ApiError::NotFound(format!(
+                    "Không tìm thấy {name} {id}."
+                ))),
+            }
+        }
         "PATCH" | "PUT" => {
             let Some(id) = id else {
                 return Err(crate::api::ApiError::BadRequest(
@@ -327,6 +347,19 @@ fn special_route(
             Some(Ok(collection(store, "equipment_logs", empty)))
         }
         ("GET", "/api-keys") => Some(Ok(collection(store, "api_keys", empty))),
+        ("POST", "/api-keys") => Some(Ok(create_api_key(store, body))),
+        ("POST", "/client/webhooks") => Some(Ok(create_webhook(store, body))),
+        // Xoá webhook khách: đánh dấu ngừng hoạt động và ẩn khỏi danh sách.
+        ("DELETE", route) if route.starts_with("/client/webhooks/") => {
+            let id = route.trim_start_matches("/client/webhooks/");
+            match store.soft_remove("client_webhooks", id, "status") {
+                Some(row) => Some(Ok(row)),
+                None => Some(Err(crate::api::ApiError::NotFound(format!(
+                    "Không tìm thấy webhook {id}."
+                )))),
+            }
+        }
+        ("POST", "/admin/tenants") => Some(Ok(create_tenant(store, body))),
         ("GET", "/logistics/dispatch/unassigned-orders") => {
             let rows = store
                 .collection("orders")
@@ -722,6 +755,85 @@ fn events_for(status: &str) -> Vec<Value> {
     }
     rows.reverse();
     rows
+}
+
+fn create_api_key(store: &mut Store, body: Option<&Value>) -> Value {
+    let number = store.collection("api_keys").len() + 1;
+    let name = body
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("Khoá mới");
+    let scopes = body
+        .and_then(|value| value.get("scopes"))
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let row = json!({
+        "id": format!("api-key-{number}"),
+        "name": name,
+        "prefix": format!("slg_live_{:04}", 1300 + number),
+        // Khoá đầy đủ chỉ trả **một lần** lúc tạo, giống backend.
+        "secret": format!("sk_live_{:032x}", number),
+        "scopes": scopes,
+        "isActive": true,
+        "createdAt": crate::mock::now_iso(),
+        "revokedAt": String::new(),
+    });
+    store.insert("api_keys", row.clone());
+    row
+}
+
+fn create_webhook(store: &mut Store, body: Option<&Value>) -> Value {
+    let number = store.collection("client_webhooks").len() + 1;
+    let url = body
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let events = body
+        .and_then(|value| value.get("events"))
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let row = json!({
+        "id": format!("webhook-{number}"),
+        "url": url,
+        "events": events,
+        "secret": format!("whsec_{:032x}", number),
+        "isActive": true,
+        "createdAt": crate::mock::now_iso(),
+        "updatedAt": crate::mock::now_iso(),
+    });
+    store.insert("client_webhooks", row.clone());
+    row
+}
+
+fn create_tenant(store: &mut Store, body: Option<&Value>) -> Value {
+    let number = store.collection("tenants").len() + 1;
+    let name = body
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("Tenant mới");
+    let slug = body
+        .and_then(|value| value.get("slug"))
+        .and_then(Value::as_str)
+        .unwrap_or("tenant_moi");
+    let max_users = body
+        .and_then(|value| value.get("maxUsers"))
+        .and_then(Value::as_f64)
+        .unwrap_or(10.0);
+    let row = json!({
+        "id": format!("tenant-{number}"),
+        "name": name,
+        "slug": slug,
+        "dbSchemaName": slug,
+        "planName": "Gói Cơ bản",
+        "maxUsers": max_users,
+        "maxWarehouses": 3,
+        "maxVehicles": 10,
+        "status": "PENDING",
+        "createdAt": crate::mock::now_iso(),
+        "updatedAt": crate::mock::now_iso(),
+    });
+    store.insert("tenants", row.clone());
+    row
 }
 
 fn driver_ranking(store: &Store) -> Value {

@@ -14,5 +14,6 @@ pub use nav::{
     active_group, is_active, NavGroup, NavItem, ADMIN_NAV, CUSTOMER_NAV, PACK_NAV, TENANT_NAV,
 };
 pub use resource::{
-    status_label, Cell, ColumnDef, DetailField, DetailKind, DetailPage, ResourcePage,
+    status_label, Cell, ColumnDef, CrudConfig, DetailField, DetailKind, DetailPage, FieldKind,
+    FormField, ResourcePage,
 };
