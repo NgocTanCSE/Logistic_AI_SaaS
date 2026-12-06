@@ -61,6 +61,7 @@ pub fn populate(collections: &mut BTreeMap<String, Vec<Value>>) {
     put("ai_feedbacks", list(seed_ai_feedbacks()));
     put("client_webhooks", list(seed_client_webhooks()));
     put("return_reasons", list(seed_return_reasons()));
+    put("plans", list(seed_plans()));
     put("settings", Value::Array(Vec::new()));
 }
 
@@ -876,6 +877,43 @@ fn seed_clients() -> Vec<Value> {
                 "updatedAt": day(index % 5),
             })
         })
+        .collect()
+}
+
+fn seed_plans() -> Vec<Value> {
+    let rows = [
+        ("Gói Cơ bản", "BASIC", 1_900_000.0, 10, 3, 10, 2),
+        ("Gói Vận hành", "OPS", 4_900_000.0, 25, 5, 20, 1),
+        (
+            "Gói Doanh nghiệp",
+            "ENTERPRISE",
+            9_900_000.0,
+            100,
+            20,
+            80,
+            0,
+        ),
+    ];
+    rows.iter()
+        .enumerate()
+        .map(
+            |(index, (name, code, price, users, warehouses, vehicles, tenants))| {
+                json!({
+                    "id": format!("plan-{}", index + 1),
+                    "name": name,
+                    "code": code,
+                    "priceMonthly": price,
+                    "maxUsers": users,
+                    "maxWarehouses": warehouses,
+                    "maxVehicles": vehicles,
+                    "featuresJson": "{}",
+                    "isActive": index != 2,
+                    "tenantCount": tenants,
+                    "createdAt": day(index),
+                    "updatedAt": day(index),
+                })
+            },
+        )
         .collect()
 }
 

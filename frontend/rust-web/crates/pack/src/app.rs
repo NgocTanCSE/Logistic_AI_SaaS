@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
 
-use crate::pages::generic::{PackInfo, PackLogs};
+use crate::pages::generic::PackLogs;
 use crate::pages::station::PackStation;
 
 #[cfg(test)]
@@ -25,7 +25,7 @@ pub fn AppRouter() -> impl IntoView {
         <Router>
             <Routes fallback=|| view! { <NotFound /> }>
                 <Route path=path!("/login") view=LoginPage />
-                <Route path=path!("/") view=|| view! { <Shell><PackInfo /></Shell> } />
+                <Route path=path!("/") view=RedirectPack />
                 <Route path=path!("/pack") view=|| view! { <Shell><PackStation /></Shell> } />
                 <Route path=path!("/pack/logs") view=|| view! { <Shell><PackLogs /></Shell> } />
                 <Route path=path!("/forgot-password") view=|| view! {
@@ -55,6 +55,13 @@ pub fn AppRouter() -> impl IntoView {
 #[component]
 fn Shell(children: Children) -> impl IntoView {
     view! { <shell::AppShellFor nav=shell::PACK_NAV subtitle="Pack Station">{children()}</shell::AppShellFor> }
+}
+
+/// `/` của pack station chỉ chuyển về trạm; không có nội dung riêng.
+#[component]
+fn RedirectPack() -> impl IntoView {
+    leptos_router::hooks::use_navigate()("/pack", Default::default());
+    view! { <Shell><p class="py-2 text-[12px] text-ink-soft">"Đang mở trạm đóng gói…"</p></Shell> }
 }
 
 #[component]

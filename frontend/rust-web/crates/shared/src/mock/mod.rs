@@ -516,6 +516,7 @@ mod tests {
             "waves",
             "geofences",
             "clients",
+            "plans",
         ] {
             assert!(
                 !store.collection(name).is_empty(),

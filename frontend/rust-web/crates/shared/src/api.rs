@@ -251,6 +251,23 @@ pub async fn post_file(
     content_type: &str,
     bytes: &[u8],
 ) -> Result<Value, ApiError> {
+    post_file_with_slug(portal, path, field, file_name, content_type, bytes, None).await
+}
+
+/// Như `post_file` nhưng gửi kèm `x-tenant-slug` tường minh.
+///
+/// Super admin không có tenant trong token; tải đơn lên tenant cụ thể phải nói
+/// rõ tenant. Không mượn storage của portal tenant để tránh ghi đè phiên người
+/// dùng đang mở ở tab khác.
+pub async fn post_file_with_slug(
+    portal: Portal,
+    path: &str,
+    field: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+    tenant_slug: Option<&str>,
+) -> Result<Value, ApiError> {
     // Ranh giới phải không xuất hiện trong nội dung file.
     let mut boundary = "----smartlogi-upload".to_string();
     let mut counter = 0;
@@ -279,6 +296,9 @@ pub async fn post_file(
         if portal == Portal::Tenant && !session.slug.is_empty() {
             request = request.header("x-tenant-slug", &session.slug);
         }
+    }
+    if let Some(slug) = tenant_slug.filter(|slug| !slug.trim().is_empty()) {
+        request = request.header("x-tenant-slug", slug.trim());
     }
 
     let request = request

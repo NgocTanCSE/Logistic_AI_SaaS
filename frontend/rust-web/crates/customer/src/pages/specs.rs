@@ -10,10 +10,6 @@ use crate::pages::generic::Spec;
 fn list(spec: ListSpec) -> Spec {
     Spec::List(spec)
 }
-fn info(spec: InfoSpec) -> Spec {
-    Spec::Info(spec)
-}
-
 pub struct ListSpec {
     pub eyebrow: &'static str,
     pub title: &'static str,
@@ -26,21 +22,8 @@ pub struct ListSpec {
     pub empty_description: &'static str,
 }
 
-pub struct InfoSpec {
-    pub eyebrow: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub note: &'static str,
-}
-
 pub fn spec_for(path: &str) -> Option<Spec> {
     Some(match path {
-        "/client/dashboard" | "/client" => info(InfoSpec {
-            eyebrow: "KHÁCH HÀNG",
-            title: "Tổng quan",
-            description: "Tình hình đơn hàng của doanh nghiệp.",
-            note: "Dùng mục Đơn hàng và Hoá đơn để xem chi tiết. Dashboard tổng hợp theo khách chưa có route riêng trong hợp đồng /api/v1.",
-        }),
         "/client/orders" => list(ListSpec {
             eyebrow: "KHÁCH HÀNG · ĐƠN HÀNG",
             title: "Đơn hàng",
@@ -62,12 +45,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             ],
             empty_title: "Chưa có đơn",
             empty_description: "Tạo đơn hoặc tải file CSV lên để bắt đầu.",
-        }),
-        "/client/orders/upload" => info(InfoSpec {
-            eyebrow: "KHÁCH HÀNG · ĐƠN HÀNG",
-            title: "Tải đơn lên",
-            description: "Nhập nhiều đơn từ file CSV.",
-            note: "Hợp đồng có POST /client/orders/bulk-upload. Bản Leptos chưa có form tải file; dùng API trực tiếp với CSV gồm recipientName, recipientPhone, recipientAddress, clientOrderRef, codAmount, shippingFee.",
         }),
         "/client/inventory" => list(ListSpec {
             eyebrow: "KHÁCH HÀNG · TỒN KHO",
@@ -138,18 +115,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             status_options: Vec::new(),
             empty_title: "Chưa có webhook",
             empty_description: "Đăng ký URL để nhận sự kiện đơn hàng.",
-        }),
-        "/client/profile" => info(InfoSpec {
-            eyebrow: "KHÁCH HÀNG",
-            title: "Hồ sơ",
-            description: "Tài khoản khách hàng đang đăng nhập.",
-            note: "Hồ sơ khách đọc từ token và bảng client_users. Route cập nhật hồ sơ khách chưa có trong hợp đồng /api/v1.",
-        }),
-        "/track" => info(InfoSpec {
-            eyebrow: "TRA CỨU",
-            title: "Tra cứu vận đơn",
-            description: "Nhập mã vận đơn để xem hành trình.",
-            note: "Dùng /track/{mã} hoặc API công khai GET /public/track/{mã}. Kết quả chỉ trả trạng thái và điểm đến đã che thông tin.",
         }),
         _ => return None,
     })

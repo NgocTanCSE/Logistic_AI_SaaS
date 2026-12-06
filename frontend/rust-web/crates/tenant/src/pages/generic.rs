@@ -10,7 +10,7 @@ use shared::auth::Portal;
 use shared::format::{format_currency, format_date, format_datetime, format_number};
 use ui::{EditorialPageHeader, EditorialSection, EmptyNote};
 
-use crate::pages::specs::{InfoSpec, ListSpec, ObjectSpec, Spec};
+use crate::pages::specs::{ListSpec, ObjectSpec, Spec};
 use shell::resource::{status_label, ResourcePage};
 
 /// Lấy giá trị theo đường dẫn `a.b.c` trong JSON.
@@ -67,7 +67,6 @@ pub fn GenericPage(#[prop(into)] path: String) -> impl IntoView {
     match crate::pages::specs::spec_for(&path) {
         Some(Spec::List(spec)) => view! { <ListPage spec=spec /> }.into_any(),
         Some(Spec::Object(spec)) => view! { <ObjectPage spec=spec /> }.into_any(),
-        Some(Spec::Info(spec)) => view! { <InfoPage spec=spec /> }.into_any(),
         None => view! { <UnknownPage path=path /> }.into_any(),
     }
 }
@@ -171,22 +170,6 @@ fn ObjectPage(spec: ObjectSpec) -> impl IntoView {
                         rows().into_any()
                     }}
                 </EditorialSection>
-            </div>
-        </section>
-    }
-}
-
-#[component]
-fn InfoPage(spec: InfoSpec) -> impl IntoView {
-    view! {
-        <section class="py-2">
-            <EditorialPageHeader
-                eyebrow=spec.eyebrow
-                title=spec.title
-                description=spec.description
-            />
-            <div class="mt-6 max-w-2xl">
-                <EmptyNote>{spec.note}</EmptyNote>
             </div>
         </section>
     }

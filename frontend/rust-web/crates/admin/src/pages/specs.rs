@@ -10,10 +10,6 @@ fn list(spec: ListSpec) -> Spec {
 fn object(spec: ObjectSpec) -> Spec {
     Spec::Object(spec)
 }
-fn info(spec: InfoSpec) -> Spec {
-    Spec::Info(spec)
-}
-
 pub struct ListSpec {
     pub eyebrow: &'static str,
     pub title: &'static str,
@@ -34,27 +30,8 @@ pub struct ObjectSpec {
     pub fields: Vec<(&'static str, &'static str)>,
 }
 
-pub struct InfoSpec {
-    pub eyebrow: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub note: &'static str,
-}
-
 pub fn spec_for(path: &str) -> Option<Spec> {
     Some(match path {
-        "/" | "/login" | "/tenant" => info(InfoSpec {
-            eyebrow: "NỀN TẢNG",
-            title: "SmartLogi Admin",
-            description: "Quản trị nền tảng: tenant, gói dịch vụ và audit log.",
-            note: "Đăng nhập bằng tài khoản super admin để vào dashboard. Portal này chạy ở schema public, không thuộc tenant nào.",
-        }),
-        "/admin/forgot-password" | "/admin/reset-password" => info(InfoSpec {
-            eyebrow: "TÀI KHOẢN",
-            title: "Đặt lại mật khẩu",
-            description: "Khôi phục mật khẩu super admin.",
-            note: "Backend đã có POST /admin/auth/forgot-password và /admin/auth/reset-password nhưng chưa nối dịch vụ gửi email.",
-        }),
         "/admin/dashboard" => object(ObjectSpec {
             eyebrow: "NỀN TẢNG",
             title: "Dashboard",
@@ -159,24 +136,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             empty_title: "Chưa có chuyến",
             empty_description: "Chuyến của mọi tenant hiển thị ở đây.",
         }),
-        "/admin/pricing" => info(InfoSpec {
-            eyebrow: "NỀN TẢNG · GÓI DỊCH VỤ",
-            title: "Bảng giá",
-            description: "Các gói đang bán và giới hạn theo gói.",
-            note: "Hợp đồng /api/v1 có GET /admin/billing/plans nhưng bản Leptos chưa dựng bảng so sánh gói. Portal Next đang đọc dữ liệu mock.",
-        }),
-        "/admin/orders/new" => info(InfoSpec {
-            eyebrow: "NỀN TẢNG · ĐƠN HÀNG",
-            title: "Tạo đơn",
-            description: "Tạo đơn mới cho khách của tenant.",
-            note: "POST /orders đã có nhưng bắt buộc ít nhất một dòng hàng (items). Bản Leptos chưa dựng form chọn sản phẩm và số lượng, nên chưa mở màn hình này để tránh tạo đơn thiếu dòng hàng.",
-        }),
-        "/admin/orders/upload" => info(InfoSpec {
-            eyebrow: "NỀN TẢNG · ĐƠN HÀNG",
-            title: "Tải đơn lên",
-            description: "Nhập nhiều đơn từ file CSV.",
-            note: "POST /orders/bulk/upload nhận CSV. Bản Leptos chưa có form tải file nhị phân; Customer Portal đã có trang dán CSV tạo từng đơn qua POST /client/orders.",
-        }),
         "/admin/ai-insights" => list(ListSpec {
             eyebrow: "NỀN TẢNG · AI",
             title: "AI insights",
@@ -211,12 +170,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             status_options: Vec::new(),
             empty_title: "Chưa có mô hình",
             empty_description: "Huấn luyện và đăng ký mô hình để dùng dự đoán.",
-        }),
-        "/admin/customer-support" | "/admin/driver-assistant" => info(InfoSpec {
-            eyebrow: "NỀN TẢNG",
-            title: "Trợ lý",
-            description: "Kênh hỗ trợ khách hàng và tài xế.",
-            note: "Chưa có route hợp đồng cho hội thoại hỗ trợ; portal Next đang dùng dữ liệu mock.",
         }),
         "/admin/managerial-insights" => object(ObjectSpec {
             eyebrow: "NỀN TẢNG · BÁO CÁO",

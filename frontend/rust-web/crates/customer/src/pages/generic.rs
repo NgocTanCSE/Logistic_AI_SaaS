@@ -4,13 +4,12 @@ use leptos::prelude::*;
 
 use shared::auth::Portal;
 use shell::ResourcePage;
-use ui::{EditorialPageHeader, EditorialSection, EmptyNote};
+use ui::{EditorialSection, EmptyNote};
 
-use crate::pages::specs::{InfoSpec, ListSpec};
+use crate::pages::specs::ListSpec;
 
 pub enum Spec {
     List(ListSpec),
-    Info(InfoSpec),
 }
 
 #[component]
@@ -35,19 +34,6 @@ pub fn GenericPage(#[prop(into)] path: String) -> impl IntoView {
             }
             .into_any()
         }
-        Some(Spec::Info(spec)) => view! {
-            <section class="py-2">
-                <EditorialPageHeader
-                    eyebrow=spec.eyebrow
-                    title=spec.title
-                    description=spec.description
-                />
-                <div class="mt-6 max-w-2xl">
-                    <EmptyNote>{spec.note}</EmptyNote>
-                </div>
-            </section>
-        }
-        .into_any(),
         None => view! {
             <section class="py-2">
                 <EditorialSection title="Chưa khai báo">

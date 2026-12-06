@@ -10,12 +10,11 @@ use shared::format::{format_currency, format_number};
 use shell::ResourcePage;
 use ui::{EditorialPageHeader, EditorialSection, EmptyNote};
 
-use crate::pages::specs::{InfoSpec, ListSpec, ObjectSpec};
+use crate::pages::specs::{ListSpec, ObjectSpec};
 
 pub enum Spec {
     List(ListSpec),
     Object(ObjectSpec),
-    Info(InfoSpec),
 }
 
 fn path_value<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
@@ -124,12 +123,6 @@ pub fn GenericPage(#[prop(into)] path: String) -> impl IntoView {
                 </section>
             }.into_any()
         }
-        Some(Spec::Info(spec)) => view! {
-            <section class="py-2">
-                <EditorialPageHeader eyebrow=spec.eyebrow title=spec.title description=spec.description />
-                <div class="mt-6 max-w-2xl"><EmptyNote>{spec.note}</EmptyNote></div>
-            </section>
-        }.into_any(),
         None => view! {
             <section class="py-2"><EditorialSection title="Chưa khai báo"><EmptyNote>{path}</EmptyNote></EditorialSection></section>
         }.into_any(),

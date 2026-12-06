@@ -84,19 +84,19 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/orders") view=|| view! { <Chrome><OrdersPage /></Chrome> } />
                 <Route path=path!("/dashboard") view=|| view! { <Chrome><DashboardPage /></Chrome> } />
 
-                <Route path=path!("/") view=|| view! { <Chrome><GenericPage path="/"/></Chrome> } />
+                <Route path=path!("/") view=RedirectDashboard />
                 <Route path=path!("/forgot-password") view=TenantForgotPassword />
                 <Route path=path!("/reset-password") view=TenantResetPassword />
-                <Route path=path!("/demo") view=|| view! { <Chrome><GenericPage path="/demo"/></Chrome> } />
+                <Route path=path!("/demo") view=|| view! { <Chrome><crate::pages::demo::Demo /></Chrome> } />
 
-                <Route path=path!("/orders/forecast") view=|| view! { <Chrome><GenericPage path="/orders/forecast"/></Chrome> } />
-                <Route path=path!("/orders/rate-estimation") view=|| view! { <Chrome><GenericPage path="/orders/rate-estimation"/></Chrome> } />
+                <Route path=path!("/orders/forecast") view=|| view! { <Chrome><crate::pages::forecast::Forecast /></Chrome> } />
+                <Route path=path!("/orders/rate-estimation") view=|| view! { <Chrome><crate::pages::forecast::RateEstimation /></Chrome> } />
                 <Route path=path!("/orders/:tracking_code") view=|| view! { <Chrome><crate::pages::order_detail::OrderDetail /></Chrome> } />
 
                 <Route path=path!("/inventory") view=|| view! { <Chrome><GenericPage path="/inventory"/></Chrome> } />
                 <Route path=path!("/inventory/putaway") view=|| view! { <Chrome><GenericPage path="/inventory/putaway"/></Chrome> } />
                 <Route path=path!("/inventory/stock-alerts") view=|| view! { <Chrome><GenericPage path="/inventory/stock-alerts"/></Chrome> } />
-                <Route path=path!("/inventory/locking") view=|| view! { <Chrome><GenericPage path="/inventory/locking"/></Chrome> } />
+                <Route path=path!("/inventory/locking") view=|| view! { <Chrome><crate::pages::demo::InventoryLocking /></Chrome> } />
                 <Route path=path!("/inventory/cycle-count") view=|| view! { <Chrome><GenericPage path="/inventory/cycle-count"/></Chrome> } />
                 <Route path=path!("/inventory/adjustments") view=|| view! { <Chrome><GenericPage path="/inventory/adjustments"/></Chrome> } />
 
@@ -155,6 +155,22 @@ pub fn AppRouter() -> impl IntoView {
 #[component]
 fn Chrome(children: Children) -> impl IntoView {
     view! { <shell::AppShell>{children()}</shell::AppShell> }
+}
+
+/// `/` của portal Next chỉ `redirect('/dashboard')`; giữ nguyên hành vi.
+#[component]
+fn RedirectDashboard() -> impl IntoView {
+    leptos_router::hooks::use_navigate()("/dashboard", Default::default());
+    view! { <Chrome><Redirecting /></Chrome> }
+}
+
+#[component]
+fn Redirecting() -> impl IntoView {
+    view! {
+        <section class="py-2">
+            <p class="text-[12px] text-ink-soft">"Đang chuyển tới tổng quan…"</p>
+        </section>
+    }
 }
 
 #[component]
@@ -251,6 +267,7 @@ mod tests {
     #[test]
     fn every_route_has_a_spec_or_a_dedicated_page() {
         let dedicated = [
+            "/",
             "/login",
             "/orders",
             "/dashboard",
@@ -262,6 +279,10 @@ mod tests {
             "/drivers/:id/trip-log",
             "/drivers/my-trips",
             "/logistics/trips/:id/pod",
+            "/orders/forecast",
+            "/orders/rate-estimation",
+            "/demo",
+            "/inventory/locking",
             "/logistics/vehicles/:id/fuel",
             "/logistics/vehicles/:id/maintenance",
             "/users",

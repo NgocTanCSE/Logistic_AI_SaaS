@@ -1,6 +1,8 @@
 pub mod dashboard;
+pub mod demo;
 pub mod details;
 pub mod fleet;
+pub mod forecast;
 pub mod generic;
 pub mod iam;
 pub mod login;

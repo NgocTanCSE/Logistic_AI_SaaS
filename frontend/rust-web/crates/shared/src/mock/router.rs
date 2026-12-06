@@ -77,6 +77,7 @@ fn collection_for(route: &str) -> Option<&'static str> {
                 "ai-models" => "ai_models",
                 "ai-insights" => "ai_feedbacks",
                 "shipments" | "control-tower" => "trips",
+                "billing" => "invoices",
                 _ => return None,
             }
         }
@@ -335,6 +336,12 @@ fn special_route(
             Some(order_detail(store, code, true))
         }
         ("POST", "/client/orders") => Some(create_client_order(store, body)),
+        // Chat dùng AI Worker; mock không gọi mạng được nên trả lỗi có lý do,
+        // không trả câu trả lời mẫu.
+        ("POST", "/ai/v1/chat") => Some(Err(crate::api::ApiError::Server(
+            "Trợ lý AI chạy trên AI Worker; bật NEXT_PUBLIC_DATA_SOURCE=api và cấu hình AI_WORKER_URL."
+                .to_string(),
+        ))),
         // Mock không có file nhị phân: báo rõ thay vì trả `{ok:true}` rỗng.
         ("POST", "/client/orders/bulk-upload") => Some(Err(crate::api::ApiError::BadRequest(
             "Chế độ mock không nhận file; dán CSV vào ô bên dưới.".to_string(),
@@ -435,6 +442,7 @@ fn special_route(
         ("GET", "/admin/dashboard/stats") => Some(Ok(admin_stats(store))),
         ("GET", "/admin/dashboard/logistics") => Some(Ok(admin_logistics(store))),
         ("GET", "/admin/billing") => Some(Ok(admin_billing(store))),
+        ("GET", "/admin/billing/plans") => Some(Ok(collection(store, "plans", empty))),
         ("GET", "/admin/auth/profile") | ("GET", "/client/auth/profile") => {
             Some(Ok(profile(store, None)))
         }

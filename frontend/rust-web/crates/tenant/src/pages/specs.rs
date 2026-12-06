@@ -12,8 +12,6 @@ pub enum Spec {
     List(ListSpec),
     /// Một object (dashboard/báo cáo) render thành các dòng nhãn–giá trị.
     Object(ObjectSpec),
-    /// Trang chưa có endpoint trong hợp đồng; hiển thị lý do thay vì bảnga rỗng.
-    Info(InfoSpec),
 }
 
 pub struct ListSpec {
@@ -36,23 +34,12 @@ pub struct ObjectSpec {
     pub fields: &'static [(&'static str, &'static str)],
 }
 
-pub struct InfoSpec {
-    pub eyebrow: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub note: &'static str,
-}
-
 fn list(spec: ListSpec) -> Spec {
     Spec::List(spec)
 }
 
 fn object(spec: ObjectSpec) -> Spec {
     Spec::Object(spec)
-}
-
-fn info(spec: InfoSpec) -> Spec {
-    Spec::Info(spec)
 }
 
 const TRIP_STATUSES: &[&str] = &[
@@ -66,24 +53,6 @@ const TRIP_STATUSES: &[&str] = &[
 /// Cấu hình cho một path. `None` = chưa khai (router sẽ render `NotPorted`).
 pub fn spec_for(path: &str) -> Option<Spec> {
     Some(match path {
-        "/" | "/dashboard" => Spec::Info(InfoSpec {
-            eyebrow: "VẬN HÀNH",
-            title: "Tổng quan",
-            description: "Tình hình trong ngày và các điểm cần xử lý trước khi hết ca.",
-            note: "Dùng trang /dashboard để xem số liệu tổng hợp. Trang gốc giữ lối vào nhanh cho người mới.",
-        }),
-        "/orders/forecast" => info(InfoSpec {
-            eyebrow: "VẬN HÀNH · ĐƠN HÀNG",
-            title: "Dự báo nhu cầu",
-            description: "Nhu cầu theo sản phẩm và tháng.",
-            note: "Hợp đồng /api/v1 chưa có route dự báo nhu cầu. Bảng dự báo trong portal Next đang đọc dữ liệu mock; khi backend bổ sung route, trang này chỉ cần đổi endpoint.",
-        }),
-        "/orders/rate-estimation" => info(InfoSpec {
-            eyebrow: "VẬN HÀNH · ĐƠN HÀNG",
-            title: "Định giá vận chuyển",
-            description: "Tính phí theo tuyến, cân nặng và thể tích.",
-            note: "Schema có bảng shipping_rates nhưng hợp đồng /api/v1 chưa mở route định giá. Trang Next đang tính ở client từ bảng giá mock.",
-        }),
         "/inventory" => list(ListSpec {
             eyebrow: "KHO · TỒN KHO",
             title: "Tồn kho",
@@ -135,12 +104,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             status_options: &["LOW_STOCK", "OUT_OF_STOCK"],
             empty_title: "Không có cảnh báo",
             empty_description: "Mọi SKU đang trên định mức tồn kho.",
-        }),
-        "/inventory/locking" => info(InfoSpec {
-            eyebrow: "KHO · TỒN KHO",
-            title: "Khoá lạc quan",
-            description: "Theo dõi phiên bản ghi để tránh ghi đè.",
-            note: "Mỗi dòng tồn kho có cột `version`; điều chỉnh làm tăng version và backend từ chối cập nhật nếu bản gửi lên đã cũ. Chưa có route riêng để liệt kê lịch sử khoá.",
         }),
         "/inventory/cycle-count" => list(ListSpec {
             eyebrow: "KHO · TỒN KHO",
@@ -683,24 +646,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
                 ("codCutoffHour", "Giờ chốt COD"),
                 ("lowStockThreshold", "Ngưỡng tồn thấp"),
             ],
-        }),
-        "/forgot-password" => info(InfoSpec {
-            eyebrow: "TÀI KHOẢN",
-            title: "Quên mật khẩu",
-            description: "Gửi yêu cầu đặt lại mật khẩu.",
-            note: "Backend đã có POST /tenant/auth/forgot-password nhưng chưa nối dịch vụ gửi email, nên token đặt lại được tạo mà không gửi ra ngoài. Dùng trang này khi email đã được cấu hình.",
-        }),
-        "/reset-password" => info(InfoSpec {
-            eyebrow: "TÀI KHOẢN",
-            title: "Đặt lại mật khẩu",
-            description: "Nhập token trong email để đặt mật khẩu mới.",
-            note: "Route POST /tenant/auth/reset-password đã hoạt động; trang này sẽ có form khi dịch vụ email được nối.",
-        }),
-        "/demo" => info(InfoSpec {
-            eyebrow: "HỆ THỐNG",
-            title: "Bản demo",
-            description: "Bộ dữ liệu mẫu để thử giao diện.",
-            note: "Lớp mock wasm đã có 21 collection dữ liệu Việt Nam. Đổi chế độ bằng localStorage `smartlogi_mock_mode` (data/empty/error) và xoá `smartlogi_mock_db_*` để trả về seed.",
         }),
         _ => return None,
     })

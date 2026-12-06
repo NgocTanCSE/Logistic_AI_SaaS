@@ -68,14 +68,14 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/admin/audit-logs") view=|| view! { <Shell><GenericPage path="/admin/audit-logs"/></Shell> } />
                 <Route path=path!("/admin/orders") view=|| view! { <Shell><GenericPage path="/admin/orders"/></Shell> } />
                 <Route path=path!("/admin/orders/new") view=|| view! { <Shell><crate::pages::new_order::NewOrder /></Shell> } />
-                <Route path=path!("/admin/orders/upload") view=|| view! { <Shell><GenericPage path="/admin/orders/upload"/></Shell> } />
+                <Route path=path!("/admin/orders/upload") view=|| view! { <Shell><crate::pages::upload::UploadOrders /></Shell> } />
                 <Route path=path!("/admin/shipments") view=|| view! { <Shell><GenericPage path="/admin/shipments"/></Shell> } />
                 <Route path=path!("/admin/control-tower") view=|| view! { <Shell><GenericPage path="/admin/control-tower"/></Shell> } />
                 <Route path=path!("/admin/pricing") view=|| view! { <Shell><crate::pages::pricing::Pricing /></Shell> } />
                 <Route path=path!("/admin/ai-insights") view=|| view! { <Shell><GenericPage path="/admin/ai-insights"/></Shell> } />
                 <Route path=path!("/admin/ai-models") view=|| view! { <Shell><GenericPage path="/admin/ai-models"/></Shell> } />
-                <Route path=path!("/admin/customer-support") view=|| view! { <Shell><GenericPage path="/admin/customer-support"/></Shell> } />
-                <Route path=path!("/admin/driver-assistant") view=|| view! { <Shell><GenericPage path="/admin/driver-assistant"/></Shell> } />
+                <Route path=path!("/admin/customer-support") view=|| view! { <Shell><crate::pages::assistants::CustomerSupport /></Shell> } />
+                <Route path=path!("/admin/driver-assistant") view=|| view! { <Shell><crate::pages::assistants::DriverAssistant /></Shell> } />
                 <Route path=path!("/admin/managerial-insights") view=|| view! { <Shell><GenericPage path="/admin/managerial-insights"/></Shell> } />
                 <Route path=path!("/admin/profile") view=|| view! { <Shell><GenericPage path="/admin/profile"/></Shell> } />
 

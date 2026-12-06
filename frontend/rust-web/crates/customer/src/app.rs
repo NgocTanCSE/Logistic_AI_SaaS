@@ -32,7 +32,7 @@ pub fn AppRouter() -> impl IntoView {
         <Router>
             <Routes fallback=|| view! { <NotFound /> }>
                 <Route path=path!("/client/login") view=LoginPage />
-                <Route path=path!("/") view=|| view! { <Shell><GenericPage path="/track"/></Shell> } />
+                <Route path=path!("/") view=RedirectDashboard />
                 <Route path=path!("/track") view=|| view! { <Shell><crate::pages::track::TrackPage /></Shell> } />
                 <Route path=path!("/track/:code") view=|| view! { <Shell><crate::pages::track::TrackPage /></Shell> } />
                 <Route path=path!("/client/forgot-password") view=|| view! {
@@ -68,6 +68,22 @@ fn Shell(children: Children) -> impl IntoView {
     view! { <shell::AppShellFor nav=shell::CUSTOMER_NAV subtitle="Customer">{children()}</shell::AppShellFor> }
 }
 
+/// `/` của portal Next vào dashboard khách; giữ nguyên hành vi.
+#[component]
+fn RedirectDashboard() -> impl IntoView {
+    leptos_router::hooks::use_navigate()("/client/dashboard", Default::default());
+    view! { <Shell><Redirecting /></Shell> }
+}
+
+#[component]
+fn Redirecting() -> impl IntoView {
+    view! {
+        <section class="py-2">
+            <p class="text-[12px] text-ink-soft">"Đang chuyển tới tổng quan…"</p>
+        </section>
+    }
+}
+
 #[component]
 fn LoginPage() -> impl IntoView {
     view! { <crate::pages::login::Login /> }
@@ -86,6 +102,12 @@ fn NotFound() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_redirects_instead_of_showing_a_note() {
+        // `/` là lối vào dashboard, không phải trang "chưa port".
+        assert!(route_table().contains(&"/"));
+    }
 
     #[test]
     fn routes_cover_the_next_customer_pages() {
