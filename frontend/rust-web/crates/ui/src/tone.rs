@@ -84,7 +84,9 @@ pub fn order_status_tone(status: &str) -> StatusTone {
             StatusTone::Info
         }
         "PICKING" | "PACKED" | "PENDING_PICKUP" => StatusTone::Warning,
-        "PLANNED" | "PENDING" | "NEW" | "UNASSIGNED" => StatusTone::Neutral,
+        "PLANNED" | "SCHEDULED" | "DRAFT" | "PENDING" | "NEW" | "UNASSIGNED" => {
+            StatusTone::Neutral
+        }
         // Tài xế / phương tiện.
         "AVAILABLE" | "ACTIVE" => StatusTone::Success,
         "ON_TRIP" | "IN_USE" => StatusTone::Info,
@@ -111,6 +113,8 @@ pub fn order_status_label(status: &str) -> &'static str {
         "CANCELLED" => "Đã huỷ",
         // Trạng thái chuyến (TRP-xxxx) và điểm dừng.
         "PLANNED" => "Đã lên kế hoạch",
+        "SCHEDULED" => "Đã lên lịch",
+        "DRAFT" => "Bản nháp",
         "DISPATCHED" => "Đã điều phối",
         "IN_PROGRESS" => "Đang chạy",
         "COMPLETED" => "Đã hoàn thành",
@@ -141,6 +145,8 @@ mod tests {
     fn trip_and_driver_statuses_have_labels() {
         for status in [
             "PLANNED",
+            "SCHEDULED",
+            "DRAFT",
             "DISPATCHED",
             "IN_PROGRESS",
             "COMPLETED",

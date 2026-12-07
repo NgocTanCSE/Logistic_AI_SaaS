@@ -137,6 +137,12 @@ const NEST_FIELD_DEFECTS = {
     activeVehicles: 'Nest lọc status="ACTIVE" — giá trị không tồn tại trong vehicles',
     fleetUtilization: 'Suy từ activeVehicles sai của Nest, nên luôn 0',
   },
+  // Tài xế đã được điều phối (DISPATCHED) nhưng chưa xuất bến vẫn **đang dùng**
+  // xe; Nest chỉ tính IN_PROGRESS nên bỏ sót. So theo phần tử nên `fieldDefects`
+  // nhận diện theo tên field trong object lồng.
+  '/drivers?limit=20': {
+    vehicleAssigned: 'Nest chỉ tính chuyến IN_PROGRESS, bỏ sót DISPATCHED đã gán xe',
+  },
 };
 
 /**
@@ -145,14 +151,24 @@ const NEST_FIELD_DEFECTS = {
  */
 function dropNestFieldDefects(body, path, out) {
   const defects = NEST_FIELD_DEFECTS[path];
-  if (!defects || !body || typeof body !== 'object') return 0;
+  if (!defects) return 0;
+
   let dropped = 0;
-  for (const field of Object.keys(defects)) {
-    if (field in body) {
-      delete body[field];
-      dropped += 1;
+  const strip = (node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) strip(item);
+      return;
     }
-  }
+    if (!node || typeof node !== 'object') return;
+    for (const field of Object.keys(defects)) {
+      if (field in node) {
+        delete node[field];
+        dropped += 1;
+      }
+    }
+  };
+  strip(body);
+
   if (dropped) {
     out.fieldDefects = { ...(out.fieldDefects ?? {}), ...defects };
   }

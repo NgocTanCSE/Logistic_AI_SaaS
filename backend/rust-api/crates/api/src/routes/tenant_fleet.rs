@@ -496,6 +496,11 @@ async fn list_drivers(
 
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
+        // Nest chỉ coi chuyến `IN_PROGRESS` là "đang chạy" nên tài xế đã được
+        // điều phối nhưng chưa xuất bến hiện `vehicleAssigned: undefined`, dù
+        // xe đã gán thật. Danh sách tài xế dùng để biết ai đang dùng xe nào,
+        // nên tính cả `DISPATCHED` — đúng nghiệp vụ hơn (xem
+        // `ASSIGNED_VEHICLE_TRIP_STATUSES`).
         let vehicle: Option<String> = sqlx::query_scalar(
             "SELECT v.plate_number FROM trips t JOIN vehicles v ON v.id = t.vehicle_id \
              WHERE t.driver_id = $1 AND t.status IN ('DISPATCHED','IN_PROGRESS') \

@@ -90,12 +90,21 @@ async fn ctx(
     guard(tx).await
 }
 
+/// Trạng thái chuyến **trước khi điều phối** — mọi giá trị này đều dispatch
+/// được. Gồm cả `SCHEDULED` (seed và dữ liệu vận hành đang có 9 bản ghi) và
+/// `DRAFT` (giá trị mặc định của `schema.prisma`), nếu thiếu một giá trị thì
+/// những chuyến đó kẹt không bao giờ dispatch được dù UI cho bấm nút.
+const TRIP_DRAFT_STATUSES: &[&str] = &["PLANNED", "DRAFT", "NEW", "SCHEDULED"];
+
 fn trip_status_allowed(current: &str, next: &str) -> bool {
-    let targets: &[&str] = match current {
-        "PLANNED" | "DRAFT" | "NEW" => &["DISPATCHED", "CANCELLED"],
-        "DISPATCHED" => &["IN_PROGRESS", "CANCELLED"],
-        "IN_PROGRESS" | "STARTED" => &["COMPLETED", "CANCELLED"],
-        _ => &[],
+    let targets: &[&str] = if TRIP_DRAFT_STATUSES.contains(&current) {
+        &["DISPATCHED", "CANCELLED"]
+    } else {
+        match current {
+            "DISPATCHED" => &["IN_PROGRESS", "CANCELLED"],
+            "IN_PROGRESS" | "STARTED" => &["COMPLETED", "CANCELLED"],
+            _ => &[],
+        }
     };
     targets.contains(&next)
 }
@@ -444,7 +453,7 @@ async fn dispatch_trip(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if !matches!(trip_status.as_str(), "PLANNED" | "DRAFT" | "NEW") {
+    if !TRIP_DRAFT_STATUSES.contains(&trip_status.as_str()) {
         return Err(ApiError::BadRequest(format!(
             "Chuyến đang ở trạng thái {trip_status} không dispatch lại được."
         )));
@@ -1046,6 +1055,18 @@ mod tests {
         assert!(!trip_status_allowed("DISPATCHED", "DISPATCHED"));
         assert!(!trip_status_allowed("COMPLETED", "DISPATCHED"));
         assert!(!trip_status_allowed("CANCELLED", "DISPATCHED"));
+    }
+
+    /// Hồi quy: seed và dữ liệu vận hành có chuyến `SCHEDULED`, nhưng state
+    /// machine cũ chỉ nhận `PLANNED|DRAFT|NEW` ⇒ những chuyến đó trả 400
+    /// "không dispatch lại được" dù chưa hề điều phối. Đồng thời `DRAFT` là giá
+    /// trị mặc định của `schema.prisma` nên không được bỏ sót.
+    #[test]
+    fn scheduled_and_draft_trips_can_dispatch() {
+        assert!(TRIP_DRAFT_STATUSES.contains(&"SCHEDULED"));
+        assert!(TRIP_DRAFT_STATUSES.contains(&"DRAFT"));
+        assert!(trip_status_allowed("SCHEDULED", "DISPATCHED"));
+        assert!(trip_status_allowed("SCHEDULED", "CANCELLED"));
     }
 
     #[test]
