@@ -1,0 +1,31 @@
+[package]
+name = "smartlogi-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Driver app — Leptos CSR PWA (thay frontend/mobile/driver-app)"
+
+[dependencies]
+leptos.workspace = true
+leptos_router.workspace = true
+shared.workspace = true
+ui.workspace = true
+shell.workspace = true
+serde_json.workspace = true
+gloo-storage.workspace = true
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { workspace = true, features = [
+  "Window",
+  "Location",
+  "Navigator",
+  "Geolocation",
+  "Position",
+  "PositionError",
+  "PositionOptions",
+  "Coordinates",
+  "HtmlInputElement",
+  "File",
+  "FileList",
+] }
+console_error_panic_hook = "0.1"

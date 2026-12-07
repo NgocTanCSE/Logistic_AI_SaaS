@@ -254,6 +254,34 @@ pub async fn post_file(
     post_file_with_slug(portal, path, field, file_name, content_type, bytes, None).await
 }
 
+/// Như `post_file` nhưng gửi kèm field chữ thường (ví dụ `codCollected`,
+/// `type` cho upload POD).
+///
+/// Không nhét các field này vào query string: backend đọc chúng từ chính
+/// multipart (`UploadController.uploadPOD` của Nest cũng vậy). Đặt sai chỗ thì
+/// giá trị bị **bỏ im lặng** — COD tài xế nhập không được lưu, không báo lỗi.
+pub async fn post_file_with_fields(
+    portal: Portal,
+    path: &str,
+    field: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+    fields: &[(&str, String)],
+) -> Result<Value, ApiError> {
+    post_file_full(
+        portal,
+        path,
+        field,
+        file_name,
+        content_type,
+        bytes,
+        fields,
+        None,
+    )
+    .await
+}
+
 /// Như `post_file` nhưng gửi kèm `x-tenant-slug` tường minh.
 ///
 /// Super admin không có tenant trong token; tải đơn lên tenant cụ thể phải nói
@@ -268,6 +296,30 @@ pub async fn post_file_with_slug(
     bytes: &[u8],
     tenant_slug: Option<&str>,
 ) -> Result<Value, ApiError> {
+    post_file_full(
+        portal,
+        path,
+        field,
+        file_name,
+        content_type,
+        bytes,
+        &[],
+        tenant_slug,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_file_full(
+    portal: Portal,
+    path: &str,
+    field: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+    fields: &[(&str, String)],
+    tenant_slug: Option<&str>,
+) -> Result<Value, ApiError> {
     // Ranh giới phải không xuất hiện trong nội dung file.
     let mut boundary = "----smartlogi-upload".to_string();
     let mut counter = 0;
@@ -276,12 +328,24 @@ pub async fn post_file_with_slug(
         boundary = format!("----smartlogi-upload-{counter}");
     }
 
-    let body = build_multipart(&boundary, field, file_name, content_type, bytes);
+    let body =
+        build_multipart_with_fields(&boundary, field, file_name, content_type, bytes, fields);
 
+    // Mock: chuyển cho backend mini trong trình duyệt, để luồng tải tệp (POD,
+    // nhập đơn) vẫn bấm được và phản ánh lên UI. Route nào chưa mô phỏng được
+    // (vd nhập đơn CSV) thì mock tự trả lỗi có lý do, không trả thành công giả.
     if use_mock() {
-        return Err(ApiError::BadRequest(
-            "Chế độ mock chưa nhận file tải lên.".to_string(),
-        ));
+        let mut payload = serde_json::json!({
+            "fileName": file_name,
+            "contentType": content_type,
+            "size": bytes.len(),
+        });
+        if let Some(object) = payload.as_object_mut() {
+            for (key, value) in fields {
+                object.insert((*key).to_string(), Value::String(value.clone()));
+            }
+        }
+        return send_mock(portal, "POST", path, Some(&payload)).await;
     }
 
     let url = format!("{BASE}{path}");
@@ -333,7 +397,27 @@ pub fn build_multipart(
     content_type: &str,
     bytes: &[u8],
 ) -> Vec<u8> {
-    let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 256);
+    build_multipart_with_fields(boundary, field, file_name, content_type, bytes, &[])
+}
+
+/// Như `build_multipart` nhưng có thêm các field chữ đứng trước phần tệp.
+pub fn build_multipart_with_fields(
+    boundary: &str,
+    field: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+    fields: &[(&str, String)],
+) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 256 + fields.len() * 96);
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
         format!("Content-Disposition: form-data; name=\"{field}\"; filename=\"{file_name}\"\r\n")
@@ -401,6 +485,49 @@ mod tests {
         assert!(text.contains("Content-Type: text/csv"));
         assert!(text.contains("a,b\n1,2\n"));
         assert!(text.trim_end().ends_with("------b--"));
+    }
+
+    /// `POST /mobile/uploads/pod/{id}` đọc `type`/`codCollected` từ multipart,
+    /// không từ query string. Field phải đứng **trước** phần tệp và có đúng
+    /// `Content-Disposition` không kèm `filename`, nếu không `multer`/axum coi
+    /// đó là tệp và COD bị bỏ qua.
+    #[test]
+    fn multipart_carries_text_fields_before_the_file() {
+        let fields = [
+            ("type", "IMAGE".to_string()),
+            ("codCollected", "1250000".to_string()),
+        ];
+        let bytes = build_multipart_with_fields(
+            "----b",
+            "file",
+            "pod_1.jpg",
+            "image/jpeg",
+            b"jpgbytes",
+            &fields,
+        );
+        let text = String::from_utf8(bytes).expect("utf8");
+
+        let type_at = text.find("name=\"type\"").expect("field type");
+        let cod_at = text.find("name=\"codCollected\"").expect("field cod");
+        let file_at = text.find("name=\"file\"").expect("field file");
+        assert!(
+            type_at < file_at && cod_at < file_at,
+            "field phải trước tệp"
+        );
+        assert!(
+            !text[type_at..file_at].contains("filename="),
+            "field chữ không được có filename"
+        );
+        assert!(text.contains("1250000"));
+        assert!(text.contains("jpgbytes"));
+        assert!(text.trim_end().ends_with("------b--"));
+    }
+
+    #[test]
+    fn multipart_without_fields_matches_the_simple_builder() {
+        let plain = build_multipart("----b", "file", "a.csv", "text/csv", b"x");
+        let empty = build_multipart_with_fields("----b", "file", "a.csv", "text/csv", b"x", &[]);
+        assert_eq!(plain, empty);
     }
 
     #[test]

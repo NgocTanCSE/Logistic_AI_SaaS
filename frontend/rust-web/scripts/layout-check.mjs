@@ -61,12 +61,17 @@ const dashboard = {
   sosOpen: 2, lowStock: 11,
 };
 
-const PORT = 9336;
+// Cổng DevTools phải cấu hình được: `layout-gate.mjs` chạy nhiều trang song song,
+// mỗi tiến trình mở Chrome riêng. Hardcode 9336 khiến hai Chrome tranh cổng ⇒
+// một tiến trình không kết nối được và treo vô hạn.
+const PORT = Number(process.env.CDP_PORT || 9336);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// `detached: true` để Chrome là leader của một process group riêng; nhờ vậy
+// dọn được cả cây tiến trình con ở `finally`.
 const chrome = spawn(CHROME, [
   '--headless=new', '--no-sandbox', '--disable-gpu', '--hide-scrollbars',
   `--remote-debugging-port=${PORT}`, '--window-size=1440,1000', 'about:blank',
-], { stdio: 'ignore' });
+], { stdio: 'ignore', detached: true });
 
 // Chạy trong page. Mọi kiểm tra phải dùng checkVisibility: Chromium trả rect
 // khác 0 cho con của <details> đang đóng, nếu không lọc sẽ báo chồng chéo giả.
@@ -163,8 +168,16 @@ const COLLECT = `(() => {
 
   const desktopNav = document.querySelector('nav[aria-label="Điều hướng chính"]');
   const menu = [...document.querySelectorAll('header summary')].find((s) => s.textContent.includes('Menu'));
+  // Nav dạng app di động (ứng dụng tài xế): một thanh tab cố định dưới đáy,
+  // không có nav ngang cấp 1 và không có nút "Menu". Đây là mẫu bố cục hợp lệ
+  // cho portal dùng trên điện thoại, không phải thiếu sót — kiểm riêng để không
+  // nới lỏng luật của 4 portal web.
+  const tabBar = document.querySelector('nav[data-nav="mobile-tabs"]');
   const ths = [...document.querySelectorAll('thead th')].filter(visible).map((t) => t.textContent.trim());
-  const band = document.querySelector('main .grid.grid-cols-2');
+  // MetricBand là grid 2 cot VA co border-l/border-t de ve hairline giua cac o.
+  // Chi dung .grid-cols-2 se khop nham grid the noi dung (vd luoi the SOS) roi
+  // doi hairline tren nhung o khong phai KPI - bao loi gia.
+  const band = document.querySelector('main .grid.grid-cols-2.border-t.border-l');
   const kpi = band ? [...band.children].map((c) => {
     const s = getComputedStyle(c);
     return { bottom: s.borderBottomWidth, right: s.borderRightWidth };
@@ -177,6 +190,8 @@ const COLLECT = `(() => {
     leaked,
     desktopNav: !!desktopNav && visible(desktopNav),
     mobileMenu: !!menu && visible(menu),
+    tabBar: !!tabBar && visible(tabBar),
+    tabBarItems: tabBar ? tabBar.querySelectorAll('a').length : 0,
     ths,
     kpi,
     scrollWidth: document.documentElement.scrollWidth,
@@ -282,8 +297,24 @@ try {
     if (r.tooWide.length) problems.push(`${width}px: ${r.tooWide.length} phần tử tràn`);
     if (r.leaked.length) problems.push(`${width}px: lộ source code: ${r.leaked[0]}`);
     if (r.scrollWidth > r.innerWidth) problems.push(`${width}px: scrollWidth ${r.scrollWidth} > ${r.innerWidth}`);
-    // Trang không có shell (vd /login) không bắt buộc nav.
-    if (r.hasHeader) {
+    // Phân biệt hai kiểu shell:
+    //   - portal back-office: top nav ngang, đổi sang nút Menu dưới 768px;
+    //   - portal kiểu app (tài xế): tab bar dưới đáy ở **mọi** bề rộng.
+    //
+    // Kiểm `tabBar` TRƯỚC `hasHeader`: `EditorialPageHeader` của ui-kit cũng
+    // render `<header>` (tiêu đề trang), nên chỉ nhìn `<header>` sẽ tưởng app
+    // tài xế là back-office và đòi nav ngang — báo lỗi giả.
+    if (r.tabBar) {
+      // Portal kiểu app: tab bar cố định, không có nav desktop/menu.
+      if (width < 768 && r.scrollWidth > r.innerWidth) {
+        problems.push(`${width}px: tab bar làm tràn ngang`);
+      }
+      // Tab bar phải đủ mục điều hướng, không phải thanh rỗng.
+      if (r.tabBarItems < 3) {
+        problems.push(`${width}px: tab bar chỉ có ${r.tabBarItems} mục, cần ≥ 3`);
+      }
+    } else if (r.hasHeader) {
+      // Trang không có shell (vd /login) không bắt buộc nav.
       const wantsDesktopNav = width >= 768;
       if (r.desktopNav !== wantsDesktopNav) problems.push(`${width}px: nav desktop = ${r.desktopNav}, cần ${wantsDesktopNav}`);
       if (r.mobileMenu === wantsDesktopNav) problems.push(`${width}px: nút Menu = ${r.mobileMenu}, cần ${!wantsDesktopNav}`);
@@ -312,5 +343,13 @@ try {
     console.log(`PASS ${route} (${mode})`);
   }
 } finally {
-  chrome.kill();
+  // Dọn cả cây tiến trình: `chrome.kill()` chỉ giết tiến trình cha, các tiến
+  // trình renderer/GPU/crashpad ở lại và tiếp tục ăn CPU. Khi `layout-gate`
+  // chạy hàng trăm lần, chúng tích thành hàng chục Chrome mồ côi tranh CPU —
+  // chính phép đo bố cục sau đó fail vì máy quá tải, không phải vì UI hỏng.
+  try {
+    process.kill(-chrome.pid, 'SIGKILL');
+  } catch {
+    chrome.kill('SIGKILL');
+  }
 }

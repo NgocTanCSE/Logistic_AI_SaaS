@@ -1,0 +1,8 @@
+# Pin toolchain cho workspace wasm: `trunk 0.22.2` (bản dùng trong `build.sh`
+# và trong Dockerfile) đòi rustc ≥ 1.96.1. Thiếu file này, máy nào có toolchain
+# cũ hơn sẽ build lỗi ngay ở bước `cargo install trunk`.
+[toolchain]
+channel = "1.96.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

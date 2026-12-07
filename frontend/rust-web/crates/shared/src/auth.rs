@@ -13,6 +13,10 @@ pub enum Portal {
     Customer,
     Pack,
     Admin,
+    /// App tài xế (PWA thay bản React Native `frontend/mobile/driver-app`).
+    /// Giữ key riêng để đăng nhập tài xế không đá phiên tenant/admin trên cùng
+    /// một trình duyệt.
+    Driver,
 }
 
 impl Portal {
@@ -22,6 +26,7 @@ impl Portal {
             Self::Customer => "smartlogi_customer_token",
             Self::Pack => "smartlogi_pack_token",
             Self::Admin => "smartlogi_admin_token",
+            Self::Driver => "smartlogi_driver_token",
         }
     }
 
@@ -31,6 +36,7 @@ impl Portal {
             Self::Customer => "smartlogi_customer_user",
             Self::Pack => "smartlogi_pack_user",
             Self::Admin => "smartlogi_admin_user",
+            Self::Driver => "smartlogi_driver_user",
         }
     }
 
@@ -48,6 +54,7 @@ impl Portal {
             Self::Customer => "/client/login",
             Self::Pack => "/login",
             Self::Admin => "/admin/login",
+            Self::Driver => "/login",
         }
     }
 }
@@ -128,6 +135,22 @@ mod tests {
         assert_eq!(Portal::Customer.token_key(), "smartlogi_customer_token");
         assert_eq!(Portal::Pack.token_key(), "smartlogi_pack_token");
         assert_eq!(Portal::Admin.token_key(), "smartlogi_admin_token");
+        assert_eq!(Portal::Driver.token_key(), "smartlogi_driver_token");
+    }
+
+    #[test]
+    fn driver_portal_has_its_own_session() {
+        // Tài xế đăng nhập trên cùng điện thoại dùng chung với portal khác
+        // không được ghi đè phiên: 5 key phải đôi một khác nhau.
+        let keys = [
+            Portal::Tenant.token_key(),
+            Portal::Customer.token_key(),
+            Portal::Pack.token_key(),
+            Portal::Admin.token_key(),
+            Portal::Driver.token_key(),
+        ];
+        let unique: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len());
     }
 
     #[test]
@@ -136,6 +159,7 @@ mod tests {
         assert_eq!(Portal::Customer.slug_key(), "");
         assert_eq!(Portal::Pack.slug_key(), "");
         assert_eq!(Portal::Admin.slug_key(), "");
+        assert_eq!(Portal::Driver.slug_key(), "");
     }
 
     #[test]

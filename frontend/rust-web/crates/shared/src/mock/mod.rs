@@ -300,7 +300,15 @@ pub fn page_envelope(items: Vec<Value>, total: usize, params: &ListQuery) -> Val
 // Lưu trữ
 // ---------------------------------------------------------------------------
 
+/// Kho của app tài xế dùng **chung** seed với tenant: dữ liệu chuyến, điểm dừng,
+/// chi phí, SOS là cùng một hệ thống. Dùng key riêng của driver thì tài xế đăng
+/// nhập vào sẽ thấy kho rỗng khác với portal vận hành — sai với thực tế.
 fn storage_key(portal: Portal) -> String {
+    let portal = if portal == Portal::Driver {
+        Portal::Tenant
+    } else {
+        portal
+    };
     format!("smartlogi_mock_db_{}", portal.token_key())
 }
 

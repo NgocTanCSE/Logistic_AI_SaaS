@@ -1,0 +1,12 @@
+{
+  "name": "SmartLogi · Ứng dụng tài xế",
+  "short_name": "SmartLogi Tài xế",
+  "description": "Chuyến, điểm dừng, ảnh giao hàng, COD và SOS cho tài xế.",
+  "lang": "vi",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f6f9f6",
+  "theme_color": "#f6f9f6"
+}

@@ -2,7 +2,7 @@
 # Build một portal Leptos.
 #   ./build.sh                    -> tenant
 #   ./build.sh customer           -> customer
-#   ./build.sh pack | admin
+#   ./build.sh pack | admin | driver
 #
 # Trunk phải chạy BÊN TRONG thư mục crate: nó cần một [package] thật, không
 # nhận virtual workspace. Vì vậy index.html và Trunk.toml nằm ở crates/<portal>/.
@@ -16,7 +16,7 @@ PORTAL="${1:-tenant}"
 CRATE="$ROOT/crates/$PORTAL"
 
 if [ ! -d "$CRATE" ]; then
-  echo "portal không tồn tại: $PORTAL (có: tenant, customer, pack, admin)" >&2
+  echo "portal không tồn tại: $PORTAL (có: tenant, customer, pack, admin, driver)" >&2
   exit 1
 fi
 

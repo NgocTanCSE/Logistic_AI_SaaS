@@ -43,6 +43,7 @@ pub fn populate(collections: &mut BTreeMap<String, Vec<Value>>) {
     put("equipment_logs", list(seed_equipment_logs()));
     put("api_keys", list(seed_api_keys()));
     put("trips", list(seed_trips()));
+    put("trip_stops", list(seed_trip_stops()));
     put("vehicles", list(seed_vehicles()));
     put("drivers", list(seed_drivers()));
     put("returns", list(seed_returns()));
@@ -503,13 +504,23 @@ fn seed_trips() -> Vec<Value> {
         "CANCELLED",
     ];
 
+    let routes = [
+        ("Kho Bình Tân", "Kho Thủ Đức"),
+        ("Kho Tân Bình", "Chợ Lớn, Quận 5"),
+        ("Kho Thủ Đức", "Kho Cát Lái"),
+        ("Kho Bình Chánh", "Kho Bình Tân"),
+    ];
+
     (0..8)
         .map(|index| {
+            let (origin, destination) = routes[index % routes.len()];
             json!({
                 "id": format!("trip-{}", index + 1),
                 "tripCode": format!("TRP-{:04}", 1200 + index),
                 "vehicleId": format!("vehicle-{}", (index % 4) + 1),
                 "driverId": format!("driver-{}", (index % 4) + 1),
+                "origin": origin,
+                "destination": destination,
                 "status": statuses[index % statuses.len()],
                 "totalWeightKg": 850.0 + index as f64 * 120.0,
                 "totalVolumeCbm": 4.2 + index as f64 * 0.6,
@@ -520,6 +531,34 @@ fn seed_trips() -> Vec<Value> {
                 "returnTime": if index % 5 == 3 { day(index % 5) } else { String::new() },
                 "createdAt": day(index % 5),
                 "updatedAt": day(index % 5),
+            })
+        })
+        .collect()
+}
+
+/// Điểm dừng của chuyến — app tài xế đọc theo `tripId`.
+fn seed_trip_stops() -> Vec<Value> {
+    let addresses = [
+        "12 Lê Lợi, Quận 1, TP.HCM",
+        "45 Nguyễn Huệ, Quận 1, TP.HCM",
+        "88 Cách Mạng Tháng 8, Quận 3, TP.HCM",
+        "21 Trần Hưng Đạo, Quận 5, TP.HCM",
+    ];
+
+    (1..=8)
+        .flat_map(|trip| {
+            (0..3).map(move |index| {
+                let delivered = index == 0 && trip % 3 == 0;
+                json!({
+                    "id": format!("stop-{trip}-{}", index + 1),
+                    "tripId": format!("trip-{trip}"),
+                    "deliveryId": format!("delivery-{trip}-{}", index + 1),
+                    "sequence": index + 1,
+                    "address": addresses[(trip + index) % addresses.len()],
+                    "status": if delivered { "DELIVERED" } else if index == 0 { "ARRIVED" } else { "PENDING" },
+                    "codAmountExpected": 420_000 + index * 180_000,
+                    "createdAt": day(trip % 5),
+                })
             })
         })
         .collect()
@@ -1104,6 +1143,44 @@ mod tests {
         for order in seed_orders() {
             let status = order.get("status").and_then(Value::as_str).unwrap_or("");
             assert!(allowed.contains(&status), "trạng thái lạ: {status}");
+        }
+    }
+
+    /// App tài xế hiển thị "origin → destination"; seed thiếu hai field này thì
+    /// danh sách chuyến ra mũi tên trống. Ghim bằng test.
+    #[test]
+    fn trips_carry_origin_and_destination() {
+        for trip in seed_trips() {
+            for key in ["origin", "destination"] {
+                let value = trip.get(key).and_then(Value::as_str).unwrap_or("");
+                assert!(!value.is_empty(), "trip thiếu {key}: {trip}");
+            }
+        }
+    }
+
+    /// Mỗi chuyến phải có điểm dừng: màn hình chi tiết chuyến của tài xế dựa
+    /// vào đó. Điểm dừng trỏ đúng `tripId` đang tồn tại.
+    #[test]
+    fn every_trip_has_stops_pointing_back() {
+        let trips: Vec<String> = seed_trips()
+            .iter()
+            .filter_map(|trip| trip.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let stops = seed_trip_stops();
+        for trip_id in &trips {
+            assert!(
+                stops
+                    .iter()
+                    .any(|stop| stop.get("tripId").and_then(Value::as_str) == Some(trip_id)),
+                "chuyến {trip_id} không có điểm dừng"
+            );
+        }
+        for stop in &stops {
+            let trip_id = stop.get("tripId").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                trips.iter().any(|id| id == trip_id),
+                "điểm dừng mồ côi: {trip_id}"
+            );
         }
     }
 

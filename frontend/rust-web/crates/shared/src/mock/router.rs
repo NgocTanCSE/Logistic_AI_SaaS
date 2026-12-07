@@ -346,6 +346,98 @@ fn special_route(
         ("POST", "/client/orders/bulk-upload") => Some(Err(crate::api::ApiError::BadRequest(
             "Chế độ mock không nhận file; dán CSV vào ô bên dưới.".to_string(),
         ))),
+        // --- Ứng dụng tài xế (PWA) ---
+        ("GET", "/mobile/trips") => {
+            let items = if empty {
+                Vec::new()
+            } else {
+                store.collection("trips").to_vec()
+            };
+            let (page, total) = crate::mock::query(&items, params);
+            Some(Ok(crate::mock::page_envelope(page, total, params)))
+        }
+        ("GET", route) if route.starts_with("/mobile/trips/") && route.ends_with("/stops") => {
+            let id = route
+                .trim_start_matches("/mobile/trips/")
+                .trim_end_matches("/stops");
+            let rows = if empty {
+                Vec::new()
+            } else {
+                store
+                    .collection("trip_stops")
+                    .iter()
+                    .filter(|row| row.get("tripId").and_then(Value::as_str) == Some(id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            Some(Ok(json!({ "data": rows })))
+        }
+        ("GET", "/mobile/wallet") => Some(Ok(json!({
+            "codCollected": store
+                .collection("orders")
+                .iter()
+                .filter(|row| row.get("status").and_then(Value::as_str) == Some("DELIVERED"))
+                .filter_map(|row| row.get("codAmount").and_then(Value::as_f64))
+                .sum::<f64>(),
+            "codRemitted": 0.0,
+            "codOutstanding": store
+                .collection("orders")
+                .iter()
+                .filter(|row| row.get("status").and_then(Value::as_str) == Some("DELIVERED"))
+                .filter_map(|row| row.get("codAmount").and_then(Value::as_f64))
+                .sum::<f64>(),
+            "pendingRemittances": 0,
+        }))),
+        ("POST", route) if route.starts_with("/mobile/uploads/pod/") => {
+            let delivery_id = route.trim_start_matches("/mobile/uploads/pod/");
+            if delivery_id.trim().is_empty() {
+                Some(Err(crate::api::ApiError::BadRequest(
+                    "Thiếu mã giao hàng.".to_string(),
+                )))
+            } else {
+                Some(Ok(json!({
+                    "ok": true,
+                    "url": format!("https://mock.local/pod/{delivery_id}.jpg"),
+                })))
+            }
+        }
+        ("GET", "/driver-app/profile") => Some(Ok(json!({
+            "id": "driver-1",
+            "fullName": "Nguyễn Văn Hùng",
+            "email": "hung.nguyen@demo.vn",
+            "phone": "0911223344",
+            "licenseClass": "C",
+            "licenseExpiry": "2028-06-30T00:00:00.000Z",
+            "status": "AVAILABLE",
+        }))),
+        ("POST", "/driver-app/expenses") => Some(Ok(create_driver_expense(store, body))),
+        ("POST", "/driver-app/remittance") => Some(Ok(json!({
+            "ok": true,
+            "remittanceCode": format!("COD-{:06}", store.collection("expenses").len() + 501),
+            "amount": body
+                .and_then(|value| value.get("amount"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        }))),
+        ("POST", "/driver-app/sos") => Some(Ok(create_driver_sos(store, body))),
+        ("POST", route) if route.starts_with("/mobile/gps-batch") => {
+            let points = body
+                .and_then(|value| value.get("points"))
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .unwrap_or(0);
+            Some(Ok(json!({ "ok": true, "accepted": points })))
+        }
+        ("POST", "/mobile/auth/login") => Some(Ok(login(body, "/mobile/auth/login"))),
+        ("POST", route) if route.starts_with("/mobile/auth/forgot-password") => Some(Ok(json!({
+            "ok": true,
+            "message": "Nếu email tồn tại, liên kết đặt lại mật khẩu đã được gửi.",
+        }))),
+        ("POST", route) if route.starts_with("/mobile/auth/reset-password") => Some(Ok(json!({
+            "ok": true,
+            "message": "Mật khẩu đã được đặt lại.",
+        }))),
+
         ("GET", "/orders") => Some(Ok(orders_list(store, params, empty))),
         ("GET", "/inventory/summary") => Some(Ok(inventory_summary(store, empty))),
         ("GET", "/inventory/cycle-counts") => Some(Ok(collection(store, "cycle_counts", empty))),
@@ -792,6 +884,36 @@ fn events_for(status: &str) -> Vec<Value> {
     }
     rows.reverse();
     rows
+}
+
+fn create_driver_expense(store: &mut Store, body: Option<&Value>) -> Value {
+    let number = store.collection("expenses").len() + 1;
+    let row = json!({
+        "id": format!("expense-{number}"),
+        "driverId": "driver-1",
+        "category": body.and_then(|value| value.get("category")).cloned().unwrap_or(Value::String("OTHER".to_string())),
+        "amount": body.and_then(|value| value.get("amount")).cloned().unwrap_or(json!(0)),
+        "note": body.and_then(|value| value.get("note")).cloned().unwrap_or(Value::String(String::new())),
+        "status": "PENDING",
+        "createdAt": crate::mock::now_iso(),
+    });
+    store.insert("expenses", row.clone());
+    row
+}
+
+fn create_driver_sos(store: &mut Store, body: Option<&Value>) -> Value {
+    let number = store.collection("sos").len() + 1;
+    let row = json!({
+        "id": format!("sos-{number}"),
+        "driverId": "driver-1",
+        "message": body.and_then(|value| value.get("message")).cloned().unwrap_or(Value::String(String::new())),
+        "lat": body.and_then(|value| value.get("lat")).cloned().unwrap_or(Value::Null),
+        "lng": body.and_then(|value| value.get("lng")).cloned().unwrap_or(Value::Null),
+        "status": "OPEN",
+        "createdAt": crate::mock::now_iso(),
+    });
+    store.insert("sos", row.clone());
+    row
 }
 
 fn create_pack_log(store: &mut Store, body: Option<&Value>) -> Value {

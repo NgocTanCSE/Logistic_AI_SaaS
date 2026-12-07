@@ -76,11 +76,20 @@ impl MetricTone {
 /// thêm trạng thái mới ở backend không làm UI vỡ.
 pub fn order_status_tone(status: &str) -> StatusTone {
     match status {
-        "DELIVERED" => StatusTone::Success,
+        "DELIVERED" | "COMPLETED" => StatusTone::Success,
         "FAILED" | "RETURNED" | "CANCELLED" => StatusTone::Danger,
         "RETURN_REQUESTED" => StatusTone::Warning,
-        "IN_TRANSIT" | "OUT_FOR_DELIVERY" => StatusTone::Info,
+        // Trạng thái chuyến: đang chạy là "đang trên đường" như IN_TRANSIT.
+        "IN_TRANSIT" | "OUT_FOR_DELIVERY" | "IN_PROGRESS" | "DISPATCHED" | "ARRIVED" => {
+            StatusTone::Info
+        }
         "PICKING" | "PACKED" | "PENDING_PICKUP" => StatusTone::Warning,
+        "PLANNED" | "PENDING" | "NEW" | "UNASSIGNED" => StatusTone::Neutral,
+        // Tài xế / phương tiện.
+        "AVAILABLE" | "ACTIVE" => StatusTone::Success,
+        "ON_TRIP" | "IN_USE" => StatusTone::Info,
+        "OFF_DUTY" | "MAINTENANCE" | "LOW_STOCK" => StatusTone::Warning,
+        "OFFLINE" | "INACTIVE" | "OUT_OF_STOCK" => StatusTone::Danger,
         _ => StatusTone::Neutral,
     }
 }
@@ -100,6 +109,24 @@ pub fn order_status_label(status: &str) -> &'static str {
         "RETURN_REQUESTED" => "Yêu cầu trả",
         "RETURNED" => "Đã trả hàng",
         "CANCELLED" => "Đã huỷ",
+        // Trạng thái chuyến (TRP-xxxx) và điểm dừng.
+        "PLANNED" => "Đã lên kế hoạch",
+        "DISPATCHED" => "Đã điều phối",
+        "IN_PROGRESS" => "Đang chạy",
+        "COMPLETED" => "Đã hoàn thành",
+        "PENDING" => "Chờ xử lý",
+        "ARRIVED" => "Đã tới điểm",
+        // Trạng thái tài xế / phương tiện / tồn kho.
+        "AVAILABLE" => "Sẵn sàng",
+        "ON_TRIP" => "Đang chạy chuyến",
+        "OFF_DUTY" => "Nghỉ ca",
+        "OFFLINE" => "Ngoại tuyến",
+        "ACTIVE" => "Đang hoạt động",
+        "INACTIVE" => "Ngừng hoạt động",
+        "IN_USE" => "Đang sử dụng",
+        "MAINTENANCE" => "Bảo trì",
+        "LOW_STOCK" => "Sắp hết",
+        "OUT_OF_STOCK" => "Hết hàng",
         _ => "Không xác định",
     }
 }
@@ -107,6 +134,42 @@ pub fn order_status_label(status: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trạng thái chuyến/tài xế không được rơi về "Không xác định": app tài xế
+    /// hiển thị nhãn này trực tiếp cho người dùng.
+    #[test]
+    fn trip_and_driver_statuses_have_labels() {
+        for status in [
+            "PLANNED",
+            "DISPATCHED",
+            "IN_PROGRESS",
+            "COMPLETED",
+            "PENDING",
+            "ARRIVED",
+            "AVAILABLE",
+            "ON_TRIP",
+            "OFF_DUTY",
+            "OFFLINE",
+            "ACTIVE",
+            "INACTIVE",
+            "IN_USE",
+            "MAINTENANCE",
+            "LOW_STOCK",
+            "OUT_OF_STOCK",
+        ] {
+            assert_ne!(
+                order_status_label(status),
+                "Không xác định",
+                "thiếu nhãn cho trạng thái {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn trip_status_tone_is_not_neutral_when_running() {
+        assert_eq!(order_status_tone("IN_PROGRESS"), StatusTone::Info);
+        assert_eq!(order_status_tone("COMPLETED"), StatusTone::Success);
+    }
 
     #[test]
     fn status_tone_covers_all_twelve_order_states() {

@@ -19,6 +19,7 @@ fn portal_label(portal: Portal) -> &'static str {
         Portal::Customer => "CUSTOMER PORTAL",
         Portal::Pack => "PACK STATION",
         Portal::Admin => "SUPER ADMIN",
+        Portal::Driver => "TÀI XẾ",
     }
 }
 
