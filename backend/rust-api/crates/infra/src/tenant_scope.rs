@@ -132,12 +132,15 @@ where
         return envelope(StatusCode::UNAUTHORIZED);
     };
 
-    // Request platform (super admin): token có `schema_name = "public"`, không có
-    // tenant. Nest bỏ qua transaction cho đúng trường hợp này.
-    if claims.tenant_id.is_empty()
-        || claims.schema_name.is_empty()
-        || claims.schema_name == "public"
-    {
+    // Request platform (super admin): token **không có tenant**. Nest bỏ qua
+    // transaction cho đúng trường hợp này.
+    //
+    // Không được suy từ `schema_name == "public"`: tenant demo (và bất kỳ tenant
+    // nào dùng schema `public`) có `db_schema_name = "public"` thật, nên bỏ
+    // transaction sẽ khiến handler không có `search_path`/`app.tenant_id` và mọi
+    // route trả 500. Nhận biết platform bằng `tenant_id` rỗng — đó là điều kiện
+    // `authenticate` cũng dùng (`role = SUPER_ADMIN` và `schema_name = public`).
+    if claims.tenant_id.is_empty() {
         return next.run(request).await;
     }
 
@@ -198,6 +201,25 @@ mod tests {
             .acquire_timeout(Duration::from_secs(2))
             .connect_lazy("postgresql://localhost:1/nope")
             .expect("test DSN parses")
+    }
+
+    /// Tenant dùng schema `public` (tenant demo) vẫn phải có transaction: token
+    /// có `tenant_id` nhưng `schema_name = "public"` không phải super admin.
+    /// Trước đây nhánh này bị bỏ qua nên mọi route tenant trả 500.
+    #[tokio::test]
+    async fn demo_tenant_on_public_schema_still_opens_a_transaction() {
+        let pool = unreachable_pool().await;
+
+        let mut demo = claims("public");
+        demo.tenant_id = "11111111-1111-4111-8111-111111111111".into();
+
+        // `begin()` trên pool không kết nối được ⇒ 500, nghĩa là middleware đã
+        // cố mở transaction (đúng). Nếu trả `Ok` thì nhánh platform đã chạy nhầm.
+        assert_eq!(
+            open_tenant_tx(&pool, &demo).await.err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "tenant schema public phải mở transaction, không bị coi là platform"
+        );
     }
 
     #[tokio::test]
