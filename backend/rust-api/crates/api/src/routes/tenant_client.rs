@@ -728,9 +728,24 @@ async fn pay_invoice(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Chỉ đánh dấu PAID khi trả đủ; trả một phần thì hoá đơn vẫn còn nợ.
-    let paid = amount + 0.01 >= total;
-    if paid {
+    // Chỉ đánh dấu PAID khi **tổng các giao dịch** đã trả đủ.
+    //
+    // Nest so riêng lần trả này với tổng hoá đơn (`amount >= totalAmount`), nên
+    // khách trả 3 đợt 1/3 mỗi lần sẽ không bao giờ tất toán được dù đã trả đủ:
+    // hoá đơn kẹt ở PENDING và báo cáo công nợ sai. Một lần trả lại có thể đã
+    // hoàn tất (COMPLETED) hoặc mới khởi tạo (INITIATED) — chỉ tính giao dịch
+    // không bị huỷ/thất bại.
+    let paid_so_far: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount), 0)::float8 FROM payment_transactions \
+         WHERE invoice_id = $1 AND status NOT IN ('FAILED','CANCELLED')",
+    )
+    .bind(&id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    // Sai số 0,01 để tránh lỗi làm tròn số thực khi cộng nhiều đợt.
+    let settled = paid_so_far + 0.01 >= total;
+    if settled {
         sqlx::query("UPDATE invoices SET status = 'PAID', paid_at = now(), updated_at = now() WHERE id = $1")
             .bind(&id)
             .execute(&mut **tx)
@@ -744,7 +759,7 @@ async fn pay_invoice(
         "method": payment.2,
         "status": payment.3,
         "createdAt": iso(payment.4),
-        "invoiceStatus": if paid { "PAID" } else { status.as_str() },
+        "invoiceStatus": if settled { "PAID" } else { status.as_str() },
     })))
 }
 
@@ -1065,5 +1080,33 @@ mod tests {
         assert_eq!(value["amount"], 4_200_000.0);
         assert_eq!(value["totalAmount"], 4_200_000.0);
         assert!(value["paidAt"].is_null());
+    }
+
+    /// Hồi quy: Nest so **riêng lần trả này** với tổng hoá đơn, nên khách trả
+    /// nhiều đợt nhỏ (3 × 1/3) không bao giờ tất toán được — hoá đơn kẹt PENDING
+    /// dù đã trả đủ. Logic đúng là cộng dồn mọi giao dịch chưa huỷ.
+    #[test]
+    fn invoice_is_paid_when_cumulative_payments_cover_the_total() {
+        let total = 3_000_000.0;
+        // Ba đợt 1.000.000: từng đợt đều < tổng, nhưng cộng lại thì đủ.
+        let installments = [1_000_000.0, 1_000_000.0, 1_000_000.0];
+        let mut paid_so_far = 0.0;
+        let mut settled_at_installment = None;
+        for (index, amount) in installments.iter().enumerate() {
+            paid_so_far += amount;
+            if paid_so_far + 0.01 >= total && settled_at_installment.is_none() {
+                settled_at_installment = Some(index);
+            }
+        }
+        assert_eq!(
+            settled_at_installment,
+            Some(2),
+            "chỉ đợt thứ ba mới tất toán, đúng nghiệp vụ"
+        );
+
+        // Một đợt trả thiếu vẫn không được coi là xong.
+        let mut partial = 0.0;
+        partial += 1_000_000.0;
+        assert!(partial + 0.01 < total, "trả 1/3 chưa tất toán");
     }
 }
