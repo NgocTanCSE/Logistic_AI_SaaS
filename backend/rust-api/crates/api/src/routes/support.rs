@@ -5,7 +5,6 @@
 //! (4) bind tham số thay vì nối chuỗi. Viết lại ở từng module là mầm lệch.
 
 use axum::Json;
-use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 
@@ -74,11 +73,203 @@ pub fn page(items: Vec<Value>, total: i64, query: &PageQuery) -> Json<Value> {
     Json(json!({ "data": items, "meta": query.meta(total) }))
 }
 
-pub fn iso(value: DateTime<Utc>) -> Value {
-    Value::String(value.to_rfc3339())
+/// Kiểu cột PostgreSQL đã quy về nhóm xử lý.
+///
+/// Tách khỏi phần decode để test được quyết định "cột này trả JSON kiểu gì" mà
+/// không cần database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// TIMESTAMP/TIMESTAMPTZ/DATE → chuỗi RFC 3339 (quy ước repo).
+    Timestamp,
+    Float,
+    Integer,
+    Boolean,
+    Json,
+    Text,
 }
 
-pub fn opt_iso(value: Option<DateTime<Utc>>) -> Value {
+impl ColumnKind {
+    /// Quyết định theo tên kiểu của `sqlx`.
+    pub fn of(type_name: &str) -> Self {
+        match type_name {
+            "TIMESTAMPTZ" | "TIMESTAMP" | "DATE" => Self::Timestamp,
+            "FLOAT8" | "FLOAT4" | "NUMERIC" | "MONEY" => Self::Float,
+            "INT2" | "INT4" | "INT8" => Self::Integer,
+            "BOOL" => Self::Boolean,
+            "JSON" | "JSONB" => Self::Json,
+            _ => Self::Text,
+        }
+    }
+}
+
+/// Đọc một cột bất kỳ thành JSON theo **kiểu thật của cột**.
+///
+/// Trước đây `order_json` đọc mọi cột bằng `try_get::<Option<String>>`, nên
+/// `created_at` (TIMESTAMP) hay `lat` (FLOAT8) làm hỏng cả request: dữ liệu vẫn
+/// tốt nhưng client nhận 500. Ở đây decode theo `type_info` của giá trị: mốc
+/// thời gian → chuỗi RFC 3339 (đúng quy ước repo), số → number, bool → bool,
+/// JSON → object, còn lại → chuỗi. Cột NULL trả `null`, không phải `""`.
+pub fn cell(row: &sqlx::postgres::PgRow, column: &str) -> Result<Value, ApiError> {
+    use sqlx::{Row, TypeInfo, ValueRef};
+
+    let raw = row
+        .try_get_raw(column)
+        .map_err(|error| ApiError::Internal(format!("column {column}: {error}")))?;
+    if raw.is_null() {
+        return Ok(Value::Null);
+    }
+
+    let type_name = raw.type_info().name().to_string();
+    let kind = ColumnKind::of(&type_name);
+    let decode_error =
+        |error: sqlx::Error| ApiError::Internal(format!("column {column} ({type_name}): {error}"));
+
+    let value = match kind {
+        ColumnKind::Timestamp => row
+            .try_get::<infra::DbTime, _>(column)
+            .map(iso)
+            .map_err(decode_error)?,
+        ColumnKind::Float => row
+            .try_get::<f64, _>(column)
+            .map(|value| json!(value))
+            .map_err(decode_error)?,
+        ColumnKind::Integer => row
+            .try_get::<i64, _>(column)
+            .map(|value| json!(value))
+            .map_err(decode_error)?,
+        ColumnKind::Boolean => row
+            .try_get::<bool, _>(column)
+            .map(|value| json!(value))
+            .map_err(decode_error)?,
+        ColumnKind::Json => row.try_get::<Value, _>(column).map_err(decode_error)?,
+        ColumnKind::Text => row
+            .try_get::<String, _>(column)
+            .map(Value::String)
+            .map_err(decode_error)?,
+    };
+
+    Ok(value)
+}
+
+/// `NUMERIC` khi bật feature `bigdecimal` sẽ khác; ở đây mọi câu SELECT của
+/// route đều cast `::float8` nên `ColumnKind::Float` đã đủ.
+#[allow(dead_code)]
+const _NUMERIC_NOTE: &str = "SELECT luôn cast ::float8; xem ColumnKind";
+
+/// Đổi khoá JSON snake_case sang camelCase, đệ quy (object và array).
+///
+/// Dùng cho giá trị trả bằng `to_jsonb(row)`: Nest/Prisma trả camelCase, còn
+/// Postgres trả đúng tên cột (snake_case). Đổi ở đây giữ một nguồn duy nhất cho
+/// class "trả full row", không phải liệt kê từng cột.
+pub fn camelize(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| {
+                    let mut chars = key.chars();
+                    let camel = match chars.next() {
+                        Some(first) => first.to_string() + chars.as_str(),
+                        None => String::new(),
+                    };
+                    // `batch_number` → `batchNumber`: bỏ `_` và viết hoa chữ sau.
+                    let mut output = String::with_capacity(camel.len());
+                    let mut upper = false;
+                    for ch in key.chars() {
+                        if ch == '_' {
+                            upper = true;
+                        } else if upper {
+                            output.extend(ch.to_uppercase());
+                            upper = false;
+                        } else {
+                            output.push(ch);
+                        }
+                    }
+                    (output, camelize(item))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(camelize).collect()),
+        // `to_jsonb(timestamp)` trả chuỗi không có múi giờ
+        // (`2026-11-26T21:58:37.653`). Prisma/Nest trả `...Z`. Thêm `Z` để FE
+        // và parity so cùng một dạng — chỉ khi chắc chắn là timestamp.
+        Value::String(text) if is_iso_without_zone(&text) => Value::String(normalize_iso(&text)),
+        other => other,
+    }
+}
+
+/// `product_id` → `productId`. Dùng khi cần tra khoá camelCase trong JSON do
+/// `camelize` sinh ra nhưng lại đang có tên cột snake_case của DB.
+pub fn camel_key(key: &str) -> String {
+    let mut output = String::with_capacity(key.len());
+    let mut upper = false;
+    for ch in key.chars() {
+        if ch == '_' {
+            upper = true;
+        } else if upper {
+            output.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+/// Chuẩn hoá mốc thời gian về đúng dạng `toISOString()` của JS:
+/// `YYYY-MM-DDTHH:MM:SS.sssZ` (luôn đủ 3 chữ số mili giây).
+///
+/// `to_jsonb(timestamptz/timestamp)` của Postgres bỏ các số 0 cuối
+/// (`...22.81`), còn Nest trả `...22.810Z`; để nguyên sẽ lệch chuỗi dù cùng thời
+/// điểm.
+fn normalize_iso(text: &str) -> String {
+    let (head, fraction) = match text.find('.') {
+        Some(dot) => (&text[..dot], Some(&text[dot + 1..])),
+        None => (text, None),
+    };
+    let millis = fraction
+        .map(|digits| {
+            digits
+                .chars()
+                .filter(char::is_ascii_digit)
+                .take(3)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let millis = format!("{millis:0<3}");
+    format!("{head}.{millis}Z")
+}
+
+/// `YYYY-MM-DDTHH:MM:SS(.sss)` không có `Z`/offset.
+fn is_iso_without_zone(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return false;
+    }
+    if !(bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':')
+    {
+        return false;
+    }
+    if text.ends_with('Z') {
+        return false;
+    }
+    // `+07:00` hoặc `-07:00` cũng đã có múi giờ.
+    let tail = &text[19..];
+    !(tail.starts_with('+') || (tail.len() > 1 && tail.starts_with('-') && tail[1..].contains(':')))
+}
+
+/// Mốc thời gian → chuỗi ISO 8601 (UTC, có `Z`).
+///
+/// Nhận `impl Into<DbTime>` để cả `DateTime<Utc>` (tính trong code) lẫn `DbTime`
+/// (đọc từ DB) dùng chung một hàm.
+pub fn iso(value: impl Into<infra::DbTime>) -> Value {
+    Value::String(value.into().to_iso())
+}
+
+pub fn opt_iso(value: Option<infra::DbTime>) -> Value {
     value.map_or(Value::Null, iso)
 }
 
@@ -92,6 +283,25 @@ mod tests {
         assert_eq!(meta(1, 20, 1)["totalPages"], 1);
         assert_eq!(meta(1, 20, 21)["totalPages"], 2);
         assert_eq!(meta(2, 20, 21)["page"], 2);
+    }
+
+    /// `cell` là bản sửa cho lỗi làm `/orders` trả 500 trên DB thật (cột
+    /// TIMESTAMP/FLOAT8 bị decode cứng sang TEXT). Test quyết định kiểu — phần
+    /// decode được kiểm bằng smoke test trên stack thật.
+    #[test]
+    fn column_kind_maps_postgres_types() {
+        assert_eq!(ColumnKind::of("TIMESTAMPTZ"), ColumnKind::Timestamp);
+        assert_eq!(ColumnKind::of("TIMESTAMP"), ColumnKind::Timestamp);
+        assert_eq!(ColumnKind::of("DATE"), ColumnKind::Timestamp);
+        assert_eq!(ColumnKind::of("FLOAT8"), ColumnKind::Float);
+        assert_eq!(ColumnKind::of("NUMERIC"), ColumnKind::Float);
+        assert_eq!(ColumnKind::of("INT4"), ColumnKind::Integer);
+        assert_eq!(ColumnKind::of("BOOL"), ColumnKind::Boolean);
+        assert_eq!(ColumnKind::of("JSONB"), ColumnKind::Json);
+        assert_eq!(ColumnKind::of("TEXT"), ColumnKind::Text);
+        assert_eq!(ColumnKind::of("VARCHAR"), ColumnKind::Text);
+        assert_eq!(ColumnKind::of("UUID"), ColumnKind::Text);
+        assert_eq!(ColumnKind::of("UNKNOWN"), ColumnKind::Text);
     }
 
     #[test]

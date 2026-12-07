@@ -28,6 +28,39 @@ pub struct Config {
     /// file tĩnh và fallback SPA, đúng mô hình "một binary, một cổng".
     /// Để trống ⇒ chỉ phục vụ `/api/v1`, gateway/CDN lo phần tĩnh.
     pub static_dir: Option<String>,
+    /// Kho S3 cho ảnh POD/chữ ký (LocalStack/MinIO/AWS). Thiếu access/secret
+    /// key ⇒ upload POD trả 503 kèm lý do, không âm thầm bỏ qua.
+    pub s3_endpoint: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_access_key: Option<String>,
+    pub s3_secret_key: Option<String>,
+    /// `GPS_AUTH_TOKEN` — token thiết bị GPS dùng cho `/gps/ingest` (thay
+    /// `backend/gps-ingestion-service`). Thiếu ⇒ route đó trả 503.
+    pub gps_auth_token: Option<String>,
+    /// Cổng UDP nhận điểm GPS (`UDP_PORT`, mặc định 8091). `0` để tắt.
+    pub gps_udp_port: u16,
+    /// `WEBHOOK_AUTH_TOKEN` — token dịch vụ nội bộ gọi `/inbound/webhooks/*`
+    /// (thay `backend/webhook-service`). Thiếu ⇒ nhóm route đó trả 503.
+    pub webhook_auth_token: Option<String>,
+    /// Cờ cho phép webhook đích dùng `http` thay vì `https` (chỉ môi trường nội bộ).
+    pub allow_insecure_webhooks: bool,
+    /// `AI_API_KEY` — token service nội bộ dùng cho nhóm route `/ai/v1/*`
+    /// (thay `workers/ai-worker`). Thiếu ⇒ chỉ JWT người dùng mới gọi được.
+    pub ai_api_key: Option<String>,
+}
+
+fn opt_env(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn flag_env(key: &str) -> bool {
+    env::var(key)
+        .map(|value| value.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 fn parse_or<T>(key: &str, default: T) -> Result<T>
@@ -94,6 +127,16 @@ impl Config {
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty()),
+            s3_endpoint: opt_env("S3_ENDPOINT"),
+            s3_bucket: opt_env("S3_BUCKET"),
+            s3_region: opt_env("S3_REGION"),
+            s3_access_key: opt_env("S3_ACCESS_KEY"),
+            s3_secret_key: opt_env("S3_SECRET_KEY"),
+            gps_auth_token: opt_env("GPS_AUTH_TOKEN"),
+            gps_udp_port: parse_or("UDP_PORT", 8091u16)?,
+            webhook_auth_token: opt_env("WEBHOOK_AUTH_TOKEN"),
+            allow_insecure_webhooks: flag_env("ALLOW_INSECURE_WEBHOOKS"),
+            ai_api_key: opt_env("AI_API_KEY"),
         })
     }
 

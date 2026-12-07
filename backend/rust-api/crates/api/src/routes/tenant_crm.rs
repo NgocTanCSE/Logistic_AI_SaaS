@@ -12,7 +12,6 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,11 +20,12 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{guard, iso, opt_iso, tx_of},
+    routes::support::{camelize, guard, iso, opt_iso, tx_of},
     state::AppState,
 };
 
-use infra::TenantTx;
+use chrono::Utc;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -123,34 +123,37 @@ struct ListQuery {
 
 /// `(id, code, name, type, address, status, manager_id, created_at, updated_at)`.
 #[allow(clippy::type_complexity)]
-type BranchRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    DateTime<Utc>,
-    DateTime<Utc>,
-);
+/// `(branch_json, manager_json)` — Nest `branch.findMany` **không** `select` nên
+/// trả toàn bộ cột (`lat`, `lng`, `capacityCbm`, `tenantId`, `deletedAt`…).
+/// Liệt kê tay từng cột từng làm `BranchRow` lệch số cột so với `SELECT` và
+/// panic `column index out of bounds` khi đọc — trả bằng `to_jsonb` để không
+/// bao giờ lệch nữa.
+type BranchRow = (Value, Option<Value>);
 
 fn branch_json(row: &BranchRow) -> Value {
-    json!({
-        "id": row.0,
-        "code": row.1,
-        "name": row.2,
-        "type": row.3,
-        "address": row.4,
-        "status": row.5,
-        "managerId": row.6,
-        "createdAt": iso(row.7),
-        "updatedAt": iso(row.8),
-    })
+    camelize(row.0.clone())
 }
 
-const BRANCH_SELECT: &str = "id, code, name, \"type\", address, status, manager_id, \
-     created_at, updated_at";
+const BRANCH_SELECT: &str = r#"to_jsonb(b) AS branch_json,
+     (SELECT (to_jsonb(u) - 'password_hash' - 'reset_token' - 'reset_token_expiry')
+      FROM tenant_users u WHERE u.id = b.manager_id) AS manager_json
+     FROM branches b"#;
+
+/// Đọc lại một chi nhánh kèm `manager` sau khi ghi. Không dùng `RETURNING` với
+/// `BRANCH_SELECT` được: mệnh đề đó đã có `FROM branches b`, còn `RETURNING` chỉ
+/// tham chiếu được dòng vừa ghi.
+async fn fetch_branch(
+    tx: &mut Transaction<'static, Postgres>,
+    id: &str,
+) -> Result<Option<BranchRow>, ApiError> {
+    sqlx::query_as::<_, BranchRow>(&format!(
+        "SELECT {BRANCH_SELECT} WHERE b.id = $1 AND b.deleted_at IS NULL LIMIT 1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::Database)
+}
 
 async fn list_branches(
     _state: State<AppState>,
@@ -162,7 +165,7 @@ async fn list_branches(
     let tx = tx_of(&mut guard)?;
 
     let rows: Vec<BranchRow> = sqlx::query_as(&format!(
-        "SELECT {BRANCH_SELECT} FROM branches WHERE deleted_at IS NULL ORDER BY name ASC"
+        "SELECT {BRANCH_SELECT} WHERE b.deleted_at IS NULL ORDER BY b.name ASC"
     ))
     .fetch_all(&mut **tx)
     .await?;
@@ -181,29 +184,22 @@ async fn branch_detail(
     let tx = tx_of(&mut guard)?;
 
     let row: Option<BranchRow> = sqlx::query_as(&format!(
-        "SELECT {BRANCH_SELECT} FROM branches WHERE id = $1 AND deleted_at IS NULL LIMIT 1"
+        "SELECT {BRANCH_SELECT} WHERE b.id = $1 AND b.deleted_at IS NULL LIMIT 1"
     ))
     .bind(&id)
     .fetch_optional(&mut **tx)
     .await?;
 
     let row = row.ok_or(ApiError::NotFound)?;
+
+    // Nest include `manager` (full `tenant_users`); list không include nên chỉ
+    // detail mới có khoá này.
     let mut value = branch_json(&row);
-
-    // Nest include manager; trả `null` để shape ổn định.
-    let manager = match row.6.clone() {
-        Some(manager_id) => sqlx::query_as::<_, (String, String, String)>(
-            "SELECT id, full_name, email FROM tenant_users WHERE id = $1 LIMIT 1",
-        )
-        .bind(&manager_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .map(|(id, name, email)| json!({ "id": id, "fullName": name, "email": email })),
-        None => None,
-    };
-
     if let Some(object) = value.as_object_mut() {
-        object.insert("manager".to_string(), manager.unwrap_or(Value::Null));
+        object.insert(
+            "manager".to_string(),
+            row.1.clone().map_or(Value::Null, camelize),
+        );
     }
 
     Ok(Json(value))
@@ -258,10 +254,10 @@ async fn create_branch(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let row: BranchRow = sqlx::query_as(&format!(
-        "INSERT INTO branches (code, name, \"type\", address, manager_id, status) \
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING {BRANCH_SELECT}"
-    ))
+    let (new_id,): (String,) = sqlx::query_as(
+        "INSERT INTO branches (code, name, \"type\", address, manager_id, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, gen_random_uuid(), now()) RETURNING id",
+    )
     .bind(body.code.as_deref().map(str::trim).unwrap_or_default())
     .bind(body.name.as_deref().map(str::trim).unwrap_or_default())
     .bind(
@@ -282,6 +278,7 @@ async fn create_branch(
         _ => ApiError::Database(error),
     })?;
 
+    let row = fetch_branch(tx, &new_id).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(branch_json(&row)))
 }
 
@@ -326,13 +323,13 @@ async fn update_branch(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let row: Option<BranchRow> = sqlx::query_as(&format!(
+    let row: Option<(String,)> = sqlx::query_as(
         "UPDATE branches SET code = COALESCE($2, code), name = COALESCE($3, name), \
            \"type\" = COALESCE($4, \"type\"), address = COALESCE($5, address), \
            manager_id = COALESCE($6, manager_id), status = COALESCE($7, status), \
            updated_at = now() \
-         WHERE id = $1 AND deleted_at IS NULL RETURNING {BRANCH_SELECT}"
-    ))
+         WHERE id = $1 AND deleted_at IS NULL RETURNING id",
+    )
     .bind(&id)
     .bind(code)
     .bind(name)
@@ -349,10 +346,11 @@ async fn update_branch(
         _ => ApiError::Database(error),
     })?;
 
-    match row {
-        Some(row) => Ok(Json(branch_json(&row))),
-        None => Err(ApiError::NotFound),
+    if row.is_none() {
+        return Err(ApiError::NotFound);
     }
+    let row = fetch_branch(tx, &id).await?.ok_or(ApiError::NotFound)?;
+    Ok(Json(branch_json(&row)))
 }
 
 async fn remove_branch(
@@ -367,18 +365,16 @@ async fn remove_branch(
 
     // Nest đặt status "DELETED"; schema không có trạng thái đó trong bộ
     // ACTIVE|INACTIVE nên dùng INACTIVE + deleted_at để không tạo giá trị lạ.
-    let row: Option<BranchRow> = sqlx::query_as(&format!(
+    let row = fetch_branch(tx, &id).await?.ok_or(ApiError::NotFound)?;
+    sqlx::query(
         "UPDATE branches SET status = 'INACTIVE', deleted_at = now(), updated_at = now() \
-         WHERE id = $1 AND deleted_at IS NULL RETURNING {BRANCH_SELECT}"
-    ))
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
     .bind(&id)
-    .fetch_optional(&mut **tx)
+    .execute(&mut **tx)
     .await?;
 
-    match row {
-        Some(row) => Ok(Json(branch_json(&row))),
-        None => Err(ApiError::NotFound),
-    }
+    Ok(Json(branch_json(&row)))
 }
 
 // ---------------------------------------------------------------------------
@@ -386,7 +382,15 @@ async fn remove_branch(
 // ---------------------------------------------------------------------------
 
 /// `(id, name, created_at, updated_at)`.
-type ClientRow = (String, String, DateTime<Utc>, DateTime<Utc>);
+type ClientRow = (
+    String,
+    String,
+    DbTime,
+    DbTime,
+    String,
+    String,
+    Option<DbTime>,
+);
 
 fn client_json(row: &ClientRow, users: Vec<Value>) -> Value {
     json!({
@@ -394,17 +398,35 @@ fn client_json(row: &ClientRow, users: Vec<Value>) -> Value {
         "name": row.1,
         "createdAt": iso(row.2),
         "updatedAt": iso(row.3),
+        // Nest `client.findMany` trả full row (có `status`, `tenantId`,
+        // `deletedAt`) vì không `select`.
+        "tenantId": row.4,
+        "status": row.5,
+        "deletedAt": opt_iso(row.6),
         "users": users,
     })
 }
+
+/// `(id, email, full_name, phone, status, client_id, tenant_id, created_at)`.
+type ClientUserRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    DbTime,
+);
 
 async fn load_client_users(
     tx: &mut Transaction<'static, Postgres>,
     client_id: &str,
 ) -> Result<Vec<Value>, ApiError> {
-    let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, email, full_name, phone, status FROM client_users \
-         WHERE client_id = $1 ORDER BY full_name",
+    // Nest `users: true` trả full row `client_users`.
+    let rows: Vec<ClientUserRow> = sqlx::query_as(
+        "SELECT id, email, full_name, phone, status, client_id, tenant_id, created_at \
+         FROM client_users WHERE client_id = $1 ORDER BY full_name",
     )
     .bind(client_id)
     .fetch_all(&mut **tx)
@@ -412,15 +434,20 @@ async fn load_client_users(
 
     Ok(rows
         .into_iter()
-        .map(|(id, email, full_name, phone, status)| {
-            json!({
-                "id": id,
-                "email": email,
-                "fullName": full_name,
-                "phone": phone,
-                "status": status,
-            })
-        })
+        .map(
+            |(id, email, full_name, phone, status, client_id, tenant_id, created_at)| {
+                json!({
+                    "id": id,
+                    "email": email,
+                    "fullName": full_name,
+                    "phone": phone,
+                    "status": status,
+                    "clientId": client_id,
+                    "tenantId": tenant_id,
+                    "createdAt": iso(created_at),
+                })
+            },
+        )
         .collect())
 }
 
@@ -434,8 +461,8 @@ async fn list_clients(
     let tx = tx_of(&mut guard)?;
 
     let rows: Vec<ClientRow> = sqlx::query_as(
-        "SELECT id, name, created_at, updated_at FROM clients \
-         WHERE deleted_at IS NULL ORDER BY name LIMIT 500",
+        "SELECT id, name, created_at, updated_at, tenant_id, status, deleted_at \
+         FROM clients WHERE deleted_at IS NULL ORDER BY name LIMIT 500",
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -472,7 +499,8 @@ async fn create_client(
     let tx = tx_of(&mut guard)?;
 
     let row: ClientRow = sqlx::query_as(
-        "INSERT INTO clients (name) VALUES ($1) RETURNING id, name, created_at, updated_at",
+        "INSERT INTO clients (name, id, updated_at) VALUES ($1, gen_random_uuid(), now()) \
+         RETURNING id, name, created_at, updated_at, tenant_id, status, deleted_at",
     )
     .bind(name)
     .fetch_one(&mut **tx)
@@ -520,8 +548,8 @@ async fn create_client_user(
     }
 
     let row: (String, String, String, Option<String>, String) = sqlx::query_as(
-        "INSERT INTO client_users (client_id, email, full_name, phone) \
-         VALUES ($1, $2, $3, $4) RETURNING id, email, full_name, phone, status",
+        "INSERT INTO client_users (client_id, email, full_name, phone, id, updated_at) \
+         VALUES ($1, $2, $3, $4, gen_random_uuid(), now()) RETURNING id, email, full_name, phone, status",
     )
     .bind(&client_id)
     .bind(&email)
@@ -566,10 +594,12 @@ type AiModelRow = (
     Option<f64>,
     String,
     bool,
-    DateTime<Utc>,
+    DbTime,
     Option<String>,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
+    String,
+    Option<DbTime>,
 );
 
 fn ai_model_json(row: &AiModelRow) -> Value {
@@ -585,11 +615,14 @@ fn ai_model_json(row: &AiModelRow) -> Value {
         "metadata": row.8,
         "createdAt": iso(row.9),
         "updatedAt": iso(row.10),
+        // Nest `aiModel.findMany` không `select` → trả đủ cột.
+        "tenantId": row.11,
+        "deletedAt": opt_iso(row.12),
     })
 }
 
 const AI_MODEL_SELECT: &str = "id, name, version, \"type\", accuracy::float8, model_path, \
-     is_current, trained_at, metadata, created_at, updated_at";
+     is_current, trained_at, metadata, created_at, updated_at, tenant_id, deleted_at";
 
 async fn list_ai_models(
     _state: State<AppState>,
@@ -705,8 +738,8 @@ async fn create_ai_model(
     }
 
     let row: AiModelRow = sqlx::query_as(&format!(
-        "INSERT INTO ai_models (name, version, \"type\", accuracy, model_path, is_current, metadata) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {AI_MODEL_SELECT}"
+        "INSERT INTO ai_models (name, version, \"type\", accuracy, model_path, is_current, metadata, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, gen_random_uuid(), now()) RETURNING {AI_MODEL_SELECT}"
     ))
     .bind(body.name.trim())
     .bind(body.version.trim())
@@ -806,7 +839,7 @@ type FeedbackRow = (
     String,
     Option<f64>,
     bool,
-    DateTime<Utc>,
+    DbTime,
 );
 
 fn feedback_json(row: &FeedbackRow) -> Value {
@@ -882,8 +915,8 @@ async fn create_ai_feedback(
 
     let row: FeedbackRow = sqlx::query_as(&format!(
         "INSERT INTO ai_feedbacks (model_id, resource_type, resource_id, ai_prediction, \
-             human_corrected, confidence) \
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING {FEEDBACK_SELECT}"
+             human_corrected, confidence, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, gen_random_uuid(), now()) RETURNING {FEEDBACK_SELECT}"
     ))
     .bind(&model_id)
     .bind(&resource_type)
@@ -963,9 +996,9 @@ async fn mark_feedback_used(
 // ---------------------------------------------------------------------------
 
 /// Tháng `YYYY-MM` → (nhãn, start, end), UTC.
-fn month_range(period: &str) -> Result<(String, DateTime<Utc>, DateTime<Utc>), ApiError> {
+fn month_range(period: &str) -> Result<(String, DbTime, DbTime), ApiError> {
     let raw = period.trim();
-    let now = Utc::now();
+    let now = DbTime::now();
 
     let (year, month) = if raw.is_empty() {
         (
@@ -1006,11 +1039,34 @@ fn month_range(period: &str) -> Result<(String, DateTime<Utc>, DateTime<Utc>), A
         .single()
         .ok_or_else(|| ApiError::BadRequest("period không hợp lệ".to_string()))?;
 
-    Ok((format!("{year}-{month:02}"), start, end))
+    Ok((
+        format!("{year}-{month:02}"),
+        DbTime::from(start),
+        DbTime::from(end),
+    ))
 }
 
-/// `(driver_id, full_name, status, phone, trips, completed, distance_km)`.
-type RankingRow = (String, String, String, Option<String>, i64, i64, f64);
+/// `(driver_id, full_name, status, phone, trips, completed, distance_km,
+/// orders, fuel_cost, on_time, on_time_total, incidents)`.
+///
+/// Nest `logistics/drivers/ranking` trả 12 field cố định (kèm `month`,
+/// `onTimeRate`, `rating`, `complained`) — xem `drivers/ranking` trong
+/// `logistics.controller.ts`. Thiếu chúng làm portal Next đọc ra `undefined`.
+#[allow(clippy::type_complexity)]
+type RankingRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    f64,
+    i64,
+    f64,
+    i64,
+    i64,
+    i64,
+);
 
 async fn driver_ranking(
     _state: State<AppState>,
@@ -1024,20 +1080,64 @@ async fn driver_ranking(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Đếm chuyến hoàn thành + tổng quãng đường trong tháng. Không bịa điểm
-    // số; tài xế không có chuyến vẫn xuất hiện với 0 để bảng xếp hạng đủ người.
+    // Suy mọi số liệu từ bảng thật như Nest: chuyến trong kỳ (theo
+    // `departureTime`, chưa có thì `createdAt`), delivery thuộc chuyến đó cho
+    // `orders`/`onTimeRate`, `trip_stops.planned_eta` cho mốc đúng giờ, và
+    // `driver_expenses` theo đúng kỳ (FUEL gắn chuyến, FINE theo tháng).
     let rows: Vec<RankingRow> = sqlx::query_as(
-        "SELECT d.id, d.full_name, d.status, u.phone, \
-                count(t.id)::int8 AS trips, \
-                count(t.id) FILTER (WHERE t.status = 'COMPLETED')::int8 AS completed, \
-                COALESCE(sum(t.actual_distance_km) FILTER (WHERE t.status = 'COMPLETED'), 0)::float8 \
+        "SELECT d.id, COALESCE(u.full_name, ''), d.status, u.phone, \
+                COALESCE(t.trips, 0)::int8 AS trips, \
+                COALESCE(t.completed, 0)::int8 AS completed, \
+                COALESCE(t.distance, 0)::float8 AS distance, \
+                COALESCE(dl.orders, 0)::int8 AS orders, \
+                COALESCE(fe.fuel_cost, 0)::float8 AS fuel_cost, \
+                COALESCE(dl.on_time, 0)::int8 AS on_time, \
+                COALESCE(dl.on_time_total, 0)::int8 AS on_time_total, \
+                COALESCE(fi.incidents, 0)::int8 AS incidents \
          FROM drivers d \
          LEFT JOIN tenant_users u ON u.id = d.user_id \
-         LEFT JOIN trips t ON t.driver_id = d.id \
-              AND COALESCE(t.departure_time, t.created_at) >= $1 \
-              AND COALESCE(t.departure_time, t.created_at) < $2 \
-         GROUP BY d.id, u.phone \
-         ORDER BY completed DESC, trips DESC, d.full_name ASC",
+         LEFT JOIN ( \
+           SELECT t.driver_id, \
+                  count(*) AS trips, \
+                  count(*) FILTER (WHERE t.status = 'COMPLETED') AS completed, \
+                  sum(COALESCE(t.actual_distance_km, t.estimated_distance_km, 0)) AS distance \
+           FROM trips t \
+           WHERE COALESCE(t.departure_time, t.created_at) >= $1 \
+             AND COALESCE(t.departure_time, t.created_at) < $2 \
+           GROUP BY t.driver_id \
+         ) t ON t.driver_id = d.id \
+         LEFT JOIN ( \
+           SELECT tr.driver_id, \
+                  count(*) AS orders, \
+                  count(*) FILTER ( \
+                    WHERE de.status = 'DELIVERED' AND ts.planned_eta IS NOT NULL \
+                      AND de.updated_at <= ts.planned_eta \
+                  ) AS on_time, \
+                  count(*) FILTER (WHERE ts.planned_eta IS NOT NULL) AS on_time_total \
+           FROM deliveries de \
+           JOIN trips tr ON tr.id = de.trip_id \
+           LEFT JOIN trip_stops ts ON ts.trip_id = de.trip_id AND ts.order_id = de.order_id \
+           WHERE de.deleted_at IS NULL \
+             AND COALESCE(tr.departure_time, tr.created_at) >= $1 \
+             AND COALESCE(tr.departure_time, tr.created_at) < $2 \
+           GROUP BY tr.driver_id \
+         ) dl ON dl.driver_id = d.id \
+         LEFT JOIN ( \
+           SELECT e.driver_id, sum(e.amount) AS fuel_cost \
+           FROM driver_expenses e \
+           JOIN trips tr ON tr.id = e.trip_id \
+           WHERE e.category = 'FUEL' \
+             AND COALESCE(tr.departure_time, tr.created_at) >= $1 \
+             AND COALESCE(tr.departure_time, tr.created_at) < $2 \
+           GROUP BY e.driver_id \
+         ) fe ON fe.driver_id = d.id \
+         LEFT JOIN ( \
+           SELECT e.driver_id, count(*) AS incidents \
+           FROM driver_expenses e \
+           WHERE e.category = 'FINE' AND e.created_at >= $1 AND e.created_at < $2 \
+           GROUP BY e.driver_id \
+         ) fi ON fi.driver_id = d.id \
+         ORDER BY trips DESC, distance DESC, d.created_at DESC",
     )
     .bind(start)
     .bind(end)
@@ -1046,19 +1146,41 @@ async fn driver_ranking(
 
     let items: Vec<Value> = rows
         .into_iter()
-        .enumerate()
         .map(
-            |(index, (id, name, status, phone, trips, completed, distance))| {
+            |(
+                id,
+                name,
+                status,
+                phone,
+                trips,
+                _completed,
+                distance,
+                orders,
+                fuel_cost,
+                on_time,
+                on_time_total,
+                incidents,
+            )| {
+                let on_time_rate = if on_time_total > 0 {
+                    ((on_time as f64 / on_time_total as f64) * 100.0).round() as i64
+                } else {
+                    0
+                };
+                let rounded_distance = (distance * 100.0).round() / 100.0;
                 json!({
-                    "rank": index + 1,
                     "driverId": id,
                     "driverName": name,
-                    "phone": phone,
                     "status": status,
+                    "phone": phone.unwrap_or_default(),
+                    "month": period,
                     "trips": trips,
-                    "completedTrips": completed,
-                    "distanceKm": distance,
-                    "period": period,
+                    "orders": orders,
+                    "distanceKm": rounded_distance,
+                    "fuelCost": fuel_cost,
+                    "onTimeRate": on_time_rate,
+                    "rating": 0,
+                    "incidents": incidents,
+                    "complained": 0,
                 })
             },
         )
@@ -1077,8 +1199,8 @@ type RoutingJobRow = (
     String,
     Option<String>,
     Option<String>,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    Option<DbTime>,
 );
 
 fn routing_job_json(row: &RoutingJobRow) -> Value {
@@ -1176,7 +1298,7 @@ async fn create_routing_job(
 
     let payload = json!({ "tripId": body.trip_id.trim() }).to_string();
     let row: RoutingJobRow = sqlx::query_as(
-        "INSERT INTO route_optimization_jobs (status, payload) VALUES ('PENDING', $1) \
+        "INSERT INTO route_optimization_jobs (status, payload, id, updated_at) VALUES ('PENDING', $1, gen_random_uuid(), now()) \
          RETURNING id, status, payload, result, created_at, completed_at",
     )
     .bind(&payload)

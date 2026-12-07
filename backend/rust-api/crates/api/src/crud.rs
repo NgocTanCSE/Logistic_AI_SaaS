@@ -8,11 +8,12 @@
 //! Envelope giữ nguyên Nest: list trả `{ data, meta }`, detail/create/update trả
 //! object trần, delete trả bản ghi sau khi xoá mềm.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::{postgres::PgRow, Postgres, Row, Transaction};
 
 use crate::error::ApiError;
+
+use infra::{DbInt, DbTime};
 
 /// Kiểu của một cột khi đọc từ Postgres sang JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,9 +171,9 @@ fn row_to_json(row: &PgRow, table: &Table) -> Result<Value, ApiError> {
                 Some(value) => Value::String(value),
                 None => Value::Null,
             },
-            Kind::Int => Value::from(decode::<i64>(row, field.db)?),
-            Kind::OptInt => match decode::<Option<i64>>(row, field.db)? {
-                Some(value) => Value::from(value),
+            Kind::Int => Value::from(i64::from(decode::<DbInt>(row, field.db)?)),
+            Kind::OptInt => match decode::<Option<DbInt>>(row, field.db)? {
+                Some(value) => Value::from(i64::from(value)),
                 None => Value::Null,
             },
             Kind::Float => Value::from(decode::<f64>(row, field.db)?),
@@ -180,8 +181,8 @@ fn row_to_json(row: &PgRow, table: &Table) -> Result<Value, ApiError> {
                 Some(value) => Value::from(value),
                 None => Value::Null,
             },
-            Kind::Timestamp => Value::String(decode::<DateTime<Utc>>(row, field.db)?.to_rfc3339()),
-            Kind::OptTimestamp => match decode::<Option<DateTime<Utc>>>(row, field.db)? {
+            Kind::Timestamp => Value::String(decode::<DbTime>(row, field.db)?.to_rfc3339()),
+            Kind::OptTimestamp => match decode::<Option<DbTime>>(row, field.db)? {
                 Some(value) => Value::String(value.to_rfc3339()),
                 None => Value::Null,
             },
@@ -369,10 +370,31 @@ pub async fn create(
     table: &Table,
     payload: &Payload,
 ) -> Result<Value, ApiError> {
-    let columns = payload.columns.join(", ");
-    let placeholders: Vec<String> = (1..=payload.columns.len())
+    let mut columns = payload.columns.join(", ");
+    let mut placeholders: Vec<String> = (1..=payload.columns.len())
         .map(|index| format!("${index}"))
         .collect();
+
+    // Prisma sinh `id` (`@default(uuid())`) và `updatedAt` (`@updatedAt`) ở
+    // **client**, nên DB không có DEFAULT cho chúng và cả hai là NOT NULL. Thiếu
+    // một trong hai ⇒ `INSERT` trả 500 dù schema hợp lệ. Ở đây sinh `id` bằng
+    // `gen_random_uuid()` (có sẵn từ PostgreSQL 13) và đặt `updated_at = now()`
+    // cho bảng có cột đó.
+    if !columns.split(',').any(|part| part.trim() == "id") {
+        if columns.is_empty() {
+            columns = "id".to_string();
+        } else {
+            columns.push_str(", id");
+        }
+        placeholders.push("gen_random_uuid()".to_string());
+    }
+    if table.updated_at {
+        let has_updated = columns.split(',').any(|part| part.trim() == "updated_at");
+        if !has_updated {
+            columns.push_str(", updated_at");
+            placeholders.push("now()".to_string());
+        }
+    }
 
     let sql = format!(
         "INSERT INTO {} ({columns}) VALUES ({}) RETURNING {}",

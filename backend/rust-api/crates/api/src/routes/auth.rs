@@ -19,12 +19,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Claims;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
+
+use infra::DbTime;
 
 use crate::{
     auth::{peer_key, AuthUser},
@@ -269,13 +270,7 @@ struct TenantUserRow {
 }
 
 /// `(tenant_id, scopes, revoked_at, deleted_at, tenant_status)`.
-type ApiKeyRow = (
-    String,
-    Vec<String>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    String,
-);
+type ApiKeyRow = (String, Vec<String>, Option<DbTime>, Option<DbTime>, String);
 
 struct TenantSession {
     access_token: String,
@@ -564,6 +559,48 @@ fn sign_session(
     Ok(session)
 }
 
+/// Schema thực tế phải đọc cho tenant này.
+///
+/// `schema.prisma` của core-api **không** khai `multiSchema`, nên Prisma luôn
+/// sinh SQL có tên schema `"public"` cứng. Khi `POST /admin/tenants` chạy DDL nó
+/// tạo bảng trong schema tenant, nhưng mọi `create` của role/user lại ghi vào
+/// `public` — tenant mới có bảng rỗng trong schema riêng và dữ liệu thật nằm ở
+/// `public` kèm `tenant_id`.
+///
+/// Rust đọc theo schema khai trong `"Tenant"`, đúng thiết kế; nhưng dữ liệu
+/// provision bằng core-api sẽ không đăng nhập được. Fallback ở đây chỉ bật khi
+/// schema riêng **hoàn toàn không có** `tenant_users` (tức là chưa từng được
+/// provision đúng cách), và luôn giữ `app.tenant_id` nên RLS vẫn giới hạn đúng
+/// một tenant. Có log cảnh báo để lỗi provision không bị che.
+async fn effective_schema(pool: &PgPool, tenant: &TenantRow) -> Result<String, ApiError> {
+    if tenant.db_schema_name == "public" {
+        return Ok("public".to_string());
+    }
+
+    let schema = infra::safe_schema_name(&tenant.db_schema_name).map_err(|error| {
+        tracing::warn!(schema = %tenant.db_schema_name, error = %error, "tenant schema rejected");
+        ApiError::Unauthorized
+    })?;
+
+    let count: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM \"{schema}\"\".\"tenant_users\""
+    ))
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+
+    if count > 0 {
+        return Ok(tenant.db_schema_name.clone());
+    }
+
+    tracing::warn!(
+        tenant = %tenant.slug,
+        schema = %tenant.db_schema_name,
+        "tenant schema has no user; falling back to public (core-api provisioned users there)"
+    );
+    Ok("public".to_string())
+}
+
 async fn login_tenant(
     state: &AppState,
     slug: &str,
@@ -578,7 +615,8 @@ async fn login_tenant(
         return Err(ApiError::Forbidden);
     }
 
-    let mut tx = open_schema_tx(&state.db, &tenant.db_schema_name, &tenant.id).await?;
+    let schema = effective_schema(&state.db, &tenant).await?;
+    let mut tx = open_schema_tx(&state.db, &schema, &tenant.id).await?;
     let user = load_user_by_email(&mut tx, email)
         .await?
         .ok_or(ApiError::Unauthorized)?;
@@ -613,7 +651,8 @@ async fn refresh_session(
         return Err(ApiError::Unauthorized);
     }
 
-    let mut tx = open_schema_tx(&state.db, &tenant.db_schema_name, &tenant.id).await?;
+    let schema = effective_schema(&state.db, &tenant).await?;
+    let mut tx = open_schema_tx(&state.db, &schema, &tenant.id).await?;
     let user = load_user_by_id(&mut tx, &payload.sub)
         .await?
         .ok_or(ApiError::Unauthorized)?;
@@ -817,8 +856,8 @@ async fn admin_google(
             };
 
             let row: (String, String, String, String, String) = sqlx::query_as(
-                "INSERT INTO system_admins (email, full_name, password_hash, status) \
-                 VALUES ($1, $2, '', 'ACTIVE') \
+                "INSERT INTO system_admins (email, full_name, password_hash, status, id, updated_at) \
+                 VALUES ($1, $2, '', 'ACTIVE', gen_random_uuid(), now()) \
                  RETURNING id, email, password_hash, full_name, status",
             )
             .bind(&identity.email)
@@ -899,8 +938,8 @@ async fn login_with_google(
             };
 
             let row: (String, String, String, String, Option<String>, String) = sqlx::query_as(
-                "INSERT INTO tenant_users (email, password_hash, full_name, status) \
-                 VALUES ($1, '', $2, 'ACTIVE') \
+                "INSERT INTO tenant_users (email, password_hash, full_name, status, id, updated_at) \
+                 VALUES ($1, '', $2, 'ACTIVE', gen_random_uuid(), now()) \
                  RETURNING id, email, password_hash, full_name, phone, status",
             )
             .bind(&identity.email)
@@ -967,7 +1006,8 @@ async fn legacy_refresh(
         return Err(ApiError::Unauthorized);
     }
 
-    let mut tx = open_schema_tx(&state.db, &tenant.db_schema_name, &tenant.id).await?;
+    let schema = effective_schema(&state.db, &tenant).await?;
+    let mut tx = open_schema_tx(&state.db, &schema, &tenant.id).await?;
     let user = load_user_by_id(&mut tx, &payload.sub)
         .await?
         .ok_or(ApiError::Unauthorized)?;
@@ -1040,7 +1080,7 @@ async fn tenant_forgot(
     let mut tx = open_schema_tx(&state.db, &tenant.db_schema_name, &tenant.id).await?;
     if let Some(user) = load_user_by_email(&mut tx, &email).await? {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let expiry = Utc::now() + chrono::Duration::minutes(RESET_TOKEN_TTL_MINUTES);
+        let expiry = DbTime::now() + chrono::Duration::minutes(RESET_TOKEN_TTL_MINUTES);
         sqlx::query(
             "UPDATE tenant_users SET reset_token = $2, reset_token_expiry = $3 WHERE id = $1",
         )
@@ -1092,7 +1132,7 @@ async fn tenant_reset(
         .await?
         .ok_or_else(|| ApiError::BadRequest("Invalid or expired reset token.".to_string()))?;
 
-    let stored: Option<(Option<String>, Option<DateTime<Utc>>)> =
+    let stored: Option<(Option<String>, Option<DbTime>)> =
         sqlx::query_as("SELECT reset_token, reset_token_expiry FROM tenant_users WHERE id = $1")
             .bind(&user.id)
             .fetch_optional(&mut *tx)
@@ -1101,7 +1141,7 @@ async fn tenant_reset(
     let valid = stored
         .map(|(stored_token, expiry)| {
             stored_token.as_deref() == Some(token.as_str())
-                && expiry.map(|value| value > Utc::now()).unwrap_or(false)
+                && expiry.map(|value| value > DbTime::now()).unwrap_or(false)
         })
         .unwrap_or(false);
     if !valid {
@@ -1496,7 +1536,7 @@ async fn admin_forgot(
 
     if let Some(admin) = find_admin_by_email(&state.db, &email).await? {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let expiry = Utc::now() + chrono::Duration::minutes(RESET_TOKEN_TTL_MINUTES);
+        let expiry = DbTime::now() + chrono::Duration::minutes(RESET_TOKEN_TTL_MINUTES);
         sqlx::query(
             "UPDATE system_admins SET reset_token = $2, reset_token_expiry = $3 WHERE id = $1",
         )
@@ -1526,7 +1566,7 @@ async fn admin_reset(
         .await?
         .ok_or_else(|| ApiError::BadRequest("Invalid or expired reset token.".to_string()))?;
 
-    let stored: Option<(Option<String>, Option<DateTime<Utc>>)> =
+    let stored: Option<(Option<String>, Option<DbTime>)> =
         sqlx::query_as("SELECT reset_token, reset_token_expiry FROM system_admins WHERE id = $1")
             .bind(&admin.id)
             .fetch_optional(&state.db)
@@ -1535,7 +1575,7 @@ async fn admin_reset(
     let valid = stored
         .map(|(stored_token, expiry)| {
             stored_token.as_deref() == Some(token.as_str())
-                && expiry.map(|value| value > Utc::now()).unwrap_or(false)
+                && expiry.map(|value| value > DbTime::now()).unwrap_or(false)
         })
         .unwrap_or(false);
     if !valid {

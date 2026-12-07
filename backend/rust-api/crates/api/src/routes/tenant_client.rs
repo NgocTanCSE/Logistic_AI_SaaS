@@ -10,7 +10,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,7 +22,7 @@ use crate::{
     state::AppState,
 };
 
-use infra::TenantTx;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -81,8 +80,7 @@ async fn current_client(
     email: &str,
 ) -> Result<String, ApiError> {
     sqlx::query_scalar::<_, String>(
-        "SELECT client_id FROM client_users WHERE lower(email) = lower($1) \
-         AND deleted_at IS NULL LIMIT 1",
+        "SELECT client_id FROM client_users WHERE lower(email) = lower($1) LIMIT 1",
     )
     .bind(email)
     .fetch_optional(&mut **tx)
@@ -136,8 +134,8 @@ type ClientOrderRow = (
     f64,
     f64,
     Option<String>,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
 );
 
 fn order_json(row: &ClientOrderRow) -> Value {
@@ -157,17 +155,40 @@ fn order_json(row: &ClientOrderRow) -> Value {
 }
 
 /// `(id, status, location, description, timestamp)` — event timeline.
-type EventRow = (String, String, Option<String>, String, DateTime<Utc>);
+type EventRow = (String, String, Option<String>, String, DbTime);
 
 const CLIENT_ORDER_SELECT: &str = "id, tracking_code, status, recipient_name, recipient_phone, \
-     recipient_address, cod_amount::float8, shipping_fee::float8, notes, created_at, updated_at";
+     recipient_address, cod_amount::float8, shipping_fee::float8, notes, tenant_id, \
+     created_at, updated_at";
+
+/// `(id, order_id, product_id, sku, name, quantity, returned, tenant_id,
+/// weight_kg, volume_cbm, created_at)` — row `order_items` + `product` rút gọn.
+#[allow(clippy::type_complexity)]
+type ClientItemRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i32,
+    i32,
+    String,
+    f64,
+    f64,
+    DbTime,
+);
 
 async fn load_order_items(
     tx: &mut Transaction<'static, Postgres>,
     order_id: &str,
 ) -> Result<Value, ApiError> {
-    let rows: Vec<(String, String, String, i32, f64, f64)> = sqlx::query_as(
-        "SELECT oi.id, p.sku, p.name, oi.quantity, p.weight_kg::float8, p.volume_cbm::float8 \
+    // Nest `items: { include: { product: { select: { sku, name, weightKg,
+    // volumeCbm } } } }` → mỗi phần tử là row `order_items` (`orderId`,
+    // `productId`, `returnedQuantity`, `tenantId`) kèm `product` rút gọn.
+    let rows: Vec<ClientItemRow> = sqlx::query_as(
+        "SELECT oi.id, oi.order_id, oi.product_id, p.sku, p.name, oi.quantity, \
+                oi.returned_quantity, oi.tenant_id, p.weight_kg::float8, \
+                p.volume_cbm::float8, oi.created_at \
          FROM order_items oi JOIN products p ON p.id = oi.product_id \
          WHERE oi.order_id = $1 ORDER BY oi.created_at",
     )
@@ -177,13 +198,37 @@ async fn load_order_items(
 
     Ok(Value::Array(
         rows.into_iter()
-            .map(|(id, sku, name, quantity, weight, volume)| {
-                json!({
-                    "id": id,
-                    "quantity": quantity,
-                    "product": { "sku": sku, "name": name, "weightKg": weight, "volumeCbm": volume },
-                })
-            })
+            .map(
+                |(
+                    id,
+                    order_id,
+                    product_id,
+                    sku,
+                    name,
+                    quantity,
+                    returned,
+                    tenant_id,
+                    weight,
+                    volume,
+                    created_at,
+                )| {
+                    json!({
+                        "id": id,
+                        "tenantId": tenant_id,
+                        "orderId": order_id,
+                        "productId": product_id,
+                        "quantity": quantity,
+                        "returnedQuantity": returned,
+                        "createdAt": crate::routes::support::iso(created_at),
+                        "product": {
+                            "sku": sku,
+                            "name": name,
+                            "weightKg": weight,
+                            "volumeCbm": volume,
+                        },
+                    })
+                },
+            )
             .collect(),
     ))
 }
@@ -306,7 +351,7 @@ fn generate_client_tracking_code() -> String {
         .take(6)
         .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)
         .collect();
-    format!("TRK-{}-{suffix}", Utc::now().timestamp_millis())
+    format!("TRK-{}-{suffix}", DbTime::now().timestamp_millis())
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,8 +393,8 @@ async fn create_order(
     let code = generate_client_tracking_code();
     let row: ClientOrderRow = sqlx::query_as(&format!(
         "INSERT INTO orders (tracking_code, client_id, client_order_ref, status, \
-             recipient_name, recipient_phone, recipient_address, cod_amount, shipping_fee) \
-         VALUES ($1, $2, $3, 'NEW', $4, $5, $6, $7, $8) RETURNING {CLIENT_ORDER_SELECT}"
+             recipient_name, recipient_phone, recipient_address, cod_amount, shipping_fee, id, updated_at) \
+         VALUES ($1, $2, $3, 'NEW', $4, $5, $6, $7, $8, gen_random_uuid(), now()) RETURNING {CLIENT_ORDER_SELECT}"
     ))
     .bind(&code)
     .bind(&client_id)
@@ -364,8 +409,8 @@ async fn create_order(
 
     let order_id = row.0.clone();
     sqlx::query(
-        "INSERT INTO order_tracking_events (order_id, status, location, description) \
-         VALUES ($1, 'NEW', 'System', 'Order created via Customer API')",
+        "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+         VALUES ($1, 'NEW', 'System', 'Order created via Customer API', gen_random_uuid())",
     )
     .bind(&order_id)
     .execute(&mut **tx)
@@ -484,8 +529,8 @@ async fn bulk_upload(
         let code = generate_client_tracking_code();
         let row: ClientOrderRow = sqlx::query_as(&format!(
             "INSERT INTO orders (tracking_code, client_id, client_order_ref, status, \
-                 recipient_name, recipient_phone, recipient_address, cod_amount, shipping_fee) \
-             VALUES ($1, $2, $3, 'NEW', $4, $5, $6, $7, $8) RETURNING {CLIENT_ORDER_SELECT}"
+                 recipient_name, recipient_phone, recipient_address, cod_amount, shipping_fee, id, updated_at) \
+             VALUES ($1, $2, $3, 'NEW', $4, $5, $6, $7, $8, gen_random_uuid(), now()) RETURNING {CLIENT_ORDER_SELECT}"
         ))
         .bind(&code)
         .bind(&client_id)
@@ -499,8 +544,8 @@ async fn bulk_upload(
         .await?;
 
         sqlx::query(
-            "INSERT INTO order_tracking_events (order_id, status, location, description) \
-             VALUES ($1, 'NEW', 'System', 'Order created via Customer API')",
+            "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+             VALUES ($1, 'NEW', 'System', 'Order created via Customer API', gen_random_uuid())",
         )
         .bind(&row.0)
         .execute(&mut **tx)
@@ -566,9 +611,9 @@ type InvoiceRow = (
     String,
     f64,
     String,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    Option<DbTime>,
+    Option<DbTime>,
 );
 
 fn invoice_json(row: &InvoiceRow, payments: Vec<Value>) -> Value {
@@ -608,7 +653,7 @@ async fn list_invoices(
 
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let payments: Vec<(String, f64, String, String, DateTime<Utc>)> = sqlx::query_as(
+        let payments: Vec<(String, f64, String, String, DbTime)> = sqlx::query_as(
             "SELECT id, amount::float8, method, status, created_at \
              FROM payment_transactions WHERE invoice_id = $1 ORDER BY created_at DESC",
         )
@@ -671,9 +716,9 @@ async fn pay_invoice(
         return Err(ApiError::BadRequest("Số tiền không hợp lệ.".to_string()));
     }
 
-    let payment: (String, f64, String, String, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO payment_transactions (tenant_id, invoice_id, amount, method, status) \
-         VALUES ($1, $2, $3, $4, 'INITIATED') \
+    let payment: (String, f64, String, String, DbTime) = sqlx::query_as(
+        "INSERT INTO payment_transactions (tenant_id, invoice_id, amount, method, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, 'INITIATED', gen_random_uuid(), now()) \
          RETURNING id, amount::float8, method, status, created_at",
     )
     .bind(&user.0.tenant_id)
@@ -718,7 +763,7 @@ type ClientReturnRow = (
     String,
     String,
     Option<String>,
-    DateTime<Utc>,
+    DbTime,
 );
 
 fn client_return_json(row: &ClientReturnRow) -> Value {
@@ -735,7 +780,7 @@ fn client_return_json(row: &ClientReturnRow) -> Value {
 }
 
 const CLIENT_RETURN_SELECT: &str = "r.id, r.return_code, r.order_id, o.tracking_code, r.status, \
-     r.return_type, r.reason_note, r.created_at";
+     r.\"returnType\", r.reason_note, r.created_at";
 
 async fn list_returns(
     _state: State<AppState>,
@@ -809,8 +854,8 @@ async fn create_return(
 
     let row: ClientReturnRow = sqlx::query_as(&format!(
         "INSERT INTO return_requests (return_code, order_id, client_id, reason_id, reason_note, \
-             return_type, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'PENDING') RETURNING {CLIENT_RETURN_SELECT}"
+             \"returnType\", status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', gen_random_uuid(), now()) RETURNING {CLIENT_RETURN_SELECT}"
     ))
     .bind(&code)
     .bind(body.order_id.trim())
@@ -865,14 +910,7 @@ async fn return_detail(
 // ---------------------------------------------------------------------------
 
 /// `(id, url, events, is_active, created_at, updated_at)`.
-type ClientWebhookRow = (
-    String,
-    String,
-    Vec<String>,
-    bool,
-    DateTime<Utc>,
-    DateTime<Utc>,
-);
+type ClientWebhookRow = (String, String, Vec<String>, bool, DbTime, DbTime);
 
 fn client_webhook_json(row: &ClientWebhookRow) -> Value {
     json!({
@@ -941,8 +979,8 @@ async fn create_client_webhook(
     );
 
     let row: ClientWebhookRow = sqlx::query_as(
-        "INSERT INTO client_webhooks (client_id, url, events, secret_token, is_active) \
-         VALUES ($1, $2, $3, $4, true) \
+        "INSERT INTO client_webhooks (client_id, url, events, secret_token, is_active, id, updated_at) \
+         VALUES ($1, $2, $3, $4, true, gen_random_uuid(), now()) \
          RETURNING id, url, events, is_active, created_at, updated_at",
     )
     .bind(&client_id)
@@ -989,6 +1027,8 @@ async fn remove_client_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use chrono::{DateTime, Utc};
 
     #[test]
     fn client_tracking_code_matches_nest_prefix() {
@@ -1016,7 +1056,7 @@ mod tests {
             "INV-2026001".to_string(),
             4_200_000.0,
             "PENDING".to_string(),
-            DateTime::from_timestamp(0, 0).expect("epoch"),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
             None,
             None,
         );

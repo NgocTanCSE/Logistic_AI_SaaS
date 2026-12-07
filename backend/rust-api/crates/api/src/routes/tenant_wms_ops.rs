@@ -10,15 +10,14 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sqlx::{Postgres, Row, Transaction};
 
-use crate::{auth::AuthUser, error::ApiError, state::AppState};
+use crate::{auth::AuthUser, error::ApiError, routes::support::camelize, state::AppState};
 
-use infra::TenantTx;
+use infra::{DbInt, DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -274,8 +273,8 @@ async fn adjust_stock(
 
     sqlx::query(
         "INSERT INTO stock_movements (inventory_id, warehouse_id, transaction_type, \
-         quantity_change, balance_after, reason_code, actor_id) \
-         VALUES ($1, $2, 'ADJUSTMENT', $3, $4, $5, $6)",
+         quantity_change, balance_after, reason_code, actor_id, id, updated_at) \
+         VALUES ($1, $2, 'ADJUSTMENT', $3, $4, $5, $6, gen_random_uuid(), now())",
     )
     .bind(&inv_id)
     .bind(&warehouse_id)
@@ -287,8 +286,8 @@ async fn adjust_stock(
     .await?;
 
     sqlx::query(
-        "INSERT INTO adjustments (inventory_id, warehouse_id, reason_code, quantity_change, created_by) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO adjustments (inventory_id, warehouse_id, reason_code, quantity_change, created_by, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), now())",
     )
     .bind(&inv_id)
     .bind(&warehouse_id)
@@ -351,7 +350,7 @@ async fn list_adjustments(
                     "inventoryId": inventory_id,
                     "warehouseId": warehouse_id,
                     "reasonCode": reason_code,
-                    "quantityChange": quantity_change,
+                    "quantityChange": i64::from(quantity_change),
                     "createdBy": created_by,
                     "createdAt": created_at.to_rfc3339(),
                     "sku": sku,
@@ -372,9 +371,9 @@ type AdjustmentRow = (
     String,
     String,
     Option<String>,
-    i64,
+    DbInt,
     String,
-    DateTime<Utc>,
+    DbTime,
     String,
     String,
 );
@@ -475,10 +474,10 @@ type CycleCountRow = (
     String,
     String,
     String,
-    Option<DateTime<Utc>>,
+    Option<DbTime>,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
     String,
     Option<String>,
 );
@@ -488,10 +487,10 @@ type CycleCountBaseRow = (
     String,
     String,
     String,
-    Option<DateTime<Utc>>,
+    Option<DbTime>,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
 );
 
 fn cycle_count_json(
@@ -513,7 +512,7 @@ struct CreateCycleCountBody {
     #[serde(default, rename = "warehouseId")]
     warehouse_id: String,
     #[serde(default, rename = "scheduledAt")]
-    scheduled_at: Option<DateTime<Utc>>,
+    scheduled_at: Option<DbTime>,
 }
 
 async fn create_cycle_count(
@@ -541,8 +540,8 @@ async fn create_cycle_count(
     };
 
     let row: CycleCountBaseRow = sqlx::query_as(
-        "INSERT INTO cycle_counts (warehouse_id, status, scheduled_at, created_by) \
-         VALUES ($1, 'PENDING', $2, $3) \
+        "INSERT INTO cycle_counts (warehouse_id, status, scheduled_at, created_by, id, updated_at) \
+         VALUES ($1, 'PENDING', $2, $3, gen_random_uuid(), now()) \
          RETURNING id, warehouse_id, status, scheduled_at, created_by, created_at, updated_at",
     )
     .bind(&warehouse_id)
@@ -664,7 +663,11 @@ async fn list_ledger(
     let rows: Vec<LedgerRow> = sqlx::query_as(
         "SELECT m.id, m.inventory_id, m.warehouse_id, m.transaction_type, m.quantity_change, \
          m.balance_after, m.reference_document, m.reason_code, m.actor_id, m.created_at, \
-         i.id, p.sku, p.name, b.id, b.barcode, w.code \
+         m.tenant_id, m.updated_at, \
+         (to_jsonb(i) || jsonb_build_object( \
+           'product', to_jsonb(p), 'bin', to_jsonb(b) \
+         )) AS inventory_json, \
+         to_jsonb(w) AS warehouse_json \
          FROM stock_movements m \
          JOIN inventory i ON i.id = m.inventory_id \
          JOIN products p ON p.id = i.product_id \
@@ -694,36 +697,31 @@ async fn list_ledger(
                 reason_code,
                 actor_id,
                 created_at,
-                inventory_row_id,
-                sku,
-                product_name,
-                bin_row_id,
-                bin_barcode,
-                warehouse_code,
+                tenant_id,
+                updated_at,
+                inventory_json,
+                warehouse_json,
             )| {
+                let inventory = camelize(inventory_json);
+                let warehouse = camelize(warehouse_json);
+
                 json!({
                     "id": id,
                     "inventoryId": inventory_id,
                     "warehouseId": warehouse_id,
                     "transactionType": transaction_type,
-                    "quantityChange": quantity_change,
-                    "balanceAfter": balance_after,
+                    "quantityChange": i64::from(quantity_change),
+                    "balanceAfter": i64::from(balance_after),
                     "referenceDocument": reference_document,
                     "reasonCode": reason_code,
                     "actorId": actor_id,
                     "createdAt": created_at.to_rfc3339(),
-                    // Flat để `toMovement` của portal đọc được ngay; nested giống
-                    // `include` của Nest.
-                    "sku": sku,
-                    "productName": product_name,
-                    "binCode": bin_barcode,
-                    "warehouseCode": warehouse_code,
-                    "inventory": {
-                        "id": inventory_row_id,
-                        "product": { "sku": sku, "name": product_name },
-                        "bin": { "id": bin_row_id, "barcode": bin_barcode },
-                    },
-                    "warehouse": { "code": warehouse_code },
+                    "tenantId": tenant_id,
+                    "updatedAt": updated_at.map_or(Value::Null, crate::routes::support::iso),
+                    // Nested giống `include: { inventory: { include: { product, bin } },
+                    // warehouse }` của Nest.
+                    "inventory": inventory,
+                    "warehouse": warehouse,
                 })
             },
         )
@@ -735,23 +733,29 @@ async fn list_ledger(
 }
 
 /// 16 cột: stock_movements + product/bin của inventory + mã kho.
+/// `(id, inventory_id, warehouse_id, transaction_type, quantity_change,
+/// balance_after, reference_document, reason_code, actor_id, created_at,
+/// tenant_id, updated_at, inventory_json, warehouse_json)`.
+///
+/// `product`/`bin`/`warehouse` trả bằng `to_jsonb` vì Nest `include` trả **full
+/// row**; liệt kê từng cột sẽ vượt giới hạn 16 phần tử của tuple sqlx và dễ lệch
+/// khi schema thêm cột. `to_jsonb` có khoá snake_case, nên đổi sang camelCase
+/// khi render.
 type LedgerRow = (
     String,
     String,
     String,
     String,
-    i64,
-    i64,
+    DbInt,
+    DbInt,
     Option<String>,
     Option<String>,
     String,
-    DateTime<Utc>,
+    DbTime,
     String,
-    String,
-    String,
-    String,
-    String,
-    String,
+    Option<DbTime>,
+    Value,
+    Value,
 );
 
 // ---------------------------------------------------------------------------
@@ -1029,8 +1033,8 @@ async fn receive_stock(
         }
         None => {
             let id: String = sqlx::query_scalar(
-                "INSERT INTO inventory (warehouse_id, bin_id, product_id, quantity_on_hand, version) \
-                 VALUES ($1, $2, $3, $4, 1) RETURNING id",
+                "INSERT INTO inventory (warehouse_id, bin_id, product_id, quantity_on_hand, version, id, updated_at) \
+                 VALUES ($1, $2, $3, $4, 1, gen_random_uuid(), now()) RETURNING id",
             )
             .bind(&warehouse_id)
             .bind(&bin_id)
@@ -1044,8 +1048,8 @@ async fn receive_stock(
 
     sqlx::query(
         "INSERT INTO stock_movements (inventory_id, warehouse_id, transaction_type, \
-         quantity_change, balance_after, reason_code, actor_id) \
-         VALUES ($1, $2, 'RECEIPT', $3, $4, $5, $6)",
+         quantity_change, balance_after, reason_code, actor_id, id, updated_at) \
+         VALUES ($1, $2, 'RECEIPT', $3, $4, $5, $6, gen_random_uuid(), now())",
     )
     .bind(&inv_id)
     .bind(&warehouse_id)
@@ -1069,68 +1073,34 @@ async fn receive_stock(
 // GET /inventory/summary
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct SummaryQuery {
-    #[serde(default)]
-    threshold: Option<i64>,
-}
-
 async fn inventory_summary(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
-    Query(query): Query<SummaryQuery>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::InventoryRead)?;
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Schema không có cột min_quantity trên products nên dùng ngưỡng query
-    // (mặc định 10 — giống getLowStockAlerts của Nest).
-    let threshold = query.threshold.unwrap_or(10).clamp(0, 1_000_000);
-
-    let totals: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT \
-           (SELECT count(*) FROM products WHERE deleted_at IS NULL), \
-           (SELECT coalesce(sum(quantity_on_hand), 0) FROM inventory), \
-           (SELECT count(*) FROM inventory), \
-           (SELECT count(*) FROM warehouses WHERE deleted_at IS NULL)",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-
-    let below_min: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM ( \
-           SELECT p.id FROM products p \
-           LEFT JOIN inventory i ON i.product_id = p.id \
-           WHERE p.deleted_at IS NULL \
-           GROUP BY p.id \
-           HAVING coalesce(sum(i.quantity_on_hand), 0) <= $1 \
-         ) below",
-    )
-    .bind(threshold)
-    .fetch_one(&mut **tx)
-    .await?;
-
-    let in_stock: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM ( \
-           SELECT product_id FROM inventory WHERE quantity_on_hand > 0 GROUP BY product_id \
-         ) stocked",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-
-    let (total_skus, total_on_hand, inventory_records, warehouses) = totals;
-    let out_of_stock = (total_skus - in_stock).max(0);
+    // Đúng `inventory.service.getSummary()` của Nest: 4 field, không có
+    // `totalOnHand`/`belowMinSkus`/`lowStockThreshold` (ngưỡng tồn thấp là
+    // thiết lập của tenant, không phải tham số endpoint này).
+    let (total_skus, inventory_records, warehouses, in_stock): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT \
+               (SELECT count(*) FROM products WHERE deleted_at IS NULL), \
+               (SELECT count(*) FROM inventory), \
+               (SELECT count(*) FROM warehouses WHERE deleted_at IS NULL), \
+               (SELECT count(DISTINCT product_id) FROM inventory WHERE quantity_on_hand > 0)",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
 
     Ok(Json(json!({
         "totalSkus": total_skus,
-        "totalOnHand": total_on_hand,
+        "outOfStockSkus": (total_skus - in_stock).max(0),
         "inventoryRecords": inventory_records,
         "warehouses": warehouses,
-        "outOfStockSkus": out_of_stock,
-        "belowMinSkus": below_min,
-        "lowStockThreshold": threshold,
     })))
 }
 
@@ -1317,8 +1287,8 @@ async fn transfer_stock(
         None => {
             let id: String = sqlx::query_scalar(
                 "INSERT INTO inventory (warehouse_id, bin_id, product_id, batch_number, lpn, \
-                 quantity_on_hand, version) \
-                 VALUES ($1, $2, $3, $4, $5, $6, 1) RETURNING id",
+                 quantity_on_hand, version, id, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 1, gen_random_uuid(), now()) RETURNING id",
             )
             .bind(&source_warehouse_id)
             .bind(&target_bin_id)
@@ -1339,8 +1309,8 @@ async fn transfer_stock(
     };
     sqlx::query(
         "INSERT INTO stock_movements (inventory_id, warehouse_id, transaction_type, \
-         quantity_change, balance_after, reason_code, actor_id) \
-         VALUES ($1, $2, 'TRANSFER_OUT', -$3, $4, $5, $6)",
+         quantity_change, balance_after, reason_code, actor_id, id, updated_at) \
+         VALUES ($1, $2, 'TRANSFER_OUT', -$3, $4, $5, $6, gen_random_uuid(), now())",
     )
     .bind(&source_id)
     .bind(&source_warehouse_id)
@@ -1353,8 +1323,8 @@ async fn transfer_stock(
 
     sqlx::query(
         "INSERT INTO stock_movements (inventory_id, warehouse_id, transaction_type, \
-         quantity_change, balance_after, reason_code, actor_id) \
-         VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6)",
+         quantity_change, balance_after, reason_code, actor_id, id, updated_at) \
+         VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, gen_random_uuid(), now())",
     )
     .bind(&target_id)
     .bind(&source_warehouse_id)
@@ -1390,11 +1360,11 @@ type EquipmentRow = (
     String,
     String,
     String,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    Option<DbTime>,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
 );
 
 fn equipment_json(
@@ -1440,8 +1410,8 @@ async fn equipment_checkout(
     let warehouse_id = resolve_warehouse(tx, body.warehouse_id.trim()).await?;
 
     let row: EquipmentRow = sqlx::query_as(
-        "INSERT INTO equipment_checkout (warehouse_id, equipment_code, staff_id, status) \
-         VALUES ($1, $2, $3, 'OUT') \
+        "INSERT INTO equipment_checkout (warehouse_id, equipment_code, staff_id, status, id, updated_at) \
+         VALUES ($1, $2, $3, 'OUT', gen_random_uuid(), now()) \
          RETURNING id, warehouse_id, equipment_code, staff_id, checked_out_at, returned_at, \
                    status, created_at, updated_at",
     )
@@ -1535,7 +1505,7 @@ type PackLogRow = (
     Option<i64>,
     Option<String>,
     Option<String>,
-    DateTime<Utc>,
+    DbTime,
 );
 
 async fn create_pack_log(
@@ -1564,8 +1534,8 @@ async fn create_pack_log(
     let warehouse_id = resolve_warehouse(tx, body.warehouse_id.trim()).await?;
 
     let row: PackLogRow = sqlx::query_as(
-        "INSERT INTO pack_station_logs (warehouse_id, order_id, weight_grams, dimension_cm, device_id) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO pack_station_logs (warehouse_id, order_id, weight_grams, dimension_cm, device_id, id) \
+         VALUES ($1, $2, $3, $4, $5, gen_random_uuid()) \
          RETURNING id, warehouse_id, order_id, weight_grams, dimension_cm, device_id, created_at",
     )
     .bind(&warehouse_id)
@@ -1693,7 +1663,7 @@ type PackLogListItemRow = (
     Option<i64>,
     Option<String>,
     Option<String>,
-    DateTime<Utc>,
+    DbTime,
     Option<String>,
     String,
     String,
@@ -1711,11 +1681,11 @@ type ShiftRow = (
     String,
     String,
     String,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    Option<DbTime>,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
 );
 
 fn shift_json(
@@ -1746,8 +1716,8 @@ async fn start_shift(
     let warehouse_id = resolve_warehouse(tx, body.warehouse_id.trim()).await?;
 
     let row: ShiftRow = sqlx::query_as(
-        "INSERT INTO staff_shifts (warehouse_id, staff_id, shift_start, status) \
-         VALUES ($1, $2, now(), 'OPEN') \
+        "INSERT INTO staff_shifts (warehouse_id, staff_id, shift_start, status, id, updated_at) \
+         VALUES ($1, $2, now(), 'OPEN', gen_random_uuid(), now()) \
          RETURNING id, warehouse_id, staff_id, shift_start, shift_end, status, created_at, updated_at",
     )
     .bind(&warehouse_id)
@@ -1806,26 +1776,31 @@ async fn resolve_warehouse(
 // ---------------------------------------------------------------------------
 
 /// 14 cột của bảng tasks (không join).
+/// `priority`, `quantity_requested`, `quantity_actual` là `integer` (INT4) theo
+/// Prisma, không phải `bigint` — decode bằng `DbInt` để cột INT4 không làm cả
+/// danh sách trả 500.
 type TaskBaseRow = (
     String,
     String,
     String,
     String,
-    i64,
+    DbInt,
     Option<String>,
     Option<String>,
     Option<String>,
     String,
-    i64,
-    Option<i64>,
+    DbInt,
+    Option<DbInt>,
     Option<String>,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
+    String,
+    Option<DbTime>,
 );
 
-/// 5 cột: enrich cho task (product/wave/assignee) — dùng chung list + detail.
-/// sqlx chỉ hỗ trợ tuple ≤16 cột nên tách khỏi TaskBaseRow (14).
-type TaskEnrichRow = (String, String, String, Option<String>, Option<String>);
+/// Enrich cho task: `product` là full product row như Nest `include: { product }`,
+/// `assignee` là full `tenant_users` row trừ field nhạy cảm. `wave` chỉ cần mã.
+type TaskEnrichRow = (String, Option<String>, Option<Value>, Option<Value>);
 
 /// Danh sách enrich theo nhóm id — một query duy nhất, không N+1.
 async fn load_task_enrich(
@@ -1837,10 +1812,17 @@ async fn load_task_enrich(
     if task_ids.is_empty() {
         return Ok(map);
     }
+    // Nest `task.findMany({ include: { product: true, assignee: true } })` trả
+    // **full row** của cả hai bảng. Trả bằng `to_jsonb` để đúng mọi cột hiện có
+    // (và thêm cột sau này cũng tự khớp), rồi camelize khi render.
+    // `assignee` bỏ `password_hash`/`reset_token`/`reset_token_expiry`: Nest đang
+    // rò rỉ hash mật khẩu ở đây, không được sao chép lỗi đó.
     let rows: Vec<TaskEnrichRow> = sqlx::query_as(
-        "SELECT t.id, p.sku, p.name, w.wave_number, u.full_name \
+        "SELECT t.id, w.wave_number, to_jsonb(p) - 'password_hash' AS product_json, \
+                (to_jsonb(u) - 'password_hash' - 'reset_token' - 'reset_token_expiry') \
+                  AS assignee_json \
          FROM tasks t \
-         JOIN products p ON p.id = t.product_id \
+         LEFT JOIN products p ON p.id = t.product_id \
          LEFT JOIN wave_picking w ON w.id = t.wave_id \
          LEFT JOIN tenant_users u ON u.id = t.assignee_id \
          WHERE t.id = ANY($1)",
@@ -1873,6 +1855,8 @@ fn task_json_base(
         wave_id,
         created_at,
         updated_at,
+        tenant_id,
+        deleted_at,
     ): TaskBaseRow,
 ) -> Value {
     json!({
@@ -1880,28 +1864,33 @@ fn task_json_base(
         "warehouseId": warehouse_id,
         "taskType": task_type,
         "status": status,
-        "priority": priority,
+        "priority": i64::from(priority),
         "assigneeId": assignee_id,
         "sourceBinId": source_bin_id,
         "targetBinId": target_bin_id,
         "productId": product_id,
-        "quantityRequested": quantity_requested,
-        "quantityActual": quantity_actual,
+        "quantityRequested": i64::from(quantity_requested),
+        "quantityActual": quantity_actual.map(i64::from),
         "waveId": wave_id,
         "createdAt": created_at.to_rfc3339(),
         "updatedAt": updated_at.to_rfc3339(),
+        // Nest `task.findMany` không `select` nên trả cả hai cột này.
+        "tenantId": tenant_id,
+        "deletedAt": deleted_at.map_or(Value::Null, crate::routes::support::iso),
     })
 }
 
 fn task_json(row: TaskBaseRow, enrich: Option<&TaskEnrichRow>) -> Value {
     let mut map = task_json_base(row).as_object().cloned().unwrap_or_default();
-    if let Some((_, sku, product_name, wave_number, assignee_name)) = enrich {
-        map.insert(
-            "product".to_string(),
-            json!({ "sku": sku, "name": product_name }),
-        );
-        map.insert("wave".to_string(), json!({ "waveNumber": wave_number }));
-        map.insert("assignee".to_string(), json!({ "fullName": assignee_name }));
+    if let Some((_, wave_number, product_json, assignee_json)) = enrich {
+        if let Some(product) = product_json {
+            map.insert("product".to_string(), camelize(product.clone()));
+        }
+        if let Some(assignee) = assignee_json {
+            map.insert("assignee".to_string(), camelize(assignee.clone()));
+        }
+        // Nest không trả field này (chỉ `waveId`).
+        let _ = wave_number;
     }
     Value::Object(map)
 }
@@ -1919,7 +1908,7 @@ async fn list_tasks(
     let rows: Vec<TaskBaseRow> = sqlx::query_as(
         "SELECT id, warehouse_id, task_type, status, priority, assignee_id, source_bin_id, \
          target_bin_id, product_id, quantity_requested, quantity_actual, wave_id, \
-         created_at, updated_at \
+         created_at, updated_at, tenant_id, deleted_at \
          FROM tasks WHERE deleted_at IS NULL ORDER BY created_at DESC",
     )
     .fetch_all(&mut **tx)
@@ -1951,7 +1940,7 @@ async fn task_detail(
     let row: Option<TaskBaseRow> = sqlx::query_as(
         "SELECT id, warehouse_id, task_type, status, priority, assignee_id, source_bin_id, \
          target_bin_id, product_id, quantity_requested, quantity_actual, wave_id, \
-         created_at, updated_at \
+         created_at, updated_at, tenant_id, deleted_at \
          FROM tasks WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&id)
@@ -2027,11 +2016,11 @@ async fn create_task(
     // Nest `task.create({ data: body })` — whitelist cột cho phép ghi.
     let row: TaskBaseRow = sqlx::query_as(
         "INSERT INTO tasks (warehouse_id, task_type, status, priority, assignee_id, \
-         source_bin_id, target_bin_id, product_id, quantity_requested, wave_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         source_bin_id, target_bin_id, product_id, quantity_requested, wave_id, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, gen_random_uuid(), now()) \
          RETURNING id, warehouse_id, task_type, status, priority, assignee_id, source_bin_id, \
                    target_bin_id, product_id, quantity_requested, quantity_actual, wave_id, \
-                   created_at, updated_at",
+                   created_at, updated_at, tenant_id, deleted_at",
     )
     .bind(body.warehouse_id.trim())
     .bind(body.task_type.trim())
@@ -2084,7 +2073,7 @@ async fn assign_task(
          WHERE id = $2 AND deleted_at IS NULL \
          RETURNING id, warehouse_id, task_type, status, priority, assignee_id, source_bin_id, \
                    target_bin_id, product_id, quantity_requested, quantity_actual, wave_id, \
-                   created_at, updated_at",
+                   created_at, updated_at, tenant_id, deleted_at",
     )
     .bind(body.assignee_id.trim())
     .bind(&id)
@@ -2210,8 +2199,8 @@ async fn complete_task(
 
     sqlx::query(
         "INSERT INTO stock_movements (inventory_id, warehouse_id, transaction_type, \
-         quantity_change, balance_after, reason_code, actor_id) \
-         VALUES ($1, $2, $3, -$4, $5, $6, $7)",
+         quantity_change, balance_after, reason_code, actor_id, id, updated_at) \
+         VALUES ($1, $2, $3, -$4, $5, $6, $7, gen_random_uuid(), now())",
     )
     .bind(&inv_id)
     .bind(&warehouse_id)
@@ -2239,9 +2228,9 @@ type WaveRow = (
     i64,
     i64,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    DbTime,
+    Option<DbTime>,
     String,
     String,
 );
@@ -2257,7 +2246,7 @@ type WaveTaskRow = (
     String,
     i64,
     Option<i64>,
-    DateTime<Utc>,
+    DbTime,
 );
 
 fn wave_task_json(
@@ -2423,15 +2412,7 @@ struct GenerateWaveBody {
 }
 
 /// 7 cột: inventory có tồn dựa để cấp phát.
-type StockRow = (
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
-);
+type StockRow = (String, String, i64, i64, i64, DbTime, Option<DbTime>);
 
 async fn generate_wave(
     _state: State<AppState>,
@@ -2478,10 +2459,10 @@ async fn generate_wave(
     };
 
     // Tạo wave ở trạng thái ALLOCATING; waveNumber theo `WAVE-{Date.now()}`.
-    let wave_number = format!("WAVE-{}", Utc::now().timestamp_millis());
+    let wave_number = format!("WAVE-{}", DbTime::now().timestamp_millis());
     let wave_id: String = sqlx::query_scalar(
-        "INSERT INTO wave_picking (warehouse_id, wave_number, status, total_orders, created_by) \
-         VALUES ($1, $2, 'ALLOCATING', $3, $4) RETURNING id",
+        "INSERT INTO wave_picking (warehouse_id, wave_number, status, total_orders, created_by, id, updated_at) \
+         VALUES ($1, $2, 'ALLOCATING', $3, $4, gen_random_uuid(), now()) RETURNING id",
     )
     .bind(&warehouse_id)
     .bind(&wave_number)
@@ -2539,8 +2520,8 @@ async fn generate_wave(
             // 1. Tạo task PICK.
             sqlx::query(
                 "INSERT INTO tasks (warehouse_id, wave_id, task_type, status, product_id, \
-                 source_bin_id, quantity_requested) \
-                 VALUES ($1, $2, 'PICK', 'PENDING', $3, $4, $5)",
+                 source_bin_id, quantity_requested, id, updated_at) \
+                 VALUES ($1, $2, 'PICK', 'PENDING', $3, $4, $5, gen_random_uuid(), now())",
             )
             .bind(&warehouse_id)
             .bind(&wave_id)
@@ -2706,8 +2687,8 @@ async fn upsert_product(
 ) -> Result<bool, String> {
     let row = sqlx::query(
         "INSERT INTO products (sku, name, barcode, category_id, weight_kg, volume_cbm, \
-         description, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'ACTIVE') \
+         description, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'ACTIVE', gen_random_uuid(), now()) \
          ON CONFLICT (tenant_id, sku) DO UPDATE SET \
          name = EXCLUDED.name, barcode = EXCLUDED.barcode, category_id = EXCLUDED.category_id, \
          weight_kg = EXCLUDED.weight_kg, volume_cbm = EXCLUDED.volume_cbm, \

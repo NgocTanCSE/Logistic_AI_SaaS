@@ -344,7 +344,11 @@ pub struct Claims {
 
 impl Claims {
     pub fn allows(&self, permission: Permission) -> bool {
-        if self.role == "SUPER_ADMIN" || self.role == "TENANT_ADMIN" {
+        // Chỉ SUPER_ADMIN (SystemAdmin) có toàn quyền. TENANT_ADMIN **không**:
+        // `role-permission-map.ts` cấp cho họ đúng danh sách quyền, và Nest kiểm
+        // theo danh sách đó. Cho TENANT_ADMIN qua hết là leo thang đặc quyền —
+        // họ sẽ gọi được route platform như `admin/tenants`, `plans:manage`.
+        if self.role == "SUPER_ADMIN" {
             return true;
         }
         if self.permissions.iter().any(|value| value == "*") {
@@ -391,8 +395,22 @@ mod tests {
     fn admin_roles_bypass_all_scopes() {
         assert!(claims("SUPER_ADMIN", vec![]).allows(Permission::OrdersRead));
         assert!(claims("SUPER_ADMIN", vec![]).allows(Permission::TenantDashboardRead));
+        // TENANT_ADMIN chỉ có đúng danh sách quyền của vai trò, **không** toàn
+        // quyền: Nest trả 403 ở `admin/tenants` cho họ, Rust phải giống vậy.
         assert!(claims("TENANT_ADMIN", vec![]).allows(Permission::OrdersRead));
         assert!(claims("TENANT_ADMIN", vec![]).allows(Permission::SettingsManage));
+    }
+
+    /// TENANT_ADMIN không được leo thang sang quyền platform.
+    #[test]
+    fn tenant_admin_cannot_reach_platform_permissions() {
+        let tenant_admin = claims("TENANT_ADMIN", vec![]);
+        assert!(!tenant_admin.allows(Permission::TenantsManage));
+        assert!(!tenant_admin.allows(Permission::PlansManage));
+        assert!(!tenant_admin.allows(Permission::FeatureFlagsManage));
+        // Quyền đọc mà Nest cấp cho họ thì vẫn phải qua.
+        assert!(tenant_admin.allows(Permission::BillingRead));
+        assert!(tenant_admin.allows(Permission::AuditLogsRead));
     }
 
     /// A `*` scope grants everything, before the role fallback runs.

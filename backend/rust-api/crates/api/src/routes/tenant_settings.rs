@@ -12,15 +12,16 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Datelike, TimeZone, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sqlx::Postgres;
 
+use chrono::{Datelike, TimeZone, Utc};
+
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
-use infra::TenantTx;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -102,12 +103,12 @@ fn default_limit() -> i64 {
 }
 
 /// `period=YYYY-MM` → (nhãn, start, end, số ngày), theo UTC như Nest.
-fn resolve_period(period: &str) -> Result<(String, DateTime<Utc>, DateTime<Utc>, i64), ApiError> {
-    let now = Utc::now();
+fn resolve_period(period: &str) -> Result<(String, DbTime, DbTime, i64), ApiError> {
+    let now = DbTime::now();
     let raw = period.trim();
 
     let (year, month) = if raw.is_empty() {
-        (now.year(), now.month())
+        (now.inner().year(), now.inner().month())
     } else {
         let bytes = raw.as_bytes();
         let format_ok = raw.len() == 7
@@ -150,13 +151,13 @@ fn resolve_period(period: &str) -> Result<(String, DateTime<Utc>, DateTime<Utc>,
 
     Ok((
         format!("{year}-{month:02}"),
-        start,
-        end,
+        DbTime::from(start),
+        DbTime::from(end),
         (end - start).num_days(),
     ))
 }
 
-fn iso(value: DateTime<Utc>) -> String {
+fn iso(value: DbTime) -> String {
     value.to_rfc3339()
 }
 
@@ -215,7 +216,7 @@ fn settings_response(
     name: &str,
     slug: &str,
     settings_json: Option<&str>,
-    updated_at: DateTime<Utc>,
+    updated_at: DbTime,
 ) -> Value {
     let mut value = json!({
         "id": "tenant-settings",
@@ -245,7 +246,7 @@ async fn get_settings(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let row: Option<(String, String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+    let row: Option<(String, String, Option<String>, DbTime)> = sqlx::query_as(
         r#"SELECT name, slug, settings_json, updated_at FROM "Tenant" WHERE id = $1 LIMIT 1"#,
     )
     .bind(&user.0.tenant_id)
@@ -314,7 +315,7 @@ async fn update_settings(
         .filter(|value| !value.is_empty());
     let settings_json = Value::Object(merged).to_string();
 
-    let row: (String, String, Option<String>, DateTime<Utc>) = sqlx::query_as(
+    let row: (String, String, Option<String>, DbTime) = sqlx::query_as(
         r#"UPDATE "Tenant" SET name = COALESCE($2, name), settings_json = $3, updated_at = now()
            WHERE id = $1 RETURNING name, slug, settings_json, updated_at"#,
     )
@@ -333,14 +334,7 @@ async fn update_settings(
 }
 
 /// `(id, key, enabled, description, created_at, updated_at)`.
-type FlagRow = (
-    String,
-    String,
-    bool,
-    Option<String>,
-    DateTime<Utc>,
-    DateTime<Utc>,
-);
+type FlagRow = (String, String, bool, Option<String>, DbTime, DbTime);
 
 fn flag_json(row: FlagRow) -> Value {
     let (id, key, enabled, description, created_at, updated_at) = row;
@@ -457,7 +451,7 @@ async fn create_flag(
     }
 
     let row: FlagRow = sqlx::query_as(
-        "INSERT INTO feature_flags (tenant_id, key, description, enabled) VALUES ($1, $2, $3, $4) \
+        "INSERT INTO feature_flags (tenant_id, key, description, enabled, id, updated_at) VALUES ($1, $2, $3, $4, gen_random_uuid(), now()) \
          RETURNING id, key, enabled, description, created_at, updated_at",
     )
     .bind(&user.0.tenant_id)
@@ -569,7 +563,7 @@ async fn bulk_flags(
     let mut items = Vec::with_capacity(body.flags.len());
     for flag in body.flags {
         let row: FlagRow = sqlx::query_as(
-            "INSERT INTO feature_flags (tenant_id, key, description, enabled) VALUES ($1, $2, $3, $4) \
+            "INSERT INTO feature_flags (tenant_id, key, description, enabled, id, updated_at) VALUES ($1, $2, $3, $4, gen_random_uuid(), now()) \
              ON CONFLICT (tenant_id, key) DO UPDATE SET \
                description = COALESCE(EXCLUDED.description, feature_flags.description), \
                enabled = EXCLUDED.enabled, updated_at = now() \
@@ -596,7 +590,7 @@ type AuditRow = (
     String,
     Option<String>,
     String,
-    DateTime<Utc>,
+    DbTime,
 );
 
 fn audit_json(row: Option<&str>) -> Value {
@@ -709,12 +703,12 @@ async fn audit_actions(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT DISTINCT action FROM system_audit_logs WHERE tenant_id = $1 ORDER BY action",
-    )
-    .bind(&user.0.tenant_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    // Nest `distinctActions` chạy raw SQL **không** lọc `tenant_id`, nên trả
+    // hành động của mọi tenant. Giữ đúng hành vi đó.
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT action FROM system_audit_logs ORDER BY action")
+            .fetch_all(&mut **tx)
+            .await?;
 
     Ok(Json(Value::Array(
         rows.into_iter()
@@ -742,6 +736,10 @@ async fn dashboard_stats(
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let total_orders = count(tx, "SELECT count(*) FROM orders WHERE deleted_at IS NULL")
+        .await
+        .unwrap_or(0);
 
     let open_orders = count(
         tx,
@@ -843,9 +841,11 @@ async fn dashboard_stats(
     .await
     .unwrap_or(0.0);
 
+    // Nest lọc chi phí **trong ngày** (`createdAt >= startOfDay`), không phải
+    // trong tháng; `revenueMonth` mới là tổng hoá đơn chưa PAID/VOID.
     let cost_month: f64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(amount), 0)::float8 FROM driver_expenses \
-         WHERE created_at >= date_trunc('month', now())",
+         WHERE created_at >= date_trunc('day', now())",
     )
     .fetch_one(&mut **tx)
     .await
@@ -864,7 +864,7 @@ async fn dashboard_stats(
     let avg_optimization = if delivered_total > 0 {
         format!(
             "{}%",
-            ((delivered_total as f64 / product_count.max(1) as f64) * 100.0).round() as i64
+            ((delivered_total as f64 / total_orders.max(1) as f64) * 100.0).round() as i64
         )
     } else {
         "—".to_string()
@@ -888,7 +888,9 @@ async fn dashboard_stats(
         "revenueMonth": revenue_month,
         "costMonth": cost_month,
         // Field cũ, giữ để không phá consumer khác.
-        "totalDeliveries": delivered_total,
+        // Nest: `totalDeliveries` = **tổng đơn** (không phải số đã giao), và
+        // `avgOptimization` = tỉ lệ đã giao / tổng đơn.
+        "totalDeliveries": total_orders,
         "activeVehicles": active_vehicles,
         "delayedTrips": late_orders,
         "avgOptimization": avg_optimization,
@@ -1178,13 +1180,7 @@ async fn report_costs(
 }
 
 /// `(id, vehicle_id, actual_distance_km, estimated_distance_km, created_at)`.
-type TripRow = (
-    String,
-    Option<String>,
-    Option<f64>,
-    Option<f64>,
-    DateTime<Utc>,
-);
+type TripRow = (String, Option<String>, Option<f64>, Option<f64>, DbTime);
 
 /// `(id, name, code, price_monthly, max_users, max_warehouses, max_vehicles,
 /// features_json, is_active)`.
@@ -1196,8 +1192,8 @@ type InvoiceRow = (
     String,
     Option<String>,
     f64,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    Option<DbTime>,
     String,
 );
 
@@ -1483,9 +1479,9 @@ async fn record_payment(
     .await?;
     let (total_amount, _) = invoice.ok_or(ApiError::NotFound)?;
 
-    let row: (String, String, String, f64, String, Option<String>, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO payment_transactions (tenant_id, invoice_id, amount, method, transaction_id, status) \
-         VALUES ($1, $2, $3, $4, $5, 'INITIATED') \
+    let row: (String, String, String, f64, String, Option<String>, DbTime) = sqlx::query_as(
+        "INSERT INTO payment_transactions (tenant_id, invoice_id, amount, method, transaction_id, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'INITIATED', gen_random_uuid(), now()) \
          RETURNING id, tenant_id, invoice_id, amount::float8, method, transaction_id, created_at",
     )
     .bind(&user.0.tenant_id)
@@ -1519,6 +1515,8 @@ async fn record_payment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use chrono::{DateTime, Utc};
 
     #[test]
     fn default_settings_match_nest() {
@@ -1573,7 +1571,7 @@ mod tests {
             "Demo",
             "demo",
             None,
-            DateTime::from_timestamp(0, 0).expect("epoch"),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
         );
         assert_eq!(
             value.get("id").and_then(Value::as_str),
@@ -1597,8 +1595,11 @@ mod tests {
     #[test]
     fn period_defaults_to_current_month() {
         let (label, start, end, days) = resolve_period("").expect("period");
-        let now = Utc::now();
-        assert_eq!(label, format!("{}-{:02}", now.year(), now.month()));
+        let now = DbTime::now();
+        assert_eq!(
+            label,
+            format!("{}-{:02}", now.inner().year(), now.inner().month())
+        );
         assert!(end > start);
         assert!((28..=31).contains(&days));
     }

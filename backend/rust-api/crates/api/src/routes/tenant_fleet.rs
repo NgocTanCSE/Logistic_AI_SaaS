@@ -9,7 +9,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,7 +21,8 @@ use crate::{
     state::AppState,
 };
 
-use infra::TenantTx;
+use chrono::Utc;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -123,12 +123,14 @@ type VehicleRow = (
     f64,
     f64,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
+    String,
+    Option<DbTime>,
 );
 
 const VEHICLE_SELECT: &str = "id, plate_number, \"type\", capacity_kg::float8, \
-     capacity_cbm::float8, status, created_at, updated_at";
+     capacity_cbm::float8, status, created_at, updated_at, tenant_id, deleted_at";
 
 fn vehicle_json(row: &VehicleRow) -> Value {
     json!({
@@ -140,6 +142,9 @@ fn vehicle_json(row: &VehicleRow) -> Value {
         "status": row.5,
         "createdAt": iso(row.6),
         "updatedAt": iso(row.7),
+        // Nest `vehicle.findMany` không `select` → trả cả hai cột.
+        "tenantId": row.8,
+        "deletedAt": opt_iso(row.9),
     })
 }
 
@@ -203,7 +208,7 @@ async fn vehicle_detail(
     let mut value = vehicle_json(&row);
 
     // 10 chuyến gần nhất, như Nest include `trips: take 10`.
-    let trips: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let trips: Vec<(String, String, Option<DbTime>)> = sqlx::query_as(
         "SELECT id, trip_code, departure_time FROM trips \
          WHERE vehicle_id = $1 ORDER BY created_at DESC LIMIT 10",
     )
@@ -275,8 +280,8 @@ async fn create_vehicle(
     }
 
     let row: VehicleRow = sqlx::query_as(&format!(
-        "INSERT INTO vehicles (plate_number, \"type\", capacity_kg, capacity_cbm, status) \
-         VALUES ($1, $2, $3, $4, 'AVAILABLE') RETURNING {VEHICLE_SELECT}"
+        "INSERT INTO vehicles (plate_number, \"type\", capacity_kg, capacity_cbm, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, 'AVAILABLE', gen_random_uuid(), now()) RETURNING {VEHICLE_SELECT}"
     ))
     .bind(plate)
     .bind(body.vehicle_type.trim())
@@ -410,8 +415,10 @@ async fn fleet_utilization(
     .fetch_one(&mut **tx)
     .await?;
 
+    // Nest trả `activeTrips / totalVehicles` **không làm tròn** và không có
+    // field `activeTrips`.
     let utilization = if total > 0 {
-        (active_trips as f64 / total as f64 * 1000.0).round() / 1000.0
+        active_trips as f64 / total as f64
     } else {
         0.0
     };
@@ -421,32 +428,46 @@ async fn fleet_utilization(
             "totalVehicles": total,
             "activeVehicles": ready,
             "utilization": utilization,
-            "activeTrips": active_trips,
         },
     })))
 }
 
-/// `(id, full_name, phone, license_class, status, license_expiry)`.
+/// `(id, user_full_name, phone, license_class, status, license_expiry, email)`.
+///
+/// Tên tài xế nằm ở `tenant_users.full_name`; bảng `drivers` chỉ có `user_id`
+/// (xem `packages/prisma-schemas/prisma/schema.prisma → model Driver`).
+/// `email` cần cho fallback `phone` giống Nest
+/// (`phone = user.phone || user.email || 'N/A'`).
 type DriverRow = (
     String,
     String,
     Option<String>,
     String,
     String,
-    DateTime<Utc>,
+    DbTime,
+    String,
 );
 
-fn driver_view(row: &DriverRow, vehicle: Option<String>) -> Value {
+/// Shape đúng như `drivers.controller.ts` của Nest: chỉ 7 field
+/// (`id, name, phone, licenseNumber, status, vehicleAssigned, currentLocation`).
+/// Rust trước đây thêm `fullName`/`licenseClass`/`licenseExpiry` — keys thừa làm
+/// parity lệch và portal Next không đọc.
+fn driver_view(row: &DriverRow, vehicle: Option<String>, location: Option<Value>) -> Value {
+    let phone = row
+        .2
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!row.6.trim().is_empty()).then(|| row.6.clone()))
+        .unwrap_or_else(|| "N/A".to_string());
+
     json!({
         "id": row.0,
         "name": row.1,
-        "fullName": row.1,
-        "phone": row.2,
+        "phone": phone,
         "licenseNumber": format!("{}-{}", row.3, row.0.chars().take(6).collect::<String>().to_uppercase()),
-        "licenseClass": row.3,
-        "licenseExpiry": iso(row.5),
         "status": row.4,
         "vehicleAssigned": vehicle,
+        "currentLocation": location,
     })
 }
 
@@ -462,10 +483,11 @@ async fn list_drivers(
 
     let pattern = format!("%{}%", query.term());
     let rows: Vec<DriverRow> = sqlx::query_as(
-        "SELECT d.id, d.full_name, u.phone, d.license_class, d.status, d.license_expiry \
+        "SELECT d.id, COALESCE(u.full_name, ''), u.phone, d.license_class, d.status, \
+                d.license_expiry, COALESCE(u.email, '') \
          FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id \
-         WHERE ($1 = '' OR d.status = $1) AND ($2 = '%%' OR d.full_name ILIKE $2) \
-         ORDER BY d.full_name ASC",
+         WHERE ($1 = '' OR d.status = $1) AND ($2 = '%%' OR u.full_name ILIKE $2) \
+         ORDER BY u.full_name ASC",
     )
     .bind(query.status.trim())
     .bind(&pattern)
@@ -482,7 +504,7 @@ async fn list_drivers(
         .bind(&row.0)
         .fetch_optional(&mut **tx)
         .await?;
-        items.push(driver_view(row, vehicle));
+        items.push(driver_view(row, vehicle, None));
     }
 
     Ok(Json(Value::Array(items)))
@@ -499,7 +521,8 @@ async fn driver_detail(
     let tx = tx_of(&mut guard)?;
 
     let row: Option<DriverRow> = sqlx::query_as(
-        "SELECT d.id, d.full_name, u.phone, d.license_class, d.status, d.license_expiry \
+        "SELECT d.id, COALESCE(u.full_name, ''), u.phone, d.license_class, d.status, \
+                d.license_expiry, COALESCE(u.email, '') \
          FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id WHERE d.id = $1 LIMIT 1",
     )
     .bind(&id)
@@ -507,8 +530,8 @@ async fn driver_detail(
     .await?;
     let row = row.ok_or(ApiError::NotFound)?;
 
-    let mut value = driver_view(&row, None);
-    let trips: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let mut value = driver_view(&row, None, None);
+    let trips: Vec<(String, String, Option<DbTime>)> = sqlx::query_as(
         "SELECT id, trip_code, departure_time FROM trips WHERE driver_id = $1 \
          ORDER BY created_at DESC LIMIT 10",
     )
@@ -595,22 +618,26 @@ async fn create_driver(
         .filter(|value| !value.is_empty())
         .unwrap_or("C");
 
-    let expiry = match body.license_expiry.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => chrono::DateTime::parse_from_rfc3339(raw)
-            .map_err(|_| ApiError::BadRequest("licenseExpiry không hợp lệ.".to_string()))?
-            .with_timezone(&Utc),
-        _ => Utc::now() + chrono::Duration::days(365 * 5),
+    let expiry: DbTime = match body.license_expiry.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => DbTime::from(
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map_err(|_| ApiError::BadRequest("licenseExpiry không hợp lệ.".to_string()))?
+                .with_timezone(&Utc),
+        ),
+        _ => DbTime::now() + chrono::Duration::days(365 * 5),
     };
-    if expiry < Utc::now() {
+    if expiry < DbTime::now() {
         return Err(ApiError::BadRequest(
             "Bằng lái đã hết hạn, không tạo hồ sơ được.".to_string(),
         ));
     }
 
     let row: DriverRow = sqlx::query_as(
-        "INSERT INTO drivers (user_id, license_class, license_expiry, status) \
-         VALUES ($1, $2, $3, 'AVAILABLE') \
-         RETURNING id, full_name, NULL::text, license_class, status, license_expiry",
+        "INSERT INTO drivers (user_id, license_class, license_expiry, status, id, updated_at) \
+         VALUES ($1, $2, $3, 'AVAILABLE', gen_random_uuid(), now()) \
+         RETURNING id, (SELECT full_name FROM tenant_users WHERE id = $1), NULL::text, \
+                   license_class, status, license_expiry, \
+                   (SELECT COALESCE(email, '') FROM tenant_users WHERE id = $1)",
     )
     .bind(&user_id)
     .bind(license_class)
@@ -624,7 +651,7 @@ async fn create_driver(
         _ => ApiError::Database(error),
     })?;
 
-    Ok(Json(driver_view(&row, None)))
+    Ok(Json(driver_view(&row, None, None)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -678,7 +705,9 @@ async fn update_driver(
            license_expiry = COALESCE($3, license_expiry), \
            status = COALESCE($4, status), updated_at = now() \
          WHERE id = $1 \
-         RETURNING id, full_name, NULL::text, license_class, status, license_expiry",
+         RETURNING id, (SELECT full_name FROM tenant_users WHERE id = $1), NULL::text, \
+                   license_class, status, license_expiry, \
+                   (SELECT COALESCE(email, '') FROM tenant_users WHERE id = $1)",
     )
     .bind(&id)
     .bind(body.license_class.as_deref().map(str::trim))
@@ -688,7 +717,7 @@ async fn update_driver(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(driver_view(&row, None))),
+        Some(row) => Ok(Json(driver_view(&row, None, None))),
         None => Err(ApiError::NotFound),
     }
 }
@@ -699,8 +728,8 @@ type TripLogRow = (
     String,
     Option<String>,
     String,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
+    Option<DbTime>,
+    Option<DbTime>,
     Option<f64>,
 );
 
@@ -814,9 +843,9 @@ async fn insert_expense(
     category: &str,
     note: Option<String>,
 ) -> Result<Value, ApiError> {
-    let row: (String, f64, String, Option<String>, String, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO driver_expenses (driver_id, trip_id, amount, category, note, status) \
-         VALUES ($1, $2, $3, $4, $5, 'PENDING') \
+    let row: (String, f64, String, Option<String>, String, DbTime) = sqlx::query_as(
+        "INSERT INTO driver_expenses (driver_id, trip_id, amount, category, note, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'PENDING', gen_random_uuid(), now()) \
          RETURNING id, amount::float8, category, note, status, created_at",
     )
     .bind(driver_id)
@@ -969,20 +998,28 @@ async fn list_shipments(
     let tx = tx_of(&mut guard)?;
 
     let status = query.status.trim();
-    let filter = match status {
-        "ACTIVE" => "AND t.status IN ('DISPATCHED','IN_PROGRESS','IN_TRANSIT','STARTED')",
-        "" => "",
-        _ => "AND t.status = $1",
+    // Số thứ tự tham số phải khớp số `bind`: `$1` chỉ tồn tại khi lọc theo một
+    // trạng thái cụ thể, còn `LIMIT` luôn là tham số cuối. Dùng `$2` cố định
+    // trong khi chỉ bind một tham số làm PostgreSQL trả 500
+    // ("bind message supplies 1 parameters, but prepared statement requires 2").
+    let (filter, limit_placeholder) = match status {
+        "ACTIVE" => (
+            "AND t.status IN ('DISPATCHED','IN_PROGRESS','IN_TRANSIT','STARTED')",
+            "$1",
+        ),
+        "" => ("", "$1"),
+        _ => ("AND t.status = $1", "$2"),
     };
 
     let sql = format!(
-        "SELECT t.id, t.trip_code, t.status, d.full_name, v.plate_number, \
+        "SELECT t.id, t.trip_code, t.status, COALESCE(u.full_name, ''), v.plate_number, \
                 t.departure_time, t.return_time \
          FROM trips t \
          LEFT JOIN drivers d ON d.id = t.driver_id \
+         LEFT JOIN tenant_users u ON u.id = d.user_id \
          LEFT JOIN vehicles v ON v.id = t.vehicle_id \
          WHERE TRUE {filter} \
-         ORDER BY t.created_at DESC LIMIT $2"
+         ORDER BY t.created_at DESC LIMIT {limit_placeholder}"
     );
 
     let mut request = sqlx::query_as::<
@@ -993,8 +1030,8 @@ async fn list_shipments(
             String,
             Option<String>,
             Option<String>,
-            Option<DateTime<Utc>>,
-            Option<DateTime<Utc>>,
+            Option<DbTime>,
+            Option<DbTime>,
         ),
     >(&sql);
     if status != "ACTIVE" && !status.is_empty() {
@@ -1004,6 +1041,26 @@ async fn list_shipments(
         .bind(query.limit.clamp(1, 100))
         .fetch_all(&mut **tx)
         .await?;
+
+    // Điểm dừng theo chuyến để suy `origin`/`destination` như Nest.
+    let trip_ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+    let mut stops_by_trip: std::collections::HashMap<String, Vec<(String, Option<String>)>> =
+        std::collections::HashMap::new();
+    if !trip_ids.is_empty() {
+        let stop_rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT trip_id, stop_type, address FROM trip_stops \
+             WHERE trip_id = ANY($1) ORDER BY sequence ASC",
+        )
+        .bind(&trip_ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (trip_id, kind, address) in stop_rows {
+            stops_by_trip
+                .entry(trip_id)
+                .or_default()
+                .push((kind, Some(address)));
+        }
+    }
 
     let items: Vec<Value> = rows
         .into_iter()
@@ -1018,11 +1075,29 @@ async fn list_shipments(
             } else {
                 20
             };
+            // Nest suy `origin`/`destination` từ điểm dừng PICKUP/DELIVERY.
+            let stops: Vec<(String, Option<String>)> =
+                stops_by_trip.get(&id).cloned().unwrap_or_default();
+            let origin = stops
+                .iter()
+                .find(|(kind, _)| kind == "PICKUP")
+                .or_else(|| stops.first())
+                .and_then(|(_, address)| address.clone())
+                .unwrap_or_else(|| "—".to_string());
+            let destination = stops
+                .iter()
+                .rev()
+                .find(|(kind, _)| kind == "DELIVERY")
+                .or_else(|| stops.last())
+                .and_then(|(_, address)| address.clone())
+                .unwrap_or_else(|| "—".to_string());
             json!({
                 "id": id,
                 "trackingNumber": code,
                 "driver": driver.unwrap_or_else(|| "Unassigned".to_string()),
                 "vehicle": plate.unwrap_or_else(|| "—".to_string()),
+                "origin": origin,
+                "destination": destination,
                 "status": state,
                 "progress": progress,
                 "eta": opt_iso(returned.or(departure)),
@@ -1033,82 +1108,129 @@ async fn list_shipments(
     Ok(Json(json!({ "data": items })))
 }
 
+/// `GET /logistics/reports/trips` — đúng `getTripReport(range)` của Nest:
+/// đếm chuyến theo `range` ngày gần nhất (mặc định 7).
 async fn report_trips(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    Query(query): Query<ReportQuery>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let rows: Vec<(String, i64, f64)> = sqlx::query_as(
-        "SELECT status, count(*)::int8, COALESCE(sum(actual_distance_km), 0)::float8 \
-         FROM trips GROUP BY status ORDER BY status",
-    )
-    .fetch_all(&mut **tx)
-    .await?;
+    let range = query.normalised();
+    let since = chrono::Utc::now() - chrono::Duration::days(range.days());
 
-    let by_status: Vec<Value> = rows
-        .into_iter()
-        .map(|(status, count, distance)| {
-            json!({ "status": status, "count": count, "distanceKm": distance })
-        })
-        .collect();
-
-    let (total, completed, distance): (i64, i64, f64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE status = 'COMPLETED'), \
-                COALESCE(sum(actual_distance_km), 0)::float8 FROM trips",
+    let (total, completed, in_transit, cancelled): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), \
+                count(*) FILTER (WHERE status = 'COMPLETED'), \
+                count(*) FILTER (WHERE status IN ('IN_PROGRESS','IN_TRANSIT')), \
+                count(*) FILTER (WHERE status = 'CANCELLED') \
+         FROM trips WHERE created_at >= $1",
     )
+    .bind(since)
     .fetch_one(&mut **tx)
     .await?;
 
     Ok(Json(json!({
+        "range": range.raw(),
         "total": total,
         "completed": completed,
-        "completionRate": if total > 0 { ((completed as f64 / total as f64) * 1000.0).round() / 10.0 } else { 0.0 },
-        "distanceKm": distance,
-        "byStatus": by_status,
+        "inTransit": in_transit,
+        "cancelled": cancelled,
     })))
 }
 
+/// `GET /logistics/reports/fleet` — đúng `getFleetReport(range)` của Nest.
 async fn report_fleet(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    Query(query): Query<ReportQuery>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let rows: Vec<(String, String, String, i64, f64)> = sqlx::query_as(
-        "SELECT v.id, v.plate_number, v.status, count(t.id)::int8, \
-                COALESCE(sum(t.actual_distance_km), 0)::float8 \
-         FROM vehicles v LEFT JOIN trips t ON t.vehicle_id = v.id \
-         WHERE v.deleted_at IS NULL GROUP BY v.id ORDER BY v.plate_number",
+    let range = query.normalised();
+    let since = chrono::Utc::now() - chrono::Duration::days(range.days());
+
+    let (total_drivers, active_drivers): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE status = 'AVAILABLE') FROM drivers",
     )
-    .fetch_all(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
 
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|(id, plate, status, trips, distance)| {
-            json!({
-                "id": id,
-                "plateNumber": plate,
-                "status": status,
-                "trips": trips,
-                "distanceKm": distance,
-            })
-        })
-        .collect();
+    let (total_vehicles, active_vehicles): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE status IN ('AVAILABLE','IN_USE')) FROM vehicles",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
 
-    Ok(Json(json!({ "data": items })))
+    let (distance, cargo): (f64, f64) = sqlx::query_as(
+        "SELECT COALESCE(sum(actual_distance_km), 0)::float8, \
+                COALESCE(sum(total_weight_kg), 0)::float8 \
+         FROM trips WHERE created_at >= $1",
+    )
+    .bind(since)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(Json(json!({
+        "range": range.raw(),
+        "drivers": { "total": total_drivers, "active": active_drivers },
+        "vehicles": { "total": total_vehicles, "active": active_vehicles },
+        "totalDistanceKm": distance,
+        "totalCargoWeightKg": cargo,
+    })))
+}
+
+/// `?range=7d|30d|...` — Nest chỉ `parseInt(range)` nên lấy phần số đầu tiên.
+#[derive(Debug, Deserialize)]
+struct ReportQuery {
+    #[serde(default)]
+    range: String,
+}
+
+struct NormalisedRange {
+    days: i64,
+    raw: String,
+}
+
+impl NormalisedRange {
+    fn days(&self) -> i64 {
+        self.days
+    }
+    fn raw(&self) -> String {
+        self.raw.clone()
+    }
+}
+
+impl ReportQuery {
+    /// Nest khai báo `@Query("range") range: string = "7d"`, nên thiếu tham số
+    /// thì `range` vẫn là `"7d"`.
+    fn normalised(&self) -> NormalisedRange {
+        let raw = if self.range.trim().is_empty() {
+            "7d".to_string()
+        } else {
+            self.range.trim().to_string()
+        };
+        let days = raw
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<i64>()
+            .unwrap_or(7);
+        NormalisedRange { days, raw }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
 
     #[test]
     fn vehicle_status_matches_the_documented_set() {
@@ -1136,11 +1258,17 @@ mod tests {
             Some("0900000000".to_string()),
             "C".to_string(),
             "AVAILABLE".to_string(),
-            DateTime::from_timestamp(0, 0).expect("epoch"),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
+            "a@demo.vn".to_string(),
         );
-        let value = driver_view(&row, None);
+        let value = driver_view(&row, None, None);
         assert_eq!(value["licenseNumber"], "C-ABCDEF");
         assert_eq!(value["name"], "Nguyễn Văn A");
         assert!(value["vehicleAssigned"].is_null());
+        // Shape giống Nest: không trả `fullName`/`licenseClass`/`licenseExpiry`.
+        assert!(value.get("fullName").is_none());
+        assert!(value.get("licenseClass").is_none());
+        // `phone` fallback sang email khi thiếu số.
+        assert_eq!(value["phone"], "0900000000");
     }
 }

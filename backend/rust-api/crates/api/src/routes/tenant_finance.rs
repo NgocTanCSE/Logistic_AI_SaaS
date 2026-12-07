@@ -4,11 +4,10 @@
 //! đọc Excel ngân hàng) thì từ chối tường minh thay vì trả dữ liệu giả.
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Multipart, Path, Query, State},
     routing::{get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,11 +16,13 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{guard, iso, opt_iso, page, tx_of, PageQuery},
+    routes::support::{camelize, guard, iso, opt_iso, page, tx_of, PageQuery},
     state::AppState,
+    storage,
 };
 
-use infra::TenantTx;
+use chrono::Utc;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[
     "GET /api/v1/public/{trackingCode}",
@@ -127,10 +128,7 @@ pub fn protected_router() -> Router<AppState> {
         .route("/mobile/scan-logs", post(create_scan_log))
         .route("/mobile/sync", get(mobile_sync))
         .route("/mobile/wallet", get(mobile_wallet))
-        .route(
-            "/mobile/uploads/pod/{delivery_id}",
-            post(upload_pod_pending),
-        )
+        .route("/mobile/uploads/pod/{delivery_id}", post(upload_pod))
         .route(
             "/driver-app/deliveries/{id}/check-in",
             post(delivery_check_in),
@@ -156,14 +154,12 @@ struct ListQuery {
     q: String,
     #[serde(rename = "driverId", default)]
     driver_id: String,
-    #[serde(default = "one")]
-    page: i64,
+    /// `None` khi client không truyền `?page=`. Nest phân biệt `undefined` với
+    /// số mặc định nên shape trả về khác nhau; phải giữ được sự khác biệt này.
+    #[serde(default)]
+    page: Option<i64>,
     #[serde(default = "twenty")]
     limit: i64,
-}
-
-fn one() -> i64 {
-    1
 }
 
 fn twenty() -> i64 {
@@ -173,7 +169,7 @@ fn twenty() -> i64 {
 impl ListQuery {
     fn page_query(&self) -> PageQuery {
         PageQuery {
-            page: self.page,
+            page: self.page.unwrap_or(1).max(1),
             limit: self.limit,
         }
     }
@@ -189,40 +185,45 @@ impl ListQuery {
 type CodRow = (
     String,
     String,
-    Option<String>,
-    Option<String>,
     f64,
     f64,
     f64,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
+    String,
+    Option<String>,
+    Option<Value>,
 );
 
 fn cod_json(row: &CodRow) -> Value {
     json!({
         "id": row.0,
         "driverId": row.1,
-        "driverName": row.2,
-        "plateNumber": row.3,
-        "totalCodCollected": row.4,
-        "totalExpensesDeducted": row.5,
-        "amountRemitted": row.6,
-        "status": row.7,
-        "createdAt": iso(row.8),
-        "updatedAt": iso(row.9),
+        "totalCodCollected": row.2,
+        "totalExpensesDeducted": row.3,
+        "amountRemitted": row.4,
+        "status": row.5,
+        "createdAt": iso(row.6),
+        "updatedAt": iso(row.7),
+        // Nest `codRemittance.findMany` không `select` → trả đủ cột + `driver`.
+        "tenantId": row.8,
+        "qrCodeToken": row.9,
+        "driver": row.10.clone().map_or(Value::Null, camelize),
     })
 }
 
 async fn cod_row(tx: &mut Transaction<'static, Postgres>, id: &str) -> Result<CodRow, ApiError> {
     sqlx::query_as(
-        "SELECT r.id, r.driver_id, d.full_name, v.plate_number, \
-                r.total_cod_collected::float8, r.total_expenses_deducted::float8, \
-                r.amount_remitted::float8, r.status, r.created_at, r.updated_at \
-         FROM cod_remittances r \
-         LEFT JOIN drivers d ON d.id = r.driver_id \
-         LEFT JOIN vehicles v ON v.id = d.vehicle_id \
-         WHERE r.id = $1 LIMIT 1",
+        "SELECT r.id, r.driver_id, r.total_cod_collected::float8, \
+                r.total_expenses_deducted::float8, r.amount_remitted::float8, \
+                r.status, r.created_at, r.updated_at, r.tenant_id, r.qr_code_token, \
+                (SELECT to_jsonb(d) || jsonb_build_object(
+                          'user', (SELECT (to_jsonb(u) - 'password_hash' - 'reset_token'
+                                                   - 'reset_token_expiry')
+                                   FROM tenant_users u WHERE u.id = d.user_id))
+                 FROM drivers d WHERE d.id = r.driver_id) AS driver_json \
+         FROM cod_remittances r WHERE r.id = $1 LIMIT 1",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -245,15 +246,20 @@ async fn list_cod(
     let pattern = format!("%{}%", query.q.trim());
 
     let rows: Vec<CodRow> = sqlx::query_as(
-        "SELECT r.id, r.driver_id, d.full_name, v.plate_number, \
-                r.total_cod_collected::float8, r.total_expenses_deducted::float8, \
-                r.amount_remitted::float8, r.status, r.created_at, r.updated_at \
+        "SELECT r.id, r.driver_id, r.total_cod_collected::float8, \
+                r.total_expenses_deducted::float8, r.amount_remitted::float8, \
+                r.status, r.created_at, r.updated_at, r.tenant_id, r.qr_code_token, \
+                (SELECT to_jsonb(d) || jsonb_build_object(
+                          'user', (SELECT (to_jsonb(u) - 'password_hash' - 'reset_token'
+                                                   - 'reset_token_expiry')
+                                   FROM tenant_users u WHERE u.id = d.user_id))
+                 FROM drivers d WHERE d.id = r.driver_id) AS driver_json \
          FROM cod_remittances r \
          LEFT JOIN drivers d ON d.id = r.driver_id \
-         LEFT JOIN vehicles v ON v.id = d.vehicle_id \
+         LEFT JOIN tenant_users u ON u.id = d.user_id \
          WHERE ($1 = '' OR r.status = $1) AND ($2 = '' OR r.driver_id = $2) \
-           AND ($3 = '%%' OR d.full_name ILIKE $3) \
-         ORDER BY r.created_at DESC LIMIT $4 OFFSET $5",
+           AND ($3 = '%%' OR u.full_name ILIKE $3) \
+         ORDER BY r.id DESC LIMIT $4 OFFSET $5",
     )
     .bind(status)
     .bind(driver_id)
@@ -264,9 +270,11 @@ async fn list_cod(
     .await?;
 
     let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cod_remittances r LEFT JOIN drivers d ON d.id = r.driver_id \
+        "SELECT count(*) FROM cod_remittances r \
+         LEFT JOIN drivers d ON d.id = r.driver_id \
+         LEFT JOIN tenant_users u ON u.id = d.user_id \
          WHERE ($1 = '' OR r.status = $1) AND ($2 = '' OR r.driver_id = $2) \
-           AND ($3 = '%%' OR d.full_name ILIKE $3)",
+           AND ($3 = '%%' OR u.full_name ILIKE $3)",
     )
     .bind(status)
     .bind(driver_id)
@@ -275,13 +283,20 @@ async fn list_cod(
     .await?;
 
     let items: Vec<Value> = rows.iter().map(cod_json).collect();
-    // Nest trả `{data, total, page, limit}` (không có totalPages) cho route
-    // logistics/finance; vẫn kèm meta đầy đủ để FE mới dùng chung được.
+    // Nest `getRemittances` trả `{data, total, page, limit}`; `params.page` là
+    // `undefined` khi client không truyền nên `page` bị bỏ khỏi JSON. Chỉ trả
+    // `page` khi thực sự có tham số để giữ đúng shape.
+    if query.page.is_some() {
+        return Ok(Json(json!({
+            "data": items,
+            "total": total,
+            "page": page_query.page.max(1),
+            "limit": page_query.limit(),
+        })));
+    }
     Ok(Json(json!({
         "data": items,
-        "meta": page_query.meta(total),
         "total": total,
-        "page": page_query.page.max(1),
         "limit": page_query.limit(),
     })))
 }
@@ -329,10 +344,10 @@ async fn set_cod_status(
     }
 
     let current = cod_row(tx, id).await?;
-    if current.7 != next && !cod_transition(&current.7, next) {
+    let status = current.5.as_str();
+    if status != next && !cod_transition(status, next) {
         return Err(ApiError::BadRequest(format!(
-            "Không chuyển quyết toán từ {} sang {next}.",
-            current.7
+            "Không chuyển quyết toán từ {status} sang {next}."
         )));
     }
 
@@ -419,39 +434,37 @@ async fn cod_status(
 // Chi phí tài xế
 // ---------------------------------------------------------------------------
 
-/// `(id, driver_id, driver_name, trip_id, trip_code, amount, category, note,
-/// status, created_at)`.
-#[allow(clippy::type_complexity)]
-type ExpenseRow = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    f64,
-    String,
-    Option<String>,
-    String,
-    DateTime<Utc>,
-);
+/// `(expense_json, driver_json, trip_json)`.
+///
+/// Nest `driverExpense.findMany` không `select` nên trả **toàn bộ** cột
+/// (`receiptImageUrl`, `fuelCost`, `syncVersion`, `tenantId`…), kèm
+/// `driver.user` và `trip`. `to_jsonb(e)` giữ đúng mọi cột hiện có thay vì liệt
+/// kê tay rồi lệch mỗi khi schema thêm cột.
+type ExpenseRow = (Value, Option<Value>, Option<Value>);
 
 fn expense_json(row: &ExpenseRow) -> Value {
-    json!({
-        "id": row.0,
-        "driverId": row.1,
-        "driverName": row.2,
-        "tripId": row.3,
-        "tripCode": row.4,
-        "amount": row.5,
-        "category": row.6,
-        "note": row.7,
-        "status": row.8,
-        "createdAt": iso(row.9),
-    })
+    let (expense, driver, trip) = row;
+    let mut value = camelize(expense.clone());
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "driver".to_string(),
+            driver.clone().map_or(Value::Null, camelize),
+        );
+        object.insert(
+            "trip".to_string(),
+            trip.clone().map_or(Value::Null, camelize),
+        );
+    }
+    value
 }
 
-const EXPENSE_SELECT: &str = "e.id, e.driver_id, d.full_name, e.trip_id, t.trip_code, \
-     e.amount::float8, e.category, e.note, e.status, e.created_at";
+const EXPENSE_SELECT: &str = r#"to_jsonb(e) AS expense_json,
+     (SELECT to_jsonb(d) || jsonb_build_object(
+               'user', (SELECT (to_jsonb(u) - 'password_hash' - 'reset_token'
+                                        - 'reset_token_expiry')
+                        FROM tenant_users u WHERE u.id = d.user_id))
+      FROM drivers d WHERE d.id = e.driver_id) AS driver_json,
+     (SELECT to_jsonb(t) FROM trips t WHERE t.id = e.trip_id) AS trip_json"#;
 
 async fn list_expenses(
     _state: State<AppState>,
@@ -464,10 +477,7 @@ async fn list_expenses(
     let tx = tx_of(&mut guard)?;
 
     let rows: Vec<ExpenseRow> = sqlx::query_as(&format!(
-        "SELECT {EXPENSE_SELECT} \
-         FROM driver_expenses e \
-         LEFT JOIN drivers d ON d.id = e.driver_id \
-         LEFT JOIN trips t ON t.id = e.trip_id \
+        "SELECT {EXPENSE_SELECT} FROM driver_expenses e \
          WHERE ($1 = '' OR e.driver_id = $1) AND ($2 = '' OR e.status = $2) \
          ORDER BY e.created_at DESC LIMIT 200"
     ))
@@ -528,9 +538,7 @@ async fn expense_decision(
         .await?;
 
     let row: ExpenseRow = sqlx::query_as(&format!(
-        "SELECT {EXPENSE_SELECT} FROM driver_expenses e \
-         LEFT JOIN drivers d ON d.id = e.driver_id \
-         LEFT JOIN trips t ON t.id = e.trip_id WHERE e.id = $1 LIMIT 1"
+        "SELECT {EXPENSE_SELECT} FROM driver_expenses e WHERE e.id = $1 LIMIT 1"
     ))
     .bind(&id)
     .fetch_one(&mut **tx)
@@ -543,12 +551,15 @@ async fn expense_decision(
 // SOS
 // ---------------------------------------------------------------------------
 
-/// `(id, sos_code, driver_id, driver_name, driver_phone, trip_id, trip_code,
-/// message, status, created_at, updated_at)`.
+/// `(id, driver_id, driver_name, driver_phone, trip_id, trip_code, message,
+/// status, created_at, updated_at)`.
+///
+/// Bảng `sos_alerts` **không có** `sos_code` (xem Prisma `model SosAlert`);
+/// mã `SOS-xxxx` chỉ là quy ước hiển thị ở UI. Tên tài xế nằm ở `tenant_users`,
+/// không phải `drivers`.
 #[allow(clippy::type_complexity)]
 type SosRow = (
     String,
-    Option<String>,
     String,
     Option<String>,
     Option<String>,
@@ -556,27 +567,26 @@ type SosRow = (
     Option<String>,
     Option<String>,
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
 );
 
 fn sos_json(row: &SosRow) -> Value {
     json!({
         "id": row.0,
-        "sosCode": row.1,
-        "driverId": row.2,
-        "driverName": row.3,
-        "driverPhone": row.4,
-        "tripId": row.5,
-        "tripCode": row.6,
-        "message": row.7,
-        "status": row.8,
-        "createdAt": iso(row.9),
-        "updatedAt": iso(row.10),
+        "driverId": row.1,
+        "driverName": row.2,
+        "driverPhone": row.3,
+        "tripId": row.4,
+        "tripCode": row.5,
+        "message": row.6,
+        "status": row.7,
+        "createdAt": iso(row.8),
+        "updatedAt": iso(row.9),
     })
 }
 
-const SOS_SELECT: &str = "s.id, s.sos_code, s.driver_id, d.full_name, u.phone, \
+const SOS_SELECT: &str = "s.id, s.driver_id, COALESCE(u.full_name, ''), u.phone, \
      s.trip_id, t.trip_code, s.message, s.status, s.created_at, s.updated_at";
 
 const SOS_FROM: &str = "sos_alerts s \
@@ -614,11 +624,8 @@ async fn list_sos(
             .await?;
 
     let items: Vec<Value> = rows.iter().map(sos_json).collect();
-    Ok(Json(json!({
-        "data": items,
-        "meta": page_query.meta(total),
-        "total": total,
-    })))
+    // Nest chỉ trả `{data, meta}` — `total` phẳng là key thừa.
+    Ok(page(items, total, &page_query))
 }
 
 async fn sos_detail(
@@ -688,8 +695,8 @@ async fn create_sos(
 
     let row: Option<SosRow> = sqlx::query_as(&format!(
         "WITH inserted AS ( \
-           INSERT INTO sos_alerts (driver_id, trip_id, message, status) \
-           VALUES ($1, $2, $3, 'OPEN') RETURNING * \
+           INSERT INTO sos_alerts (driver_id, trip_id, message, status, id, updated_at) \
+           VALUES ($1, $2, $3, 'OPEN', gen_random_uuid(), now()) RETURNING * \
          ) SELECT {SOS_SELECT} FROM inserted s \
          LEFT JOIN drivers d ON d.id = s.driver_id \
          LEFT JOIN tenant_users u ON u.id = d.user_id \
@@ -813,40 +820,53 @@ async fn sos_resolve_patch(
 // Trả hàng (góc nhìn vận tải: nhận hàng hoàn, tạo chuyến lấy)
 // ---------------------------------------------------------------------------
 
-/// `(id, return_code, order_id, tracking_code, status, return_type,
-/// pickup_address, pickup_scheduled_at, picked_up_at, created_at)`.
-#[allow(clippy::type_complexity)]
-type LogisticsReturnRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    String,
-    Option<String>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    DateTime<Utc>,
-);
+/// Một dòng `return_requests` đầy đủ + các quan hệ Nest `include`.
+///
+/// Nest `returnRequest.findMany` không `select`, nên trả **toàn bộ** cột; kèm
+/// `order` (chỉ `trackingCode`/`recipientName`), `reason` (full), `items` (full)
+/// và `pickupDriver` (full `drivers` + `user.fullName`). Dùng `to_jsonb` để
+/// không phải liệt kê tay từng cột khi schema thêm cột.
+const LOGISTICS_RETURN_SELECT: &str = r#"
+    SELECT to_jsonb(r) AS request,
+           CASE WHEN o.id IS NULL THEN NULL ELSE jsonb_build_object(
+             'trackingCode', o.tracking_code, 'recipientName', o.recipient_name
+           ) END AS order_json,
+           (SELECT to_jsonb(rr) FROM return_reasons rr WHERE rr.id = r.reason_id) AS reason_json,
+           COALESCE((SELECT jsonb_agg(to_jsonb(i))
+                     FROM return_items i WHERE i.return_request_id = r.id),
+                    '[]'::jsonb) AS items_json,
+           CASE WHEN pd.id IS NULL THEN NULL ELSE
+             to_jsonb(pd) || jsonb_build_object(
+               'user', (SELECT jsonb_build_object('fullName', u.full_name)
+                        FROM tenant_users u WHERE u.id = pd.user_id))
+           END AS pickup_driver_json
+    FROM return_requests r
+    LEFT JOIN orders o ON o.id = r.order_id
+    LEFT JOIN drivers pd ON pd.id = r.pickup_driver_id
+"#;
 
-fn logistics_return_json(row: &LogisticsReturnRow) -> Value {
-    json!({
-        "id": row.0,
-        "returnCode": row.1,
-        "orderId": row.2,
-        "trackingCode": row.3,
-        "status": row.4,
-        "returnType": row.5,
-        "pickupAddress": row.6,
-        "pickupScheduledAt": opt_iso(row.7),
-        "pickedUpAt": opt_iso(row.8),
-        "createdAt": iso(row.9),
-    })
+type ReturnJoinRow = (Value, Option<Value>, Option<Value>, Value, Option<Value>);
+
+fn logistics_return_json(row: &ReturnJoinRow) -> Value {
+    let (request, order, reason, items, pickup_driver) = row;
+    let mut value = camelize(request.clone());
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "order".to_string(),
+            order.clone().map_or(Value::Null, camelize),
+        );
+        object.insert(
+            "reason".to_string(),
+            reason.clone().map_or(Value::Null, camelize),
+        );
+        object.insert("items".to_string(), camelize(items.clone()));
+        object.insert(
+            "pickupDriver".to_string(),
+            pickup_driver.clone().map_or(Value::Null, camelize),
+        );
+    }
+    value
 }
-
-const LOGISTICS_RETURN_SELECT: &str =
-    "r.id, r.return_code, r.order_id, o.tracking_code, r.status, \
-     r.return_type, r.pickup_address, r.pickup_scheduled_at, r.picked_up_at, r.created_at";
 
 async fn list_logistics_returns(
     _state: State<AppState>,
@@ -860,10 +880,10 @@ async fn list_logistics_returns(
     let page_query = query.page_query();
     let status = query.status.trim();
 
-    let rows: Vec<LogisticsReturnRow> = sqlx::query_as(&format!(
-        "SELECT {LOGISTICS_RETURN_SELECT} FROM return_requests r \
-         LEFT JOIN orders o ON o.id = r.order_id \
-         WHERE ($1 = '' OR r.status = $1) ORDER BY r.created_at DESC LIMIT $2 OFFSET $3"
+    let rows: Vec<ReturnJoinRow> = sqlx::query_as(&format!(
+        "{LOGISTICS_RETURN_SELECT} \
+         WHERE ($1 = '' OR r.status = $1) \
+         ORDER BY r.created_at DESC LIMIT $2 OFFSET $3"
     ))
     .bind(status)
     .bind(page_query.limit())
@@ -885,10 +905,9 @@ async fn list_logistics_returns(
 async fn logistics_return_row(
     tx: &mut Transaction<'static, Postgres>,
     id: &str,
-) -> Result<LogisticsReturnRow, ApiError> {
+) -> Result<ReturnJoinRow, ApiError> {
     sqlx::query_as(&format!(
-        "SELECT {LOGISTICS_RETURN_SELECT} FROM return_requests r \
-         LEFT JOIN orders o ON o.id = r.order_id WHERE r.id = $1 LIMIT 1"
+        "{LOGISTICS_RETURN_SELECT} WHERE r.id = $1 LIMIT 1"
     ))
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -910,6 +929,24 @@ async fn logistics_return_detail(
     )))
 }
 
+/// Trạng thái hiện tại của một dòng `return_requests` đã join.
+fn return_status(row: &ReturnJoinRow) -> String {
+    row.0
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `order_id` của dòng `return_requests` đã join.
+fn return_order_id(row: &ReturnJoinRow) -> String {
+    row.0
+        .get("order_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
 async fn confirm_pickup(
     _state: State<AppState>,
     user: AuthUser,
@@ -921,10 +958,10 @@ async fn confirm_pickup(
     let tx = tx_of(&mut guard)?;
 
     let row = logistics_return_row(tx, &id).await?;
-    if !matches!(row.4.as_str(), "PICKUP_SCHEDULED" | "APPROVED") {
+    let status = return_status(&row);
+    if !matches!(status.as_str(), "PICKUP_SCHEDULED" | "APPROVED") {
         return Err(ApiError::BadRequest(format!(
-            "Không xác nhận lấy hàng ở trạng thái {}.",
-            row.4
+            "Không xác nhận lấy hàng ở trạng thái {status}."
         )));
     }
 
@@ -952,10 +989,10 @@ async fn complete_return(
     let tx = tx_of(&mut guard)?;
 
     let row = logistics_return_row(tx, &id).await?;
-    if row.4 != "PICKED_UP" {
+    let status = return_status(&row);
+    if status != "PICKED_UP" {
         return Err(ApiError::BadRequest(format!(
-            "Chỉ nhận hàng hoàn đã lấy, hiện là {}.",
-            row.4
+            "Chỉ nhận hàng hoàn đã lấy, hiện là {status}."
         )));
     }
 
@@ -967,7 +1004,7 @@ async fn complete_return(
     // Đơn gốc cũng phải phản ánh việc đã trả, nếu không báo cáo doanh thu vẫn
     // tính đơn này là đã giao.
     sqlx::query("UPDATE orders SET return_status = 'RETURNED', updated_at = now() WHERE id = $1")
-        .bind(&row.2)
+        .bind(return_order_id(&row))
         .execute(&mut **tx)
         .await?;
 
@@ -997,16 +1034,16 @@ async fn create_pickup_trip(
     let tx = tx_of(&mut guard)?;
 
     let row = logistics_return_row(tx, &id).await?;
-    if !matches!(row.4.as_str(), "APPROVED" | "PICKUP_SCHEDULED") {
+    let status = return_status(&row);
+    if !matches!(status.as_str(), "APPROVED" | "PICKUP_SCHEDULED") {
         return Err(ApiError::BadRequest(format!(
-            "Không tạo chuyến lấy hàng ở trạng thái {}.",
-            row.4
+            "Không tạo chuyến lấy hàng ở trạng thái {status}."
         )));
     }
 
     let driver_id = body.driver_id.trim();
     if !driver_id.is_empty() {
-        let driver: Option<(String, DateTime<Utc>)> =
+        let driver: Option<(String, DbTime)> =
             sqlx::query_as("SELECT status, license_expiry FROM drivers WHERE id = $1")
                 .bind(driver_id)
                 .fetch_optional(&mut **tx)
@@ -1017,17 +1054,17 @@ async fn create_pickup_trip(
                 "Tài xế không sẵn sàng (trạng thái {status})."
             )));
         }
-        if expiry < Utc::now() {
+        if expiry < DbTime::now() {
             return Err(ApiError::BadRequest(
                 "Bằng lái tài xế đã hết hạn.".to_string(),
             ));
         }
     }
 
-    let code = format!("TRP-{}", Utc::now().timestamp_millis() % 100_000_000_i64);
+    let code = format!("TRP-{}", DbTime::now().timestamp_millis() % 100_000_000_i64);
     let trip: (String, String, String) = sqlx::query_as(
-        "INSERT INTO trips (trip_code, driver_id, vehicle_id, status) \
-         VALUES ($1, $2, $3, 'PLANNED') RETURNING id, trip_code, status",
+        "INSERT INTO trips (trip_code, driver_id, vehicle_id, status, id, updated_at) \
+         VALUES ($1, $2, $3, 'PLANNED', gen_random_uuid(), now()) RETURNING id, trip_code, status",
     )
     .bind(&code)
     .bind((!driver_id.is_empty()).then_some(driver_id))
@@ -1058,15 +1095,7 @@ async fn create_pickup_trip(
 // ---------------------------------------------------------------------------
 
 /// `(id, name, zone_type, is_active, geojson, created_at, updated_at)`.
-type GeofenceRow = (
-    String,
-    String,
-    String,
-    bool,
-    Option<String>,
-    DateTime<Utc>,
-    DateTime<Utc>,
-);
+type GeofenceRow = (String, String, String, bool, Option<String>, DbTime, DbTime);
 
 fn geofence_json(row: &GeofenceRow) -> Value {
     // `polygon` là GeoJSON (đọc bằng `ST_AsGeoJSON`), không phải lat/lng —
@@ -1140,8 +1169,8 @@ async fn create_geofence(
     // `ST_GeomFromText` từ chối WKT hỏng nên không cần tự parse; lỗi được
     // map thành 400 để biết dữ liệu vào sai.
     let row: Option<GeofenceRow> = sqlx::query_as(&format!(
-        "INSERT INTO geofences (name, polygon, zone_type, is_active) \
-         VALUES ($1, ST_GeomFromText($2, 4326), $3, true) \
+        "INSERT INTO geofences (name, polygon, zone_type, is_active, id, updated_at) \
+         VALUES ($1, ST_GeomFromText($2, 4326), $3, true, gen_random_uuid(), now()) \
          RETURNING {GEOFENCE_SELECT}"
     ))
     .bind(name)
@@ -1241,7 +1270,7 @@ type ActiveFleetRow = (
     Option<String>,
     Option<f64>,
     Option<f64>,
-    Option<DateTime<Utc>>,
+    Option<DbTime>,
 );
 
 async fn active_fleet(
@@ -1254,10 +1283,11 @@ async fn active_fleet(
     let tx = tx_of(&mut guard)?;
 
     let rows: Vec<ActiveFleetRow> = sqlx::query_as(
-        "SELECT t.id, t.trip_code, d.full_name, v.plate_number, \
+        "SELECT t.id, t.trip_code, COALESCE(u.full_name, ''), v.plate_number, \
                 g.lat::float8, g.lng::float8, g.\"timestamp\" \
          FROM trips t \
          LEFT JOIN drivers d ON d.id = t.driver_id \
+         LEFT JOIN tenant_users u ON u.id = d.user_id \
          LEFT JOIN vehicles v ON v.id = t.vehicle_id \
          LEFT JOIN LATERAL ( \
            SELECT lat, lng, \"timestamp\" FROM gps_tracking_logs \
@@ -1357,8 +1387,8 @@ async fn gps_batch(
             .unwrap_or_else(Utc::now);
 
         sqlx::query(
-            "INSERT INTO gps_tracking_logs (trip_id, driver_id, lat, lng, speed, heading, \"timestamp\") \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO gps_tracking_logs (trip_id, driver_id, lat, lng, speed, heading, \"timestamp\", id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, gen_random_uuid())",
         )
         .bind(&point.trip_id)
         .bind(point.driver_id.as_deref().or(trip_driver.as_deref()))
@@ -1420,9 +1450,9 @@ async fn create_scan_log(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let row: (String, String, String, Option<String>, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO scan_logs (warehouse_id, barcode, result, device_id, task_id, actor_id) \
-         VALUES ($1, $2, COALESCE($3, 'OK'), $4, $5, $6) \
+    let row: (String, String, String, Option<String>, DbTime) = sqlx::query_as(
+        "INSERT INTO scan_logs (warehouse_id, barcode, result, device_id, task_id, actor_id, id) \
+         VALUES ($1, $2, COALESCE($3, 'OK'), $4, $5, $6, gen_random_uuid()) \
          RETURNING id, barcode, result, device_id, created_at",
     )
     .bind(body.warehouse_id.trim())
@@ -1493,7 +1523,7 @@ async fn mobile_sync(
     }
 
     Ok(Json(json!({
-        "serverTime": crate::routes::support::iso(Utc::now()),
+        "serverTime": crate::routes::support::iso(DbTime::now()),
         "trips": payload,
     })))
 }
@@ -1533,10 +1563,173 @@ async fn mobile_wallet(
     })))
 }
 
-async fn upload_pod_pending() -> ApiError {
-    // Upload POD cần multipart + lưu tệp (S3/đĩa). Chưa port: trả 501 kèm lý
-    // do, để app biết phải dùng endpoint cũ trong lúc chuyển đổi.
-    ApiError::NotImplemented
+async fn upload_pod(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Path(delivery_id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::MobileUploads)?;
+
+    // Cùng thứ tự kiểm tra với Nest `UploadController.uploadPOD`:
+    //   1. đọc file (bắt buộc, đúng MIME ảnh, ≤10MB)
+    //   2. xác nhận delivery thuộc tenant đang đăng nhập
+    //   3. tài xế chỉ được upload cho delivery của chính mình
+    //   4. PUT S3
+    //   5. ghi URL + trạng thái DELIVERED cùng transaction tenant
+    let mut file: Option<(String, String, Vec<u8>)> = None;
+    let mut kind = "IMAGE".to_string();
+    let mut cod_collected: Option<f64> = None;
+
+    while let Some(part) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("multipart không hợp lệ.".to_string()))?
+    {
+        match part.name() {
+            Some("file") => {
+                let file_name = part.file_name().unwrap_or_default().to_string();
+                let content_type = part
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let bytes = part
+                    .bytes()
+                    .await
+                    .map_err(|_| ApiError::BadRequest("không đọc được file.".to_string()))?;
+
+                if !storage::ALLOWED_IMAGE_MIMES.contains(&content_type.as_str()) {
+                    return Err(ApiError::BadRequest(
+                        "Chỉ nhận ảnh JPEG, PNG hoặc WebP.".to_string(),
+                    ));
+                }
+                if bytes.len() > storage::MAX_FILE_SIZE {
+                    return Err(ApiError::BadRequest(format!(
+                        "File vượt quá {}MB.",
+                        storage::MAX_FILE_SIZE / 1024 / 1024
+                    )));
+                }
+                if bytes.is_empty() {
+                    return Err(ApiError::BadRequest("File rỗng.".to_string()));
+                }
+                file = Some((file_name, content_type, bytes.to_vec()));
+            }
+            Some("type") => {
+                let value = part
+                    .text()
+                    .await
+                    .map_err(|_| ApiError::BadRequest("type không hợp lệ.".to_string()))?;
+                kind = value.trim().to_string();
+            }
+            Some("codCollected") => {
+                let value = part
+                    .text()
+                    .await
+                    .map_err(|_| ApiError::BadRequest("codCollected không hợp lệ.".to_string()))?;
+                let value = value.trim();
+                if !value.is_empty() {
+                    // `parse::<f64>` từ chối `12abc` (khác `parseFloat` của JS là
+                    // cắt ngang); số âm/NaN đều không phải tiền hợp lệ.
+                    let parsed = value.parse::<f64>().map_err(|_| {
+                        ApiError::BadRequest("codCollected không hợp lệ.".to_string())
+                    })?;
+                    if !parsed.is_finite() || parsed < 0.0 {
+                        return Err(ApiError::BadRequest(
+                            "codCollected không hợp lệ.".to_string(),
+                        ));
+                    }
+                    cod_collected = Some(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (file_name, content_type, bytes) =
+        file.ok_or_else(|| ApiError::BadRequest("Thiếu tệp chứng từ (file).".to_string()))?;
+
+    if kind != "IMAGE" && kind != "SIGNATURE" {
+        return Err(ApiError::BadRequest(
+            "type phải là 'IMAGE' hoặc 'SIGNATURE'.".to_string(),
+        ));
+    }
+
+    let s3 = storage::S3Config::from_config(&_state.config).ok_or_else(|| {
+        ApiError::Unavailable(
+            "Chưa cấu hình S3_ACCESS_KEY/S3_SECRET_KEY nên không lưu được ảnh POD.".to_string(),
+        )
+    })?;
+
+    let mut guard = ctx(&tenant_tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    // 1. Delivery phải thuộc tenant hiện tại (RLS đã lọc theo search_path, nhưng
+    //    vẫn kiểm tường minh để cùng hành vi với `updateMany + where tenantId`).
+    let delivery: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, driver_id FROM deliveries WHERE id = $1 LIMIT 1")
+            .bind(&delivery_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let (delivery_id, delivery_driver) = delivery.ok_or(ApiError::NotFound)?;
+
+    // 2. Tài xế chỉ upload cho delivery của chính mình.
+    if user.0.role == "DRIVER" {
+        let driver: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM drivers WHERE user_id = $1 LIMIT 1")
+                .bind(&user.0.sub)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let driver_id = driver.ok_or(ApiError::Forbidden)?.0;
+        if delivery_driver.as_deref() != Some(driver_id.as_str()) {
+            return Err(ApiError::Forbidden);
+        }
+    }
+
+    // 3. Upload S3 ngoài transaction: transaction giữ connection DB, không được
+    //    chờ HTTP ra ngoài (Nest cũng bỏ transaction tenant cho route này).
+    drop(guard);
+    let folder = if kind == "SIGNATURE" {
+        "signatures"
+    } else {
+        "pod"
+    };
+    let uploaded = storage::upload(&s3, folder, &file_name, &content_type, &bytes).await?;
+
+    // 4. Ghi URL + trạng thái. Ảnh POD là bằng chứng giao hàng nên đánh dấu
+    //    DELIVERED như controller Nest.
+    let mut guard = ctx(&tenant_tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    if kind == "SIGNATURE" {
+        sqlx::query(
+            "UPDATE deliveries SET pod_signature_url = $2, status = 'DELIVERED', updated_at = now() \
+             WHERE id = $1",
+        )
+        .bind(&delivery_id)
+        .bind(&uploaded.url)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE deliveries SET pod_image_url = $2, status = 'DELIVERED', updated_at = now() \
+             WHERE id = $1",
+        )
+        .bind(&delivery_id)
+        .bind(&uploaded.url)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    if let Some(cod) = cod_collected {
+        sqlx::query("UPDATE deliveries SET cod_amount_collected = $2 WHERE id = $1")
+            .bind(&delivery_id)
+            .bind(cod)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    Ok(Json(json!({ "ok": true, "url": uploaded.url })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1666,8 +1859,8 @@ async fn delivery_complete(
     .await?;
 
     sqlx::query(
-        "INSERT INTO order_tracking_events (order_id, status, location, description) \
-         VALUES ($1, 'DELIVERED', 'Driver app', 'Giao hàng thành công')",
+        "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+         VALUES ($1, 'DELIVERED', 'Driver app', 'Giao hàng thành công', gen_random_uuid())",
     )
     .bind(&order_id)
     .execute(&mut **tx)
@@ -1716,9 +1909,9 @@ async fn create_tracking_event(
             .await?;
     let order_id = order.ok_or(ApiError::NotFound)?.0;
 
-    let row: (String, Option<DateTime<Utc>>) = sqlx::query_as(
-        "INSERT INTO order_tracking_events (order_id, status, location, description) \
-         VALUES ($1, $2, $3, $4) RETURNING id, \"timestamp\"",
+    let row: (String, Option<DbTime>) = sqlx::query_as(
+        "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+         VALUES ($1, $2, $3, $4, gen_random_uuid()) RETURNING id, \"timestamp\"",
     )
     .bind(&order_id)
     .bind(body.status.trim())
@@ -1745,41 +1938,13 @@ async fn create_tracking_event(
 // Tra cứu công khai
 // ---------------------------------------------------------------------------
 
-/// Tra công khai: chỉ trả thông tin hành trình, **không** trả COD, địa chỉ đầy
-/// đủ hay thông tin khách. Mã vận đơn là capability token nên ai có mã đều tra
-/// được, nhưng dữ liệu trả ra phải tối thiểu.
-async fn public_order(
-    tx: &mut Transaction<'static, Postgres>,
-    code: &str,
-) -> Result<
-    (
-        String,
-        String,
-        String,
-        String,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-    ),
-    ApiError,
-> {
-    sqlx::query_as(
-        "SELECT tracking_code, status, recipient_name, recipient_address, \
-                estimated_delivery_date, actual_delivery_time \
-         FROM orders WHERE tracking_code = $1 AND deleted_at IS NULL LIMIT 1",
-    )
-    .bind(code)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(ApiError::NotFound)
-}
-
 fn public_payload(
     code: &str,
     status: &str,
     recipient: &str,
     address: &str,
-    eta: Option<DateTime<Utc>>,
-    delivered_at: Option<DateTime<Utc>>,
+    eta: Option<DbTime>,
+    delivered_at: Option<DbTime>,
 ) -> Value {
     // Che tên và địa chỉ: người tra cứu chỉ cần biết đơn đang ở đâu, không cần
     // biết đầy đủ người nhận.
@@ -1807,33 +1972,88 @@ fn public_payload(
 }
 
 async fn public_track(
-    State(_state): State<AppState>,
-    tx: TenantTx,
+    State(state): State<AppState>,
     Path(code): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut guard = ctx(&tx).await?;
-    let tx = tx_of(&mut guard)?;
-    let (tracking, status, recipient, address, eta, delivered) = public_order(tx, &code).await?;
+    // Tra công khai là tra xuyên tenant: người xem chỉ có mã vận đơn, không có
+    // tenant. Route này nằm ngoài transaction tenant nên phải tự tìm schema
+    // chứa đơn — không thể dựa vào `search_path` như các route có JWT.
+    let row = lookup_public_order(&state, &code)
+        .await?
+        .ok_or(ApiError::NotFound)?;
 
     Ok(Json(public_payload(
-        &tracking, &status, &recipient, &address, eta, delivered,
+        &row.0, &row.1, &row.2, &row.3, row.4, row.5,
     )))
+}
+
+/// Tìm đơn công khai trong các schema tenant đang hoạt động.
+async fn lookup_public_order(
+    state: &AppState,
+    code: &str,
+) -> Result<
+    Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<DbTime>,
+        Option<DbTime>,
+    )>,
+    ApiError,
+> {
+    let code = code.trim();
+    if code.is_empty() {
+        return Ok(None);
+    }
+
+    let schemas: Vec<(String,)> = sqlx::query_as(
+        r#"SELECT "db_schema_name" FROM "Tenant" WHERE "deleted_at" IS NULL ORDER BY "created_at""#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(ApiError::Database)?;
+
+    for (schema,) in schemas {
+        let Ok(schema) = infra::safe_schema_name(&schema) else {
+            tracing::warn!(raw = %schema, "public: bỏ qua schema không hợp lệ");
+            continue;
+        };
+
+        let query = format!(
+            "SELECT tracking_code, status, recipient_name, recipient_address, \
+                    estimated_delivery_date, actual_delivery_time \
+             FROM \"{schema}\".orders WHERE tracking_code = $1 AND deleted_at IS NULL LIMIT 1"
+        );
+        match sqlx::query_as(&query)
+            .bind(code)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(Some(row)) => return Ok(Some(row)),
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::debug!(%schema, error = %error, "public: bỏ qua schema không đọc được");
+                continue;
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 async fn public_track_short(
     state: State<AppState>,
-    tx: TenantTx,
     Path(code): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    public_track(state, tx, Path(code)).await
+    public_track(state, Path(code)).await
 }
 
 async fn public_verify(
     State(state): State<AppState>,
-    tx: TenantTx,
     Path(code): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let tracked = public_track(State(state), tx, Path(code)).await?;
+    let tracked = public_track(State(state), Path(code)).await?;
     let exists = tracked.0.get("status").is_some();
 
     Ok(Json(
@@ -1844,6 +2064,7 @@ async fn public_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
 
     #[test]
     fn cod_flow_is_monotonic() {
@@ -1891,8 +2112,8 @@ mod tests {
             "WAREHOUSE".to_string(),
             true,
             Some(r#"{"type":"Polygon","coordinates":[[[106.6,10.8],[106.7,10.8],[106.7,10.9],[106.6,10.8]]]}"#.to_string()),
-            DateTime::from_timestamp(0, 0).expect("epoch"),
-            DateTime::from_timestamp(0, 0).expect("epoch"),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
         );
         let value = geofence_json(&row);
         assert_eq!(value["polygon"]["type"], "Polygon");
@@ -1908,8 +2129,8 @@ mod tests {
             "ZONE".to_string(),
             true,
             None,
-            DateTime::from_timestamp(0, 0).expect("epoch"),
-            DateTime::from_timestamp(0, 0).expect("epoch"),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
         );
         assert!(geofence_json(&row)["polygon"].is_null());
     }

@@ -11,7 +11,6 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,7 +23,7 @@ use crate::{
     state::AppState,
 };
 
-use infra::TenantTx;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -85,8 +84,8 @@ type NotificationRow = (
     Option<String>,
     Option<String>,
     bool,
-    Option<DateTime<Utc>>,
-    DateTime<Utc>,
+    Option<DbTime>,
+    DbTime,
 );
 
 fn notification_json(row: &NotificationRow) -> Value {
@@ -258,8 +257,8 @@ type WebhookRow = (
     String,
     Vec<String>,
     bool,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
 );
 
 fn webhook_json(row: &WebhookRow) -> Value {
@@ -397,8 +396,8 @@ async fn create_webhook(
     );
 
     let row: WebhookRow = sqlx::query_as(
-        "INSERT INTO client_webhooks (client_id, url, events, secret_token, is_active) \
-         VALUES ($1, $2, $3, $4, true) \
+        "INSERT INTO client_webhooks (client_id, url, events, secret_token, is_active, id, updated_at) \
+         VALUES ($1, $2, $3, $4, true, gen_random_uuid(), now()) \
          RETURNING id, client_id, (SELECT name FROM clients WHERE id = $1), url, events, \
                    is_active, created_at, updated_at",
     )
@@ -526,6 +525,8 @@ async fn health_ready(State(state): State<AppState>) -> Json<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use chrono::{DateTime, Utc};
 
     #[test]
     fn webhook_rejects_internal_hosts() {
@@ -576,7 +577,7 @@ mod tests {
             Some("o1".to_string()),
             false,
             None,
-            DateTime::from_timestamp(0, 0).expect("epoch"),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
         );
         let value = notification_json(&row);
         assert_eq!(value["isRead"], false);

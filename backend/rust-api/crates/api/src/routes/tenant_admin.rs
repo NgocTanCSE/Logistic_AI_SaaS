@@ -11,7 +11,6 @@ use axum::{
     routing::{delete, get, post, put},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,10 +18,12 @@ use sqlx::{Postgres, Transaction};
 
 use domain::Permission;
 
+use infra::DbTime;
+
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{iso, opt_iso, page, PageQuery},
+    routes::support::{camelize, iso, opt_iso, page, PageQuery},
     state::AppState,
 };
 
@@ -97,10 +98,35 @@ fn require_super_admin(user: &AuthUser) -> Result<(), ApiError> {
     }
 }
 
+/// Super admin hoặc người có quyền tương ứng.
+///
+/// Nest dùng `PermissionsGuard` cho `admin/dashboard`, `admin/billing`,
+/// `admin/audit-logs` (quyền `billing:read` / `audit-logs:read`), nên
+/// TENANT_ADMIN cũng đọc được. Chỉ `admin/tenants` và các thao tác ghi platform
+/// mới bắt buộc SUPER_ADMIN. Trước đây mọi route admin đòi SUPER_ADMIN, làm
+/// tenant admin nhận 403 khác Nest.
+fn require_admin_or(user: &AuthUser, permission: Permission) -> Result<(), ApiError> {
+    if user.0.role == "SUPER_ADMIN" || user.require(permission).is_ok() {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
+    }
+}
+
 /// Route platform ghi vào schema `public`, nên không dùng transaction tenant
 /// (transaction đó chỉ tồn tại khi token có tenant).
+/// Transaction cho nhánh platform (super admin đọc xuyên tenant).
+///
+/// Nest dùng `runAsPlatform` để set `app.bypass_rls = 'on'`; khớp đúng như vậy,
+/// nếu không RLS (FORCE ROW LEVEL SECURITY trên mọi bảng tenant) trả 0 dòng cho
+/// mọi đếm xuyên tenant và dashboard admin hiện toàn số 0. Cờ được set
+/// transaction-local nên không rò sang request khác qua pool.
 async fn public_tx(state: &AppState) -> Result<Transaction<'static, Postgres>, ApiError> {
-    Ok(state.db.begin().await?)
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,9 +179,9 @@ type TenantRow = (
     i32,
     i32,
     i32,
-    DateTime<Utc>,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    DbTime,
+    Option<DbTime>,
 );
 
 fn tenant_json(row: &TenantRow) -> Value {
@@ -324,8 +350,8 @@ async fn create_tenant(
     }
 
     let row: TenantRow = sqlx::query_as(&format!(
-        r#"INSERT INTO "Tenant" (name, slug, db_schema_name, plan_id, status, max_users)
-           VALUES ($1, $2, $3, $4, 'PENDING', $5)
+        r#"INSERT INTO "Tenant" (name, slug, db_schema_name, plan_id, status, max_users, id, updated_at)
+           VALUES ($1, $2, $3, $4, 'PENDING', $5, gen_random_uuid(), now())
            RETURNING {TENANT_SELECT}"#
     ))
     .bind(name)
@@ -466,39 +492,77 @@ const PLAN_SELECT: &str = "p.id, p.name, p.code, p.price_monthly::float8, p.max_
      p.max_warehouses, p.max_vehicles, p.features_json, p.is_active, \
      (SELECT count(*) FROM \"Tenant\" t WHERE t.plan_id = p.id AND t.deleted_at IS NULL)";
 
+/// `GET /admin/billing` — Nest `listInvoicesPaginated`: trả **hoá đơn đã map**
+/// trong `{data, meta}`, không phải tổng hợp tenant/plan như bản Rust trước.
 async fn billing_overview(
     State(state): State<AppState>,
     user: AuthUser,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_super_admin(&user)?;
+    require_admin_or(&user, Permission::BillingRead)?;
     let mut tx = public_tx(&state).await?;
 
-    let (tenants, active, invoices, unpaid, revenue): (i64, i64, i64, i64, f64) =
-        sqlx::query_as(
-            r#"SELECT
-                 (SELECT count(*) FROM "Tenant" WHERE deleted_at IS NULL),
-                 (SELECT count(*) FROM "Tenant" WHERE status = 'ACTIVE' AND deleted_at IS NULL),
-                 (SELECT count(*) FROM invoices WHERE deleted_at IS NULL),
-                 (SELECT count(*) FROM invoices WHERE status NOT IN ('PAID','VOID') AND deleted_at IS NULL),
-                 (SELECT COALESCE(sum(total_amount), 0)::float8 FROM invoices
-                    WHERE status = 'PAID' AND deleted_at IS NULL)"#,
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+    // Super admin xem toàn bộ; role khác chỉ thấy hoá đơn của tenant mình.
+    let (filter, tenant_id) = if user.0.role == "SUPER_ADMIN" {
+        ("TRUE", None)
+    } else {
+        if user.0.tenant_id.is_empty() {
+            return Err(ApiError::Forbidden);
+        }
+        ("i.tenant_id = $1", Some(user.0.tenant_id.clone()))
+    };
 
-    let plans: Vec<PlanRow> = sqlx::query_as(&format!(
-        "SELECT {PLAN_SELECT} FROM subscription_plans p ORDER BY p.price_monthly"
+    let limit = query.limit.clamp(1, 200);
+    let offset = (query.page.max(1) - 1) * limit;
+
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM invoices i WHERE i.deleted_at IS NULL AND {filter}"
     ))
+    .bind(tenant_id.as_deref())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let rows: Vec<(String, String, f64, Option<DbTime>, String)> = sqlx::query_as(&format!(
+        "SELECT i.id, COALESCE(t.name, 'N/A'), i.total_amount::float8, i.issued_at, i.status \
+         FROM invoices i LEFT JOIN public.\"Tenant\" t ON t.id = i.tenant_id \
+         WHERE i.deleted_at IS NULL AND {filter} \
+         ORDER BY i.issued_at DESC, i.id DESC LIMIT $2 OFFSET $3"
+    ))
+    .bind(tenant_id.as_deref())
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&mut *tx)
     .await?;
 
+    let mut total_amount = 0.0_f64;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, tenant, amount, issued_at, status)| {
+            total_amount += amount;
+            // Nest map shape này cho admin portal (amount là chuỗi `$...`).
+            json!({
+                "id": id,
+                "tenant": tenant,
+                // Nest trả đúng chuỗi này (mojibake của em dash trong source Nest).
+                "plan": "â€”",
+                "amount": format!("${amount:.2}"),
+                "issuedAt": issued_at.map_or("—".to_string(), |at| {
+                    at.format("%Y-%m-%d")
+                }),
+                "status": status,
+            })
+        })
+        .collect();
+
     Ok(Json(json!({
-        "tenants": tenants,
-        "activeTenants": active,
-        "invoices": invoices,
-        "unpaidInvoices": unpaid,
-        "revenue": revenue,
-        "plans": plans.iter().map(plan_json).collect::<Vec<_>>(),
+        "data": items,
+        "meta": {
+            "total": total,
+            "page": query.page.max(1),
+            "limit": limit,
+            "totalPages": if total == 0 { 0 } else { (total + limit - 1) / limit },
+            "mrr": total_amount,
+        },
     })))
 }
 
@@ -506,7 +570,7 @@ async fn list_plans(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, ApiError> {
-    require_super_admin(&user)?;
+    require_admin_or(&user, Permission::BillingRead)?;
     let mut tx = public_tx(&state).await?;
 
     let rows: Vec<PlanRow> = sqlx::query_as(&format!(
@@ -563,8 +627,8 @@ async fn create_plan(
     let mut tx = public_tx(&state).await?;
     let row: PlanRow = sqlx::query_as(
         "INSERT INTO subscription_plans (name, code, price_monthly, max_users, max_warehouses, \
-             max_vehicles, features_json) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             max_vehicles, features_json, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, gen_random_uuid(), now()) \
          RETURNING id, name, code, price_monthly::float8, max_users, max_warehouses, \
                    max_vehicles, features_json, is_active, 0::int8",
     )
@@ -672,9 +736,9 @@ type PlatformInvoiceRow = (
     Option<String>,
     f64,
     String,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
+    DbTime,
+    Option<DbTime>,
+    Option<DbTime>,
 );
 
 fn platform_invoice_json(row: &PlatformInvoiceRow) -> Value {
@@ -692,40 +756,44 @@ fn platform_invoice_json(row: &PlatformInvoiceRow) -> Value {
     })
 }
 
-const PLATFORM_INVOICE_SELECT: &str = "i.id, i.invoice_number, i.tenant_id, t.name, \
-     i.total_amount::float8, i.status, i.issued_at, i.due_at, i.paid_at";
-
+/// `GET /admin/billing/invoices` — Nest `listInvoices` trả **mảng trần** full row
+/// (không `select`, không phân trang).
 async fn list_platform_invoices(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(query): Query<ListQuery>,
+    Query(_query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_super_admin(&user)?;
+    require_admin_or(&user, Permission::BillingRead)?;
     let mut tx = public_tx(&state).await?;
-    let page_query = query.page_query();
-    let status = query.status.trim();
 
-    let rows: Vec<PlatformInvoiceRow> = sqlx::query_as(&format!(
-        "SELECT {PLATFORM_INVOICE_SELECT} FROM invoices i \
-         LEFT JOIN \"Tenant\" t ON t.id = i.tenant_id \
-         WHERE i.deleted_at IS NULL AND ($1 = '' OR i.status = $1) \
-         ORDER BY i.issued_at DESC LIMIT $2 OFFSET $3"
-    ))
-    .bind(status)
-    .bind(page_query.limit())
-    .bind(page_query.offset())
+    // Nest đọc hoá đơn ở nhánh platform (không set `app.tenant_id`), nên
+    // `invoice_line_items` bật RLS trả **mảng rỗng** và `client` là `null`.
+    // Ở đây giữ đúng hành vi đó: `items` luôn `[]` khi không có tenant GUC.
+    let rows: Vec<(String, Value, Value)> = sqlx::query_as(
+        r#"SELECT i.id, to_jsonb(i) AS invoice,
+                  COALESCE((SELECT to_jsonb(t) FROM public."Tenant" t
+                             WHERE t.id = i.tenant_id), 'null'::jsonb) AS tenant
+           FROM invoices i
+           WHERE i.deleted_at IS NULL
+           ORDER BY i.issued_at DESC, i.id DESC"#,
+    )
     .fetch_all(&mut *tx)
     .await?;
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM invoices i WHERE i.deleted_at IS NULL AND ($1 = '' OR i.status = $1)",
-    )
-    .bind(status)
-    .fetch_one(&mut *tx)
-    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(_, invoice, tenant)| {
+            let mut value = crate::routes::support::camelize(invoice);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("items".to_string(), Value::Array(Vec::new()));
+                object.insert("tenant".to_string(), camelize(tenant));
+                object.insert("client".to_string(), Value::Null);
+            }
+            value
+        })
+        .collect();
 
-    let items: Vec<Value> = rows.iter().map(platform_invoice_json).collect();
-    Ok(page(items, total, &page_query))
+    Ok(Json(Value::Array(items)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -778,8 +846,8 @@ async fn create_platform_invoice(
     let number = format!("INV-{seq:06}");
 
     let row: PlatformInvoiceRow = sqlx::query_as(
-        "INSERT INTO invoices (tenant_id, invoice_number, total_amount, status) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO invoices (tenant_id, invoice_number, total_amount, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, gen_random_uuid(), now()) \
          RETURNING id, invoice_number, tenant_id, \
                    (SELECT name FROM \"Tenant\" WHERE id = $1), total_amount::float8, \
                    status, issued_at, due_at, paid_at",
@@ -841,9 +909,9 @@ async fn record_platform_payment(
         .filter(|value| !value.is_empty())
         .unwrap_or("BANK_TRANSFER");
 
-    let payment: (String, f64, String, String, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO payment_transactions (tenant_id, invoice_id, amount, method, status) \
-         VALUES ($1, $2, $3, $4, 'COMPLETED') \
+    let payment: (String, f64, String, String, DbTime) = sqlx::query_as(
+        "INSERT INTO payment_transactions (tenant_id, invoice_id, amount, method, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, 'COMPLETED', gen_random_uuid(), now()) \
          RETURNING id, amount::float8, method, status, created_at",
     )
     .bind(&tenant_id)
@@ -875,14 +943,17 @@ async fn record_platform_payment(
 // Dashboard + audit
 // ---------------------------------------------------------------------------
 
+/// `GET /admin/dashboard/stats` — shape đúng `admin-dashboard.controller.ts`:
+/// `mrr`, `totalMrr`, `activeTenants`, `totalTenants`, `totalUsers`, `apiCalls`,
+/// `alerts`, `growthData`, `revenueData`.
 async fn dashboard_stats(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, ApiError> {
-    require_super_admin(&user)?;
+    require_admin_or(&user, Permission::BillingRead)?;
     let mut tx = public_tx(&state).await?;
 
-    let (tenants, active, pending): (i64, i64, i64) = sqlx::query_as(
+    let (total_tenants, active_tenants, pending_tenants): (i64, i64, i64) = sqlx::query_as(
         r#"SELECT count(*), count(*) FILTER (WHERE status = 'ACTIVE'),
                   count(*) FILTER (WHERE status = 'PENDING')
            FROM "Tenant" WHERE deleted_at IS NULL"#,
@@ -890,76 +961,90 @@ async fn dashboard_stats(
     .fetch_one(&mut *tx)
     .await?;
 
-    let (orders, delivered, failed): (i64, i64, i64) = sqlx::query_as(
-        r#"SELECT count(*), count(*) FILTER (WHERE status = 'DELIVERED'),
-                  count(*) FILTER (WHERE status = 'FAILED')
-           FROM orders WHERE deleted_at IS NULL"#,
+    // `usersCount` của Nest đếm `tenant_users` xuyên tenant (không có RLS trên
+    // bảng platform? — đọc qua platform path).
+    let total_users: i64 = sqlx::query_scalar("SELECT count(*) FROM tenant_users")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0);
+
+    let plans: Vec<(f64, i64)> = sqlx::query_as(
+        r#"SELECT COALESCE(p.price_monthly, 0)::float8,
+                  count(t.id) FILTER (WHERE t.status = 'ACTIVE' AND t.deleted_at IS NULL)::int8
+           FROM subscription_plans p
+           LEFT JOIN "Tenant" t ON t.plan_id = p.id
+           GROUP BY p.id"#,
     )
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap_or_default();
 
-    let (vehicles, active_vehicles): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE status = 'IN_USE') \
-         FROM vehicles WHERE deleted_at IS NULL",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let total_mrr: f64 = plans
+        .iter()
+        .map(|(price, count)| price * *count as f64)
+        .sum();
 
-    let revenue: f64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(total_amount), 0)::float8 FROM invoices \
-         WHERE status = 'PAID' AND deleted_at IS NULL",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-
-    Ok(Json(json!({
-        "tenants": tenants,
-        "activeTenants": active,
-        "pendingTenants": pending,
-        "orders": orders,
-        "deliveredOrders": delivered,
-        "failedOrders": failed,
-        "vehicles": vehicles,
-        "activeVehicles": active_vehicles,
-        "revenue": revenue,
-    })))
-}
-
-async fn dashboard_logistics(
-    State(state): State<AppState>,
-    user: AuthUser,
-) -> Result<Json<Value>, ApiError> {
-    require_super_admin(&user)?;
-    let mut tx = public_tx(&state).await?;
-
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT t.name, count(o.id)::int8 FROM \"Tenant\" t \
-         LEFT JOIN orders o ON o.tenant_id = t.id AND o.deleted_at IS NULL \
-         WHERE t.deleted_at IS NULL GROUP BY t.name ORDER BY 2 DESC LIMIT 20",
+    // `growthData`/`revenueData`: 6 tháng gần nhất. Nest lấy `endOfMonth` =
+    // ngày cuối của tháng `now - i` rồi đếm tenant ACTIVE tạo trước mốc đó.
+    // Tính bằng generate_series để Postgres tự lo phần lùi tháng (không tự
+    // cộng trừ ngày ở Rust — tháng 31/30 ngày sẽ lệch).
+    let months: Vec<(String, i64, f64)> = sqlx::query_as(
+        r#"WITH months AS (
+             SELECT (date_trunc('month', now())
+                     - make_interval(months => i)) AS month_start
+             FROM generate_series(5, 0, -1) AS i
+           )
+           SELECT to_char(m.month_start, 'Mon') AS label,
+                  (SELECT count(*) FROM "Tenant" t
+                    WHERE t.status = 'ACTIVE'
+                      AND t.created_at < m.month_start + interval '1 month')::int8,
+                  (SELECT COALESCE(sum(p.price_monthly), 0)::float8
+                     FROM "Tenant" t JOIN subscription_plans p ON p.id = t.plan_id
+                    WHERE t.status = 'ACTIVE'
+                      AND t.created_at < m.month_start + interval '1 month')
+           FROM months m
+           ORDER BY m.month_start"#,
     )
     .fetch_all(&mut *tx)
     .await?;
 
-    let by_tenant: Vec<Value> = rows
-        .into_iter()
-        .map(|(name, count)| json!({ "tenant": name, "orders": count }))
+    let growth: Vec<Value> = months
+        .iter()
+        .map(|(label, count, _)| json!({ "month": label, "tenants": count }))
+        .collect();
+    let revenue: Vec<Value> = months
+        .iter()
+        .map(|(label, _, amount)| json!({ "month": label, "amount": amount }))
         .collect();
 
-    Ok(Json(json!({ "byTenant": by_tenant })))
+    Ok(Json(json!({
+        "mrr": total_mrr,
+        "totalMrr": total_mrr,
+        "activeTenants": active_tenants,
+        "totalTenants": total_tenants,
+        "totalUsers": total_users,
+        "apiCalls": 0,
+        "alerts": pending_tenants,
+        "growthData": growth,
+        "revenueData": revenue,
+    })))
 }
 
 /// `(id, actor_id, actor_email, action, resource_type, resource_id, ip_address,
-/// created_at)`.
+/// created_at, tenant_id, old_values, new_values)`.
 #[allow(clippy::type_complexity)]
 type AuditRow = (
     String,
-    String,
+    Option<String>,
     String,
     String,
     String,
     Option<String>,
-    String,
-    DateTime<Utc>,
+    Option<String>,
+    DbTime,
+    Option<String>,
+    Option<String>,
+    Option<String>,
 );
 
 fn audit_json(row: &AuditRow) -> Value {
@@ -972,31 +1057,37 @@ fn audit_json(row: &AuditRow) -> Value {
         "resourceId": row.5,
         "ipAddress": row.6,
         "createdAt": iso(row.7),
+        // Nest `systemAuditLog.findMany` không `select` → trả đủ cột.
+        "tenantId": row.8,
+        "oldValues": row.9,
+        "newValues": row.10,
     })
 }
 
+/// `GET /admin/audit-logs` — Nest `systemAuditLog.findMany` xuyên tenant, có
+/// phân trang `{data, meta}`.
 async fn list_audit_logs(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_super_admin(&user)?;
+    require_admin_or(&user, Permission::AuditLogsRead)?;
     let mut tx = public_tx(&state).await?;
-    let page_query = query.page_query();
-    let action = query.action.trim();
-    let actor = query.actor_email.trim();
+
+    let limit = query.limit.clamp(1, 200);
+    let offset = (query.page.max(1) - 1) * limit;
 
     let rows: Vec<AuditRow> = sqlx::query_as(
-        "SELECT id, actor_id, actor_email, action, resource_type, resource_id, ip_address, \
-                created_at \
+        "SELECT id, actor_id, actor_email, action, resource_type, resource_id, \
+                ip_address, created_at, tenant_id, old_values, new_values \
          FROM system_audit_logs \
          WHERE ($1 = '' OR action = $1) AND ($2 = '' OR actor_email ILIKE '%' || $2 || '%') \
-         ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+         ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
     )
-    .bind(action)
-    .bind(actor)
-    .bind(page_query.limit())
-    .bind(page_query.offset())
+    .bind(query.action.trim())
+    .bind(query.actor_email.trim())
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -1004,20 +1095,28 @@ async fn list_audit_logs(
         "SELECT count(*) FROM system_audit_logs \
          WHERE ($1 = '' OR action = $1) AND ($2 = '' OR actor_email ILIKE '%' || $2 || '%')",
     )
-    .bind(action)
-    .bind(actor)
+    .bind(query.action.trim())
+    .bind(query.actor_email.trim())
     .fetch_one(&mut *tx)
     .await?;
 
     let items: Vec<Value> = rows.iter().map(audit_json).collect();
-    Ok(page(items, total, &page_query))
+    Ok(page(
+        items,
+        total,
+        &PageQuery {
+            page: query.page,
+            limit,
+        },
+    ))
 }
 
+/// `GET /admin/audit-logs/actions`.
 async fn audit_actions(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, ApiError> {
-    require_super_admin(&user)?;
+    require_admin_or(&user, Permission::AuditLogsRead)?;
     let mut tx = public_tx(&state).await?;
 
     let rows: Vec<(String,)> =
@@ -1032,47 +1131,65 @@ async fn audit_actions(
     )))
 }
 
-// ---------------------------------------------------------------------------
-// API key (của tenant)
-// ---------------------------------------------------------------------------
+async fn dashboard_logistics(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    require_admin_or(&user, Permission::BillingRead)?;
+    let mut tx = public_tx(&state).await?;
 
-/// `(id, name, scopes, created_at, revoked_at)`.
-type ApiKeyRow = (
-    String,
-    Option<String>,
-    Vec<String>,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
-);
+    // Nest `runAsPlatform` đếm xuyên tenant trên `orders`/`trips`/`vehicles`/
+    // `drivers`/`inventory`. Đọc ở `public` là đúng (dữ liệu multi-tenant nằm ở
+    // đó trong mô hình schema-per-tenant hiện tại).
+    let (total_orders,): (i64,) = sqlx::query_as("SELECT count(*) FROM orders")
+        .fetch_one(&mut *tx)
+        .await?;
+    let (active_shipments,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM orders WHERE status IN ('IN_TRANSIT','OUT_FOR_DELIVERY','PENDING_PICKUP')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let (in_transit,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM orders WHERE status IN ('IN_TRANSIT','OUT_FOR_DELIVERY')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let (delivered_today,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM orders WHERE status = 'DELIVERED' \
+           AND updated_at >= date_trunc('day', now())",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let (delayed_shipments,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM trips WHERE status = 'CANCELLED'")
+            .fetch_one(&mut *tx)
+            .await?;
+    let (active_vehicles,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM vehicles WHERE status IN ('AVAILABLE','IN_USE')")
+            .fetch_one(&mut *tx)
+            .await?;
+    let (active_drivers,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM drivers WHERE status = 'AVAILABLE'")
+            .fetch_one(&mut *tx)
+            .await?;
+    let (inventory_alerts,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM inventory WHERE quantity_on_hand < 10")
+            .fetch_one(&mut *tx)
+            .await?;
 
-/// List trả shape rút gọn như Nest: `prefix` + `isActive`, không lộ hash.
-fn api_key_json(row: &ApiKeyRow) -> Value {
-    json!({
-        "id": row.0,
-        "name": row.1,
-        "prefix": row.0.chars().take(8).collect::<String>(),
-        "createdAt": iso(row.3),
-        "isActive": row.4.is_none(),
-    })
-}
-
-/// Tenant của người gọi. Token tenant lấy từ claims; super admin **phải**
-/// truyền `?tenantId=` vì token platform không có tenant.
-fn target_tenant(user: &AuthUser, query: &ApiKeyQuery) -> Result<String, ApiError> {
-    let claim_tenant = user.0.tenant_id.trim();
-    if !claim_tenant.is_empty() {
-        user.require(Permission::ApiKeysManage)?;
-        return Ok(claim_tenant.to_string());
-    }
-
-    require_super_admin(user)?;
-    let tenant = query.tenant_id.trim();
-    if tenant.is_empty() {
-        return Err(ApiError::BadRequest(
-            "Super admin cần truyền tenantId.".to_string(),
-        ));
-    }
-    Ok(tenant.to_string())
+    Ok(Json(json!({
+        "totalOrders": total_orders,
+        "activeShipments": active_shipments,
+        "inTransit": in_transit,
+        "deliveredToday": delivered_today,
+        "delayedShipments": delayed_shipments,
+        "activeVehicles": active_vehicles,
+        "activeDrivers": active_drivers,
+        "inventoryAlerts": inventory_alerts,
+        "avgOptimization": "—",
+        "onTimeDelivery": "—",
+        "predictedShipments": [],
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1140,9 +1257,9 @@ async fn create_api_key(
     hasher.update(raw.as_bytes());
     let key_hash = format!("{:x}", hasher.finalize());
 
-    let row: (String, Option<String>, Vec<String>, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO tenant_api_keys (tenant_id, key_hash, name, scopes) \
-         VALUES ($1, $2, $3, $4) RETURNING id, name, scopes, created_at",
+    let row: (String, Option<String>, Vec<String>, DbTime) = sqlx::query_as(
+        "INSERT INTO tenant_api_keys (tenant_id, key_hash, name, scopes, id, updated_at) \
+         VALUES ($1, $2, $3, $4, gen_random_uuid(), now()) RETURNING id, name, scopes, created_at",
     )
     .bind(&tenant_id)
     .bind(&key_hash)
@@ -1201,6 +1318,43 @@ impl Default for ApiKeyQuery {
             tenant_id: String::new(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// API key (của tenant)
+// ---------------------------------------------------------------------------
+
+/// `(id, name, scopes, created_at, revoked_at)`.
+type ApiKeyRow = (String, Option<String>, Vec<String>, DbTime, Option<DbTime>);
+
+/// List trả shape rút gọn như Nest: `prefix` + `isActive`, không lộ hash.
+fn api_key_json(row: &ApiKeyRow) -> Value {
+    json!({
+        "id": row.0,
+        "name": row.1,
+        "prefix": row.0.chars().take(8).collect::<String>(),
+        "createdAt": iso(row.3),
+        "isActive": row.4.is_none(),
+    })
+}
+
+/// Tenant của người gọi. Token tenant lấy từ claims; super admin **phải**
+/// truyền `?tenantId=` vì token platform không có tenant.
+fn target_tenant(user: &AuthUser, query: &ApiKeyQuery) -> Result<String, ApiError> {
+    let claim_tenant = user.0.tenant_id.trim();
+    if !claim_tenant.is_empty() {
+        user.require(Permission::ApiKeysManage)?;
+        return Ok(claim_tenant.to_string());
+    }
+
+    require_super_admin(user)?;
+    let tenant = query.tenant_id.trim();
+    if tenant.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Super admin cần truyền tenantId.".to_string(),
+        ));
+    }
+    Ok(tenant.to_string())
 }
 
 #[cfg(test)]

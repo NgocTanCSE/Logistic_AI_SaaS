@@ -85,6 +85,42 @@ pub async fn authenticate(
         return unauthorized();
     }
 
+    // Header slug **không** được quyết định tenant — token mới là nguồn duy nhất.
+    // Nhưng nếu client gửi slug khác tenant trong token thì đó là lỗi cấu hình
+    // hoặc dấu hiệu cố đọc chéo tenant: trả 403 thay vì im lặng phục vụ tenant
+    // trong token, vì im lặng khiến người vận hành tưởng đã đọc đúng tenant B.
+    if let Some(header_slug) = request
+        .headers()
+        .get("x-tenant-slug")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let token_slug = claims.tenant_slug.trim();
+        let token_schema = claims.schema_name.trim();
+        let matches_token = header_slug == token_slug
+            || header_slug == token_schema
+            || header_slug.replace('-', "_") == token_schema;
+        // Token platform (super admin) không có tenant: chỉ được gửi header khi
+        // route đó thật sự cần `?tenantId=` (API key), nên bỏ qua ở đây.
+        if !matches_token && !is_platform {
+            tracing::warn!(
+                token_slug = %token_slug,
+                header_slug = %header_slug,
+                "x-tenant-slug does not match token tenant"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden",
+                    "message": "x-tenant-slug không khớp tenant trong token.",
+                    "statusCode": StatusCode::FORBIDDEN.as_u16(),
+                })),
+            )
+                .into_response();
+        }
+    }
+
     request.extensions_mut().insert(decoded.claims.clone());
 
     next.run(request).await
@@ -96,6 +132,23 @@ fn bearer_token(header: Option<&axum::http::HeaderValue>) -> Option<String> {
         .strip_prefix("Bearer ")
         .or_else(|| value.strip_prefix("bearer "))?;
     Some(token.to_string())
+}
+
+/// So sánh chuỗi theo constant-time để không rò rỉ token qua thời gian phản hồi.
+///
+/// Dùng cho các token dịch vụ (thiết bị GPS, webhook nội bộ) — các token này
+/// không phải JWT nên không verify bằng chữ ký được.
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 fn unauthorized() -> Response {
@@ -139,8 +192,19 @@ mod tests {
                 stripe_secret_key: None,
                 stripe_webhook_secret: None,
                 static_dir: None,
+                s3_endpoint: None,
+                s3_bucket: None,
+                s3_region: None,
+                s3_access_key: None,
+                s3_secret_key: None,
+                gps_auth_token: None,
+                gps_udp_port: 0,
+                webhook_auth_token: None,
+                allow_insecure_webhooks: false,
+                ai_api_key: None,
             }),
             rate_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new()),
+            idempotency: std::sync::Arc::new(crate::routes::webhook::Idempotency::default()),
         }
     }
 
@@ -179,7 +243,10 @@ mod tests {
             .await
             .expect("extractor finds claims");
         assert_eq!(user.0.role, "TENANT_ADMIN");
-        assert!(user.0.allows(domain::Permission::TenantsManage));
+        // Extractor chỉ đọc claims; quyền vẫn phải theo đúng vai trò, không
+        // toàn quyền (xem `tenant_admin_cannot_reach_platform_permissions`).
+        assert!(user.0.allows(domain::Permission::UsersRead));
+        assert!(!user.0.allows(domain::Permission::TenantsManage));
     }
 
     #[tokio::test]

@@ -7,12 +7,15 @@
 //! Path chưa port lấy từ `contract.rs` (sinh từ controller Nest): đúng method +
 //! path, handler trả 501. Nhờ vậy FE không bao giờ gặp 404 vì gõ sai route.
 
+pub mod ai;
 pub mod auth;
 pub mod contract;
 pub mod google;
+pub mod gps;
 pub mod health;
 pub mod meta;
 pub mod orders;
+pub mod outbox;
 pub mod support;
 pub mod tenant_admin;
 pub mod tenant_client;
@@ -26,6 +29,7 @@ pub mod tenant_trips;
 pub mod tenant_units;
 pub mod tenant_upload;
 pub mod tenant_wms_ops;
+pub mod webhook;
 
 use axum::{
     routing::{delete, get, patch, post, put, MethodRouter},
@@ -45,7 +49,6 @@ pub struct RouteModule {
     /// Path protected đã port.
     pub protected_paths: &'static [&'static str],
 }
-
 pub static MODULES: &[RouteModule] = &[
     RouteModule {
         public: health::router,
@@ -149,6 +152,17 @@ fn empty() -> Router<AppState> {
     Router::new()
 }
 
+/// Module thay service ngoài (GPS device, webhook), không nằm trong hợp đồng
+/// Nest nên không được đưa vào `MODULES` — `real_paths()`/`PENDING` phải khớp
+/// đúng 287 route của Nest, thêm vào đó sẽ làm parity test đỏ.
+pub fn edge_public_router() -> Router<AppState> {
+    Router::new()
+        .nest("/gps", gps::public_router())
+        .nest("/inbound/webhooks", webhook::public_router())
+        .nest("/ai", ai::public_router())
+        .merge(ai::bare_routing_router())
+}
+
 /// Path đã có handler thật. Contract router bỏ qua để không khai báo trùng —
 /// axum panic khi hai route cùng path.
 pub fn real_paths() -> Vec<&'static str> {
@@ -165,7 +179,9 @@ pub fn public_router() -> Router<AppState> {
     for module in MODULES {
         router = router.merge((module.public)());
     }
-    router.merge(contract_router(true))
+    router
+        .merge(contract_router(true))
+        .merge(edge_public_router())
 }
 
 /// Nhánh cần JWT.

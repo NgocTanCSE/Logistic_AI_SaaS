@@ -37,6 +37,20 @@ pub fn sign_access_with_ttl(
     Ok(token)
 }
 
+/// Verify access token (JWT người dùng). Dùng cho nhóm route tự xác thực
+/// ngoài middleware `authenticate` (vd AI service nhận cả JWT lẫn `AI_API_KEY`).
+pub fn verify_access(token: &str, secret: &str) -> anyhow::Result<Claims> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = true;
+    validation.leeway = 5;
+    let decoded = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )?;
+    Ok(decoded.claims)
+}
+
 /// Payload của refresh token: `{ sub, type: 'refresh', tenant_id, iat, exp }`.
 /// Khớp `refreshSession` trong Nest.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

@@ -14,6 +14,22 @@ pub struct AppState {
     /// Nest cũng là in-memory). Giới hạn cụ thể (login 5/phút, refresh
     /// 10/phút...) truyền vào `RateLimiter::check`.
     pub rate_limiter: Arc<RateLimiter>,
+    /// Sổ idempotency của webhook-service. Bản Go dùng Redis khi có
+    /// `REDIS_URL`; workspace Rust chưa có client Redis nên giữ trong RAM và
+    /// ghi rõ giới hạn (một instance) trong log lúc khởi động.
+    pub idempotency: Arc<crate::routes::webhook::Idempotency>,
+}
+
+impl AppState {
+    /// Khoá idempotency đã thấy chưa.
+    pub fn seen(&self, key: &str) -> bool {
+        self.idempotency.check(key)
+    }
+
+    /// Đánh dấu đã xử lý xong một khoá idempotency.
+    pub fn mark(&self, key: &str) {
+        self.idempotency.mark(key);
+    }
 }
 
 impl infra::DbPoolProvider for AppState {

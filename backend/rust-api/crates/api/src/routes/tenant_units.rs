@@ -12,7 +12,6 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -22,10 +21,11 @@ use crate::{
     auth::AuthUser,
     crud::{self, Deletion, Field, Payload, Table},
     error::ApiError,
+    routes::support::{camel_key, camelize},
     state::AppState,
 };
 
-use infra::TenantTx;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -158,6 +158,120 @@ macro_rules! crud_base {
         table: $table:path, read: $read:expr, write: $write:expr,
         required: [$($required:literal),*] $(,)?
     ) => {
+        crud_base!(
+            list: $list, detail: $detail, create: $create, update: $update,
+            table: $table, read: $read, write: $write,
+            required: [$($required),*], envelope: false,
+        );
+    };
+    (
+        list: $list:ident, detail: $detail:ident, create: $create:ident,
+        update: $update:ident,
+        table: $table:path, read: $read:expr, write: $write:expr,
+        required: [$($required:literal),*], envelope: $envelope:literal,
+        include: $include:expr $(,)?
+    ) => {
+        async fn $list(
+            _state: State<AppState>,
+            user: AuthUser,
+            tx: TenantTx,
+            Query(query): Query<ListQuery>,
+        ) -> Result<Json<Value>, ApiError> {
+            user.require($read)?;
+            let mut guard = guard(&tx).await?;
+            let tx = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+            // `include` là danh sách cột jsonb lồng (vd `product`, `bin`,
+            // `warehouse`) giống Prisma `include`. Trả bằng `to_jsonb` để đúng
+            // mọi cột hiện có, không phải liệt kê tay từng field.
+            let (mut items, total) = crud::list(
+                tx,
+                &$table,
+                Some(query.term()),
+                Some(query.status.as_str()),
+                query.limit,
+                query.offset(),
+            )
+            .await?;
+
+            if let Some(extra) = $include {
+                let extra = extra.as_object().cloned().unwrap_or_default();
+                for item in items.iter_mut() {
+                    if let Some(object) = item.as_object_mut() {
+                        for (key, value) in &extra {
+                            object.insert(key.clone(), camelize(value.clone()));
+                        }
+                    }
+                }
+            }
+
+            if $envelope {
+                return Ok(Json(json!({ "data": items, "meta": page_meta(&query, total) })));
+            }
+            let _ = total;
+            Ok(Json(Value::Array(items)))
+        }
+
+        async fn $detail(
+            _state: State<AppState>,
+            user: AuthUser,
+            tx: TenantTx,
+            Path(id): Path<String>,
+        ) -> Result<Json<Value>, ApiError> {
+            user.require($read)?;
+            let mut guard = guard(&tx).await?;
+            let tx = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+            let value = crud::find(tx, &$table, &id)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+            Ok(Json(value))
+        }
+
+        async fn $create(
+            _state: State<AppState>,
+            user: AuthUser,
+            tx: TenantTx,
+            Json(body): Json<Value>,
+        ) -> Result<Json<Value>, ApiError> {
+            user.require($write)?;
+            let payload = payload_of(&$table, body, &[$($required),*])?;
+            let mut guard = guard(&tx).await?;
+            let tx = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+            let value = crud::create(tx, &$table, &payload).await?;
+            Ok(Json(value))
+        }
+
+        async fn $update(
+            _state: State<AppState>,
+            user: AuthUser,
+            tx: TenantTx,
+            Path(id): Path<String>,
+            Json(body): Json<Value>,
+        ) -> Result<Json<Value>, ApiError> {
+            user.require($write)?;
+            let payload = payload_of(&$table, body, &[])?;
+            let mut guard = guard(&tx).await?;
+            let tx = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+            let value = crud::update(tx, &$table, &id, &payload)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+            Ok(Json(value))
+        }
+    };
+    (
+        list: $list:ident, detail: $detail:ident, create: $create:ident,
+        update: $update:ident,
+        table: $table:path, read: $read:expr, write: $write:expr,
+        required: [$($required:literal),*], envelope: $envelope:literal $(,)?
+    ) => {
         async fn $list(
             _state: State<AppState>,
             user: AuthUser,
@@ -180,7 +294,15 @@ macro_rules! crud_base {
             )
             .await?;
 
-            Ok(Json(json!({ "data": items, "meta": page_meta(&query, total) })))
+            // Nest dùng envelope `{data, meta}` cho vài bảng (products,
+            // inventory) nhưng trả **mảng trần** cho bảng master data
+            // (warehouses, branches, zones, racks, bins). Cờ `envelope` giữ
+            // đúng từng bảng để portal Next và bản Leptos đọc cùng shape.
+            if $envelope {
+                return Ok(Json(json!({ "data": items, "meta": page_meta(&query, total) })));
+            }
+            let _ = total;
+            Ok(Json(Value::Array(items)))
         }
 
         async fn $detail(
@@ -247,12 +369,12 @@ macro_rules! crud_routes {
         list: $list:ident, detail: $detail:ident, create: $create:ident,
         update: $update:ident, delete: $remove:ident,
         table: $table:path, read: $read:expr, write: $write:expr,
-        required: [$($required:literal),*] $(,)?
+        required: [$($required:literal),*], envelope: $envelope:literal $(,)?
     ) => {
         crud_base!(
             list: $list, detail: $detail, create: $create, update: $update,
             table: $table, read: $read, write: $write,
-            required: [$($required),*],
+            required: [$($required),*], envelope: $envelope,
         );
 
         async fn $remove(
@@ -272,22 +394,6 @@ macro_rules! crud_routes {
                 .ok_or(ApiError::NotFound)
                 .map(Json)
         }
-    };
-}
-
-/// Bảng không có route DELETE trong hợp đồng Nest.
-macro_rules! crud_routes_read_write {
-    (
-        list: $list:ident, detail: $detail:ident, create: $create:ident,
-        update: $update:ident,
-        table: $table:path, read: $read:expr, write: $write:expr,
-        required: [$($required:literal),*] $(,)?
-    ) => {
-        crud_base!(
-            list: $list, detail: $detail, create: $create, update: $update,
-            table: $table, read: $read, write: $write,
-            required: [$($required),*],
-        );
     };
 }
 
@@ -323,10 +429,14 @@ fn payload_of(table: &Table, body: Value, required: &[&str]) -> Result<Payload, 
 
 static PRODUCTS: Table = Table {
     name: "products",
+    // Trả đủ cột như Prisma `findMany` (Nest không `select`): portal Next đọc
+    // `tenantId`/`deletedAt`, thiếu là lệch shape dù dữ liệu giống.
     select: "id, sku, name, barcode, category_id, weight_kg::float8 AS weight_kg, \
              volume_cbm::float8 AS volume_cbm, description, image_url, status, \
-             created_at, updated_at",
-    order: "created_at DESC",
+             tenant_id, created_at, updated_at, deleted_at",
+    // Nest `products.controller` sắp `orderBy: { name: 'asc' }`; sắp theo
+    // `created_at` làm hai backend trả thứ tự khác nhau trên cùng dữ liệu.
+    order: "name ASC",
     fields: &[
         Field::text("id", "id"),
         Field::text("sku", "sku"),
@@ -338,8 +448,10 @@ static PRODUCTS: Table = Table {
         Field::opt_text("description", "description"),
         Field::opt_text("image_url", "imageUrl"),
         Field::text("status", "status"),
+        Field::text("tenant_id", "tenantId"),
         Field::timestamp("created_at", "createdAt"),
         Field::timestamp("updated_at", "updatedAt"),
+        Field::opt_timestamp("deleted_at", "deletedAt"),
     ],
     writable: &[
         "sku",
@@ -360,7 +472,8 @@ static PRODUCTS: Table = Table {
 
 static WAREHOUSES: Table = Table {
     name: "warehouses",
-    select: "id, name, code, address, status, manager_id, created_at, updated_at",
+    select: "id, name, code, address, status, manager_id, tenant_id, \
+             created_at, updated_at, deleted_at",
     order: "name ASC",
     fields: &[
         Field::text("id", "id"),
@@ -369,8 +482,10 @@ static WAREHOUSES: Table = Table {
         Field::text("address", "address"),
         Field::text("status", "status"),
         Field::opt_text("manager_id", "managerId"),
+        Field::text("tenant_id", "tenantId"),
         Field::timestamp("created_at", "createdAt"),
         Field::timestamp("updated_at", "updatedAt"),
+        Field::opt_timestamp("deleted_at", "deletedAt"),
     ],
     writable: &["name", "code", "address", "status", "manager_id"],
     search: &["name", "code", "address"],
@@ -383,7 +498,8 @@ static BINS: Table = Table {
     name: "bins",
     select: "id, barcode, rack_id, warehouse_id, row_index, level_index, \
              max_weight_kg::float8 AS max_weight_kg, max_volume_cbm::float8 AS max_volume_cbm, \
-             pos_x, pos_y, pos_z, created_at, updated_at",
+             pos_x, pos_y, pos_z, tenant_id, created_at, updated_at",
+    // Nest `locations.listBins` trả mảng trần; `tenantId` cũng có trong row.
     order: "warehouse_id ASC, rack_id ASC, row_index ASC, level_index ASC",
     fields: &[
         Field::text("id", "id"),
@@ -397,6 +513,7 @@ static BINS: Table = Table {
         Field::opt_int("pos_x", "posX"),
         Field::opt_int("pos_y", "posY"),
         Field::opt_int("pos_z", "posZ"),
+        Field::text("tenant_id", "tenantId"),
         Field::timestamp("created_at", "createdAt"),
         Field::timestamp("updated_at", "updatedAt"),
     ],
@@ -420,11 +537,15 @@ static BINS: Table = Table {
 
 static INVENTORY: Table = Table {
     name: "inventory",
+    // Nest `inventory.findMany({ include: { product, bin, warehouse } })` trả
+    // **full row** của ba bảng liên quan. `product_sku` là field phẳng Rust tự
+    // thêm trước đây — giữ để FE cũ không vỡ, nhưng portal Next đọc `product.sku`.
     select: "id, warehouse_id, bin_id, product_id, batch_number, expiry_date, lpn, \
-             quantity_on_hand, quantity_allocated, status, version, created_at, updated_at, \
-             (SELECT p.sku FROM products p WHERE p.id = inventory.product_id) \
-               AS product_sku",
-    order: "updated_at DESC",
+             quantity_on_hand, quantity_allocated, status, version, tenant_id, \
+             created_at, updated_at",
+    // Nest `inventory.controller.list` sắp `[{warehouseId: asc}, {productId: asc}]`;
+    // sắp theo `updated_at` khiến hai backend trả trang 20 dòng khác nhau.
+    order: "warehouse_id ASC, product_id ASC",
     fields: &[
         Field::text("id", "id"),
         Field::text("warehouse_id", "warehouseId"),
@@ -437,9 +558,9 @@ static INVENTORY: Table = Table {
         Field::int("quantity_allocated", "quantityAllocated"),
         Field::text("status", "status"),
         Field::int("version", "version"),
+        Field::text("tenant_id", "tenantId"),
         Field::timestamp("created_at", "createdAt"),
         Field::timestamp("updated_at", "updatedAt"),
-        Field::opt_text("product_sku", "productSku"),
     ],
     writable: &[],
     search: &["lpn", "batch_number"],
@@ -458,32 +579,397 @@ crud_routes!(
     read: Permission::InventoryRead,
     write: Permission::InventoryAdjust,
     required: ["sku", "name"],
+    // Nest `products.controller` trả `{data, meta}` (có phân trang).
+    envelope: true,
 );
 
 // Hợp đồng Nest không có `DELETE /warehouses/:id` — xoá mềm chỉ qua
 // `PATCH /warehouses/:id/soft-delete`.
-crud_routes_read_write!(
-    list: list_warehouses,
-    detail: warehouse_detail,
-    create: create_warehouse,
-    update: update_warehouse,
-    table: WAREHOUSES,
-    read: Permission::WarehousesRead,
-    write: Permission::WarehousesManage,
-    required: ["name", "code", "address"],
-);
+// Nest `warehouses.list` trả mảng trần và mỗi dòng kèm `manager` (full
+// `tenant_users`), còn detail include `zones.racks.bins` — viết tay cả hai thay
+// vì dùng macro.
+const WAREHOUSE_RELATIONS: Relations = Relations {
+    items: &[relation("manager", "tenant_users", "manager_id")],
+};
+
+async fn create_warehouse(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::WarehousesManage)?;
+    let payload = payload_of(&WAREHOUSES, body, &["name", "code", "address"])?;
+
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+    crud::create(tx, &WAREHOUSES, &payload).await.map(Json)
+}
+
+async fn update_warehouse(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::WarehousesManage)?;
+    let payload = payload_of(&WAREHOUSES, body, &[])?;
+
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+    crud::update(tx, &WAREHOUSES, &id, &payload)
+        .await?
+        .ok_or(ApiError::NotFound)
+        .map(Json)
+}
+
+async fn list_warehouses(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::WarehousesRead)?;
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let (mut items, _total) = crud::list(
+        tx,
+        &WAREHOUSES,
+        Some(query.term()),
+        Some(query.status.as_str()),
+        query.limit,
+        query.offset(),
+    )
+    .await?;
+    enrich_relations(tx, &mut items, WAREHOUSE_RELATIONS).await?;
+
+    Ok(Json(Value::Array(items)))
+}
+
+async fn warehouse_detail(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::WarehousesRead)?;
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let value = crud::find(tx, &WAREHOUSES, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let mut items = vec![value];
+    enrich_relations(tx, &mut items, WAREHOUSE_RELATIONS).await?;
+    let mut value = items.remove(0);
+    attach_warehouse_tree(tx, &mut value, &id).await?;
+    Ok(Json(value))
+}
+
+/// `zones → racks → bins` như `include` lồng của Nest ở `warehouses.detail`.
+async fn attach_warehouse_tree(
+    tx: &mut Transaction<'static, Postgres>,
+    value: &mut Value,
+    warehouse_id: &str,
+) -> Result<(), ApiError> {
+    let zones: Vec<(Value,)> =
+        sqlx::query_as("SELECT to_jsonb(z) FROM zones z WHERE z.warehouse_id = $1 ORDER BY z.code")
+            .bind(warehouse_id)
+            .fetch_all(&mut **tx)
+            .await?;
+
+    let mut zone_rows: Vec<Value> = zones.into_iter().map(|(zone,)| camelize(zone)).collect();
+
+    for zone in zone_rows.iter_mut() {
+        let Some(zone_id) = zone.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let racks: Vec<(Value,)> =
+            sqlx::query_as("SELECT to_jsonb(r) FROM racks r WHERE r.zone_id = $1 ORDER BY r.code")
+                .bind(&zone_id)
+                .fetch_all(&mut **tx)
+                .await?;
+
+        let mut rack_rows: Vec<Value> = racks.into_iter().map(|(rack,)| camelize(rack)).collect();
+        for rack in rack_rows.iter_mut() {
+            let Some(rack_id) = rack.get("id").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            let bins: Vec<(Value,)> = sqlx::query_as(
+                "SELECT to_jsonb(b) FROM bins b WHERE b.rack_id = $1 \
+                 ORDER BY b.row_index, b.level_index",
+            )
+            .bind(&rack_id)
+            .fetch_all(&mut **tx)
+            .await?;
+            if let Some(object) = rack.as_object_mut() {
+                object.insert(
+                    "bins".to_string(),
+                    Value::Array(bins.into_iter().map(|(bin,)| camelize(bin)).collect()),
+                );
+            }
+        }
+
+        if let Some(object) = zone.as_object_mut() {
+            object.insert("racks".to_string(), Value::Array(rack_rows));
+        }
+    }
+
+    if let Some(object) = value.as_object_mut() {
+        object.insert("zones".to_string(), Value::Array(zone_rows));
+    }
+    Ok(())
+}
 
 // Hợp đồng Nest không có `DELETE /bins/:id`.
-crud_routes_read_write!(
-    list: list_bins,
-    detail: bin_detail,
-    create: create_bin,
-    update: update_bin,
-    table: BINS,
-    read: Permission::InventoryRead,
-    write: Permission::InventoryAdjust,
-    required: ["barcode", "rack_id", "warehouse_id"],
-);
+// `DELETE /bins/:id` không có trong hợp đồng Nest. `GET /bins` trả kèm
+// `rack`/`warehouse` như `include` của Prisma, nên viết tay thay vì dùng macro.
+async fn list_bins(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::InventoryRead)?;
+
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let (mut items, total) = crud::list(
+        tx,
+        &BINS,
+        Some(query.term()),
+        Some(query.status.as_str()),
+        query.limit,
+        query.offset(),
+    )
+    .await?;
+
+    enrich_relations(tx, &mut items, BIN_RELATIONS).await?;
+
+    Ok(Json(
+        json!({ "data": items, "meta": page_meta(&query, total) }),
+    ))
+}
+
+async fn bin_detail(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::InventoryRead)?;
+
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let value = crud::find(tx, &BINS, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let mut items = vec![value];
+    enrich_relations(tx, &mut items, BIN_RELATIONS).await?;
+    Ok(Json(items.remove(0)))
+}
+
+async fn create_bin(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::WarehousesManage)?;
+    let payload = payload_of(&BINS, body, &["barcode", "rack_id", "warehouse_id"])?;
+
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+    crud::create(tx, &BINS, &payload).await.map(Json)
+}
+
+async fn update_bin(
+    _state: State<AppState>,
+    user: AuthUser,
+    tenant_tx: TenantTx,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::WarehousesManage)?;
+    let payload = payload_of(&BINS, body, &[])?;
+
+    let mut guard = guard(&tenant_tx).await?;
+    let tx = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+    crud::update(tx, &BINS, &id, &payload)
+        .await?
+        .ok_or(ApiError::NotFound)
+        .map(Json)
+}
+
+/// Một quan hệ cần gắn vào bản ghi: lấy id ở cột `fk` của bản ghi rồi đọc
+/// full row của bảng `table` để gắn vào khoá `json_key`. `nested` cho trường
+/// hợp Prisma include lồng hai cấp (`rack: { include: { zone: true } }`).
+struct Relation {
+    json_key: &'static str,
+    table: &'static str,
+    fk: &'static str,
+    nested: Option<(&'static str, &'static str, &'static str)>,
+}
+
+/// Danh sách quan hệ của một bảng.
+struct Relations {
+    items: &'static [Relation],
+}
+
+const fn relation(json_key: &'static str, table: &'static str, fk: &'static str) -> Relation {
+    Relation {
+        json_key,
+        table,
+        fk,
+        nested: None,
+    }
+}
+
+const BIN_RELATIONS: Relations = Relations {
+    items: &[
+        // Nest `bins.controller.list` include `rack: { include: { zone: true } }`.
+        Relation {
+            json_key: "rack",
+            table: "racks",
+            fk: "rack_id",
+            nested: Some(("zone", "zones", "zone_id")),
+        },
+        relation("warehouse", "warehouses", "warehouse_id"),
+    ],
+};
+
+const INVENTORY_RELATIONS: Relations = Relations {
+    items: &[
+        relation("product", "products", "product_id"),
+        relation("bin", "bins", "bin_id"),
+        relation("warehouse", "warehouses", "warehouse_id"),
+    ],
+};
+
+/// Đọc full row của `table` theo tập id; trả map id → JSON camelCase.
+async fn load_by_ids(
+    tx: &mut Transaction<'static, Postgres>,
+    table: &str,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, Value>, ApiError> {
+    let mut related = std::collections::HashMap::new();
+    if ids.is_empty() || !sql_ident_ok(table) {
+        return Ok(related);
+    }
+
+    let sql = format!("SELECT r.id, to_jsonb(r) FROM {table} r WHERE r.id = ANY($1)");
+    let rows: Vec<(String, Value)> = sqlx::query_as(&sql).bind(ids).fetch_all(&mut **tx).await?;
+    for (id, value) in rows {
+        related.insert(id, camelize(value));
+    }
+    Ok(related)
+}
+
+/// Chỉ cho tên bảng/cột `[a-z0-9_]` — mọi tên đều là hằng trong code, đây là
+/// chốt chặn thứ hai để không bao giờ nối chuỗi SQL từ input.
+fn sql_ident_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+}
+
+/// Gắn quan hệ vào từng bản ghi (một query mỗi quan hệ cho cả lô — không N+1).
+async fn enrich_relations(
+    tx: &mut Transaction<'static, Postgres>,
+    items: &mut [Value],
+    relations: Relations,
+) -> Result<(), ApiError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    for relation in relations.items {
+        if !sql_ident_ok(relation.table) || !sql_ident_ok(relation.fk) {
+            continue;
+        }
+
+        // Bản ghi đã ở dạng camelCase (`productId`), còn `fk` là tên cột DB
+        // (`product_id`) — phải quy đổi trước khi đọc.
+        let fk_key = &camel_key(relation.fk);
+
+        let ids: Vec<String> = items
+            .iter()
+            .filter_map(|item| item.get(fk_key).and_then(Value::as_str).map(str::to_string))
+            .collect();
+
+        let mut related = load_by_ids(tx, relation.table, &ids).await?;
+
+        // Include lồng: gắn bảng cấp hai vào từng row cấp một.
+        if let Some((nested_key, nested_table, nested_fk)) = relation.nested {
+            if sql_ident_ok(nested_table) && sql_ident_ok(nested_fk) {
+                let nested_key_src = camel_key(nested_fk);
+                let nested_ids: Vec<String> = related
+                    .values()
+                    .filter_map(|row| {
+                        row.get(&nested_key_src)
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                let nested_rows = load_by_ids(tx, nested_table, &nested_ids).await?;
+                for row in related.values_mut() {
+                    let Some(object) = row.as_object_mut() else {
+                        continue;
+                    };
+                    let key = object
+                        .get(&nested_key_src)
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let value = key
+                        .and_then(|key| nested_rows.get(&key).cloned())
+                        .unwrap_or(Value::Null);
+                    object.insert(nested_key.to_string(), value);
+                }
+            }
+        }
+
+        for item in items.iter_mut() {
+            let Some(object) = item.as_object_mut() else {
+                continue;
+            };
+            let key = object
+                .get(fk_key)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match key.and_then(|key| related.get(&key).cloned()) {
+                Some(value) => {
+                    object.insert(relation.json_key.to_string(), value);
+                }
+                None => {
+                    object.insert(relation.json_key.to_string(), Value::Null);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
 
 /// `PATCH /products/:id/soft-delete` — Nest dùng đúng route này để đặt
 /// `deleted_at`; `DELETE /products/:id` gọi cùng logic.
@@ -524,7 +1010,7 @@ async fn soft_delete_warehouse(
 }
 
 /// `(id, code, type, created_at, updated_at)`.
-type ZoneRow = (String, String, String, DateTime<Utc>, DateTime<Utc>);
+type ZoneRow = (String, String, String, DbTime, DbTime);
 
 fn zone_json(row: ZoneRow) -> Value {
     let (id, code, zone_type, created_at, updated_at) = row;
@@ -595,7 +1081,7 @@ async fn create_zone(
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
     let row: ZoneRow = sqlx::query_as(
-        "INSERT INTO zones (warehouse_id, code, \"type\") VALUES ($1, $2, $3) \
+        "INSERT INTO zones (warehouse_id, code, \"type\", id, updated_at) VALUES ($1, $2, $3, gen_random_uuid(), now()) \
          RETURNING id, code, \"type\", created_at, updated_at",
     )
     .bind(body.warehouse_id.trim())
@@ -626,21 +1112,12 @@ type BinRow = (
     Option<i32>,
     Option<i32>,
     Option<i32>,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    DbTime,
+    DbTime,
 );
 
 /// `(id, zone_id, code, aisle, rows, levels, created_at, updated_at)`.
-type RackRow = (
-    String,
-    String,
-    String,
-    String,
-    i32,
-    i32,
-    DateTime<Utc>,
-    DateTime<Utc>,
-);
+type RackRow = (String, String, String, String, i32, i32, DbTime, DbTime);
 
 fn rack_json(row: RackRow) -> Value {
     let (id, zone_id, code, aisle, rows, levels, created_at, updated_at) = row;
@@ -726,7 +1203,7 @@ async fn create_rack(
     };
 
     let row: RackRow = sqlx::query_as(
-        "INSERT INTO racks (zone_id, code, aisle, rows, levels) VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO racks (zone_id, code, aisle, rows, levels, id, updated_at) VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), now()) \
          RETURNING id, zone_id, code, aisle, rows, levels, created_at, updated_at",
     )
     .bind(&zone_id)
@@ -822,8 +1299,8 @@ async fn create_location_bin(
     };
 
     let row: BinRow = sqlx::query_as(
-        "INSERT INTO bins (barcode, rack_id, warehouse_id, row_index, level_index) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO bins (barcode, rack_id, warehouse_id, row_index, level_index, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), now()) \
          RETURNING id, barcode, rack_id, warehouse_id, row_index, level_index, \
                    max_weight_kg::float8, max_volume_cbm::float8, pos_x, pos_y, pos_z, \
                    created_at, updated_at",
@@ -877,7 +1354,7 @@ async fn list_inventory(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let (items, total) = crud::list(
+    let (mut items, total) = crud::list(
         tx,
         &INVENTORY,
         Some(query.term()),
@@ -886,6 +1363,9 @@ async fn list_inventory(
         query.offset(),
     )
     .await?;
+
+    // Nest `include: { product, bin, warehouse }` — full row cả ba.
+    enrich_relations(tx, &mut items, INVENTORY_RELATIONS).await?;
 
     Ok(Json(
         json!({ "data": items, "meta": page_meta(&query, total) }),
@@ -904,10 +1384,12 @@ async fn inventory_detail(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    crud::find(tx, &INVENTORY, &id)
+    let value = crud::find(tx, &INVENTORY, &id)
         .await?
-        .ok_or(ApiError::NotFound)
-        .map(Json)
+        .ok_or(ApiError::NotFound)?;
+    let mut items = vec![value];
+    enrich_relations(tx, &mut items, INVENTORY_RELATIONS).await?;
+    Ok(Json(items.remove(0)))
 }
 
 #[cfg(test)]

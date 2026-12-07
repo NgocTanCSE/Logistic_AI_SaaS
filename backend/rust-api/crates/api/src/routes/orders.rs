@@ -14,15 +14,15 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Postgres, Row};
 
-use crate::{auth::AuthUser, error::ApiError, state::AppState};
+use crate::{auth::AuthUser, error::ApiError, routes::support::cell, state::AppState};
 
-use infra::TenantTx;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -95,23 +95,31 @@ fn tx_of<'a>(
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))
 }
 
-fn iso(value: Option<DateTime<Utc>>) -> Value {
+fn iso(value: Option<DbTime>) -> Value {
     value.map_or(Value::Null, |value| Value::String(value.to_rfc3339()))
 }
 
-fn iso_at(value: DateTime<Utc>) -> Value {
+fn iso_at(value: DbTime) -> Value {
     Value::String(value.to_rfc3339())
 }
 
-fn text(value: Option<String>) -> Value {
-    value.map_or(Value::Null, Value::String)
-}
-
 /// `(id, product_id, sku, name, quantity, returned_quantity, weight_kg, volume_cbm)`.
-type ItemRow = (String, String, String, String, i32, i32, f64, f64);
+type ItemRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i32,
+    i32,
+    String,
+    f64,
+    f64,
+    DbTime,
+);
 
 /// `(id, status, location, description, timestamp)`.
-type EventRow = (String, String, Option<String>, String, DateTime<Utc>);
+type EventRow = (String, String, Option<String>, String, DbTime);
 
 /// `(tracking_code, status, recipient_name, recipient_address, lat, lng, eta,
 /// driver_id, driver_name, driver_phone)`.
@@ -122,14 +130,14 @@ type LiveOrderRow = (
     String,
     Option<f64>,
     Option<f64>,
-    Option<DateTime<Utc>>,
+    Option<DbTime>,
     Option<String>,
     Option<String>,
     Option<String>,
 );
 
 /// `(tracking_code, status, promised_at, actual_at)`.
-type SlaRow = (String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+type SlaRow = (String, String, Option<DbTime>, Option<DbTime>);
 
 /// `(id, product_id, quantity_requested, quantity_approved, condition,
 /// unit_refund_amount, notes)`.
@@ -150,7 +158,7 @@ type InspectionRow = (
     Option<String>,
     Option<String>,
     Option<f64>,
-    DateTime<Utc>,
+    DbTime,
 );
 
 /// `(id, amount, method, status, transaction_id, processed_at, created_at)`.
@@ -160,8 +168,8 @@ type RefundRow = (
     String,
     String,
     Option<String>,
-    Option<DateTime<Utc>>,
-    DateTime<Utc>,
+    Option<DbTime>,
+    DbTime,
 );
 
 /// `(id, code, name, description, created_at, updated_at)`.
@@ -170,8 +178,11 @@ type ReasonRow = (
     String,
     String,
     Option<String>,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    bool,
+    String,
+    DbTime,
+    DbTime,
+    Option<DbTime>,
 );
 
 /// Các cột đọc của một đơn, giữ đúng shape Prisma trả cho portal.
@@ -181,14 +192,13 @@ const ORDER_SELECT: &str = "o.id, o.tracking_code, o.client_id, o.client_order_r
      o.cod_amount::float8 AS cod_amount, o.shipping_fee::float8 AS shipping_fee, \
      o.notes, o.cancelled_reason, o.return_status, o.return_policy, \
      o.return_eligible_until, o.pod_image_url, o.driver_id, \
-     o.estimated_delivery_date, o.actual_delivery_time, o.created_at, o.updated_at";
+     o.estimated_delivery_date, o.actual_delivery_time, o.tenant_id, \
+     o.created_at, o.updated_at, o.deleted_at";
 
 fn order_json(row: &PgRow) -> Result<Value, ApiError> {
-    let read = |column: &str| -> Result<Value, ApiError> {
-        row.try_get::<Option<String>, _>(column)
-            .map(text)
-            .map_err(|error| ApiError::Internal(format!("order column {column}: {error}")))
-    };
+    // Đọc theo kiểu thật của cột: bảng có TIMESTAMP và FLOAT8, nên decode cứng
+    // sang TEXT làm cả danh sách trả 500 dù dữ liệu tốt.
+    let read = |column: &str| -> Result<Value, ApiError> { cell(row, column) };
 
     let value = json!({
         "id": read("id")?,
@@ -212,8 +222,10 @@ fn order_json(row: &PgRow) -> Result<Value, ApiError> {
         "driverId": read("driver_id")?,
         "estimatedDeliveryDate": read("estimated_delivery_date")?,
         "actualDeliveryTime": read("actual_delivery_time")?,
+        "tenantId": read("tenant_id")?,
         "createdAt": read("created_at")?,
         "updatedAt": read("updated_at")?,
+        "deletedAt": read("deleted_at")?,
     });
 
     Ok(value)
@@ -224,12 +236,29 @@ fn order_items_json(items: Vec<ItemRow>) -> Value {
         items
             .into_iter()
             .map(
-                |(id, product_id, sku, name, quantity, returned, weight, volume)| {
+                |(
+                    id,
+                    order_id,
+                    product_id,
+                    sku,
+                    name,
+                    quantity,
+                    returned,
+                    tenant_id,
+                    weight,
+                    volume,
+                    created_at,
+                )| {
+                    // Nest `items: { include: { product: { select: {...} } } }` trả
+                    // row `order_items` đầy đủ + `product` rút gọn.
                     json!({
                         "id": id,
+                        "tenantId": tenant_id,
+                        "orderId": order_id,
                         "productId": product_id,
                         "quantity": quantity,
                         "returnedQuantity": returned,
+                        "createdAt": crate::routes::support::iso(created_at),
                         "product": {
                             "sku": sku,
                             "name": name,
@@ -248,8 +277,9 @@ async fn load_items(
     order_id: &str,
 ) -> Result<Value, ApiError> {
     let rows: Vec<ItemRow> = sqlx::query_as(
-        "SELECT oi.id, oi.product_id, p.sku, p.name, oi.quantity, oi.returned_quantity, \
-                p.weight_kg::float8, p.volume_cbm::float8 \
+        "SELECT oi.id, oi.order_id, oi.product_id, p.sku, p.name, oi.quantity, \
+                oi.returned_quantity, oi.tenant_id, p.weight_kg::float8, \
+                p.volume_cbm::float8, oi.created_at \
          FROM order_items oi JOIN products p ON p.id = oi.product_id \
          WHERE oi.order_id = $1 ORDER BY oi.created_at",
     )
@@ -341,8 +371,8 @@ async fn write_event(
     description: &str,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "INSERT INTO order_tracking_events (order_id, status, location, description) \
-         VALUES ($1, $2, 'Tenant portal', $3)",
+        "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+         VALUES ($1, $2, 'Tenant portal', $3, gen_random_uuid())",
     )
     .bind(order_id)
     .bind(status)
@@ -364,13 +394,13 @@ fn generate_tracking_code() -> String {
         .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)
         .collect();
 
-    format!("SLG-{}-{suffix}", Utc::now().format("%Y%m%d"))
+    format!("SLG-{}-{suffix}", DbTime::now().format("%Y%m%d"))
 }
 
 /// `RMA-YYYYMMDD-8 hex`, như `generateReturnCode` của Nest.
 fn generate_return_code() -> String {
     let hex = uuid::Uuid::new_v4().simple().to_string();
-    format!("RMA-{}-{}", Utc::now().format("%Y%m%d"), &hex[..8])
+    format!("RMA-{}-{}", DbTime::now().format("%Y%m%d"), &hex[..8])
 }
 
 #[derive(Debug, Deserialize)]
@@ -601,9 +631,9 @@ async fn create_order(
 
     let tracking_code = generate_tracking_code();
     let row: Option<PgRow> = sqlx::query(&format!(
-        "INSERT INTO orders (tracking_code, client_id, client_order_ref, status, \
-             recipient_name, recipient_phone, recipient_address, cod_amount, shipping_fee, notes) \
-         VALUES ($1, $2, $3, 'NEW', $4, $5, $6, $7, $8, $9) RETURNING {ORDER_SELECT}, \
+        "INSERT INTO orders AS o (tracking_code, client_id, client_order_ref, status, \
+             recipient_name, recipient_phone, recipient_address, cod_amount, shipping_fee, notes, id, updated_at) \
+         VALUES ($1, $2, $3, 'NEW', $4, $5, $6, $7, $8, $9, gen_random_uuid(), now()) RETURNING {ORDER_SELECT}, \
          (SELECT name FROM clients WHERE id = $2) AS client_name"
     ))
     .bind(&tracking_code)
@@ -622,7 +652,7 @@ async fn create_order(
     let order_id: String = row.try_get("id")?;
 
     for item in &body.items {
-        sqlx::query("INSERT INTO order_items (order_id, product_id, quantity) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO order_items (order_id, product_id, quantity, id) VALUES ($1, $2, $3, gen_random_uuid())")
             .bind(&order_id)
             .bind(&item.product_id)
             .bind(item.quantity)
@@ -688,14 +718,14 @@ async fn update_order(
     let tx = tx_of(&mut guard)?;
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE orders SET \
+        "UPDATE orders o SET \
            recipient_name = COALESCE($2, recipient_name), \
            recipient_phone = COALESCE($3, recipient_phone), \
            recipient_address = COALESCE($4, recipient_address), \
            cod_amount = COALESCE($5, cod_amount), \
            shipping_fee = COALESCE($6, shipping_fee), \
            notes = COALESCE($7, notes), updated_at = now() \
-         WHERE id = $1 AND deleted_at IS NULL RETURNING {ORDER_SELECT}"
+         WHERE o.id = $1 AND o.deleted_at IS NULL RETURNING {ORDER_SELECT}"
     ))
     .bind(&id)
     .bind(body.recipient_name.as_deref().map(str::trim))
@@ -725,8 +755,8 @@ async fn cancel_order(
     let tx = tx_of(&mut guard)?;
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE orders SET status = 'CANCELLED', updated_at = now() \
-         WHERE id = $1 AND deleted_at IS NULL RETURNING {ORDER_SELECT}"
+        "UPDATE orders o SET status = 'CANCELLED', updated_at = now() \
+         WHERE o.id = $1 AND o.deleted_at IS NULL RETURNING {ORDER_SELECT}"
     ))
     .bind(&id)
     .fetch_optional(&mut **tx)
@@ -863,10 +893,10 @@ async fn advance_status(
     }
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE orders SET status = $2, \
+        "UPDATE orders o SET status = $2, \
            actual_delivery_time = CASE WHEN $2 = 'DELIVERED' THEN now() ELSE actual_delivery_time END, \
            updated_at = now() \
-         WHERE id = $1 RETURNING {ORDER_SELECT}"
+         WHERE o.id = $1 RETURNING {ORDER_SELECT}"
     ))
     .bind(&id)
     .bind(&body.status)
@@ -942,7 +972,7 @@ async fn assign_trip(
     }
 
     let updated = sqlx::query(
-        "UPDATE orders SET driver_id = $2, status = 'UNASSIGNED', updated_at = now() \
+        "UPDATE orders o SET driver_id = $2, status = 'UNASSIGNED', updated_at = now() \
          WHERE id = ANY($1) AND status IN ('NEW','UNASSIGNED')",
     )
     .bind(&body.order_ids)
@@ -1036,8 +1066,8 @@ async fn reschedule(
     let (status,) = current.ok_or(ApiError::NotFound)?;
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE orders SET estimated_delivery_date = $2, updated_at = now() \
-         WHERE id = $1 RETURNING {ORDER_SELECT}"
+        "UPDATE orders o SET estimated_delivery_date = $2, updated_at = now() \
+         WHERE o.id = $1 RETURNING {ORDER_SELECT}"
     ))
     .bind(&id)
     .bind(promised_at)
@@ -1098,7 +1128,7 @@ async fn order_live(
 
     // Điểm cuối trong GPS log của chuyến chở đơn; chưa có log thì dùng toạ độ
     // người nhận. Không sinh toạ độ giả.
-    let last_point: Option<(f64, f64, DateTime<Utc>)> = sqlx::query_as(
+    let last_point: Option<(f64, f64, DbTime)> = sqlx::query_as(
         "SELECT g.lat::float8, g.lng::float8, g.\"timestamp\" \
          FROM gps_tracking_logs g \
          JOIN deliveries dl ON dl.trip_id = g.trip_id \
@@ -1202,15 +1232,11 @@ async fn order_sla(
 const RETURN_SELECT: &str = "r.id, r.return_code, r.order_id, r.client_id, r.status, \
      r.reason_id, r.reason_note, r.pickup_address, r.pickup_lat::float8 AS pickup_lat, \
      r.pickup_lng::float8 AS pickup_lng, r.pickup_driver_id, r.pickup_scheduled_at, \
-     r.picked_up_at, r.return_type, r.notes, r.approved_at, r.rejection_reason, \
+     r.picked_up_at, r.\"returnType\", r.notes, r.approved_at, r.rejection_reason, \
      r.created_at, r.updated_at";
 
 fn return_json(row: &PgRow) -> Result<Value, ApiError> {
-    let read = |column: &str| -> Result<Value, ApiError> {
-        row.try_get::<Option<String>, _>(column)
-            .map(text)
-            .map_err(|error| ApiError::Internal(format!("return column {column}: {error}")))
-    };
+    let read = |column: &str| -> Result<Value, ApiError> { cell(row, column) };
 
     Ok(json!({
         "id": read("id")?,
@@ -1226,7 +1252,7 @@ fn return_json(row: &PgRow) -> Result<Value, ApiError> {
         "pickupDriverId": read("pickup_driver_id")?,
         "pickupScheduledAt": read("pickup_scheduled_at")?,
         "pickedUpAt": read("picked_up_at")?,
-        "returnType": read("return_type")?,
+        "returnType": read("returnType")?,
         "notes": read("notes")?,
         "approvedAt": read("approved_at")?,
         "rejectionReason": read("rejection_reason")?,
@@ -1505,8 +1531,8 @@ async fn create_return(
     let code = generate_return_code();
     let row: Option<PgRow> = sqlx::query(&format!(
         "INSERT INTO return_requests (return_code, order_id, client_id, reason_id, reason_note, \
-             return_type, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'PENDING') RETURNING {RETURN_SELECT}"
+             \"returnType\", status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', gen_random_uuid(), now()) RETURNING {RETURN_SELECT}"
     ))
     .bind(&code)
     .bind(&order_id)
@@ -1535,8 +1561,8 @@ async fn create_return(
 
     for item in &body.items {
         sqlx::query(
-            "INSERT INTO return_items (return_request_id, product_id, quantity_requested) \
-             VALUES ($1, $2, $3)",
+            "INSERT INTO return_items (return_request_id, product_id, quantity_requested, id, updated_at) \
+             VALUES ($1, $2, $3, gen_random_uuid(), now())",
         )
         .bind(&return_id)
         .bind(&item.product_id)
@@ -1645,8 +1671,8 @@ async fn approve_return(
     }
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE return_requests SET status = 'APPROVED', approved_at = now(), updated_at = now() \
-         WHERE id = $1 RETURNING {RETURN_SELECT}"
+        "UPDATE return_requests r SET status = 'APPROVED', approved_at = now(), updated_at = now() \
+         WHERE r.id = $1 RETURNING {RETURN_SELECT}"
     ))
     .bind(&id)
     .fetch_optional(&mut **tx)
@@ -1703,8 +1729,8 @@ async fn reject_return(
     }
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE return_requests SET status = 'REJECTED', rejection_reason = $2, updated_at = now() \
-         WHERE id = $1 RETURNING {RETURN_SELECT}"
+        "UPDATE return_requests r SET status = 'REJECTED', rejection_reason = $2, updated_at = now() \
+         WHERE r.id = $1 RETURNING {RETURN_SELECT}"
     ))
     .bind(&id)
     .bind(reason)
@@ -1782,10 +1808,10 @@ async fn schedule_pickup(
     }
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE return_requests SET status = 'PICKUP_SCHEDULED', pickup_address = $2, \
+        "UPDATE return_requests r SET status = 'PICKUP_SCHEDULED', pickup_address = $2, \
            pickup_lat = $3, pickup_lng = $4, pickup_driver_id = $5, pickup_scheduled_at = $6, \
            updated_at = now() \
-         WHERE id = $1 RETURNING {RETURN_SELECT}"
+         WHERE r.id = $1 RETURNING {RETURN_SELECT}"
     ))
     .bind(&id)
     .bind(body.pickup_address.trim())
@@ -1849,8 +1875,8 @@ async fn inspect_return(
 
     sqlx::query(
         "INSERT INTO return_inspections (return_request_id, condition, damage_notes, images_json, \
-             approved_refund, warehouse_id, bin_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             approved_refund, warehouse_id, bin_id, id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, gen_random_uuid())",
     )
     .bind(&id)
     .bind(body.condition.trim())
@@ -1863,8 +1889,8 @@ async fn inspect_return(
     .await?;
 
     let row: Option<PgRow> = sqlx::query(&format!(
-        "UPDATE return_requests SET status = 'INSPECTED', updated_at = now() \
-         WHERE id = $1 RETURNING {RETURN_SELECT}"
+        "UPDATE return_requests r SET status = 'INSPECTED', updated_at = now() \
+         WHERE r.id = $1 RETURNING {RETURN_SELECT}"
     ))
     .bind(&id)
     .fetch_optional(&mut **tx)
@@ -1947,8 +1973,8 @@ async fn process_refund(
 
     let row: RefundRow = sqlx::query_as(
             "INSERT INTO refunds (return_request_id, invoice_id, amount, method, status, \
-                 transaction_id, processed_at) \
-             VALUES ($1, $2, $3, $4, 'PROCESSED', $5, now()) \
+                 transaction_id, processed_at, id, updated_at) \
+             VALUES ($1, $2, $3, $4, 'PROCESSED', $5, now(), gen_random_uuid(), now()) \
              RETURNING id, amount::float8, method, status, transaction_id, processed_at, created_at",
         )
         .bind(&id)
@@ -1967,7 +1993,7 @@ async fn process_refund(
 
     if refunded + body.amount >= eligible {
         sqlx::query(
-            "UPDATE return_requests SET status = 'REFUNDED', updated_at = now() WHERE id = $1",
+            "UPDATE return_requests r SET status = 'REFUNDED', updated_at = now() WHERE id = $1",
         )
         .bind(&id)
         .execute(&mut **tx)
@@ -2007,25 +2033,41 @@ async fn list_return_reasons(
     let tx = tx_of(&mut guard)?;
 
     let rows: Vec<ReasonRow> = sqlx::query_as(
-        "SELECT id, code, name, description, created_at, updated_at FROM return_reasons \
-             WHERE is_active AND deleted_at IS NULL ORDER BY name",
+        "SELECT id, code, name, description, is_active, tenant_id, created_at, updated_at, \
+                deleted_at FROM return_reasons \
+         WHERE is_active AND deleted_at IS NULL ORDER BY name",
     )
     .fetch_all(&mut **tx)
     .await?;
 
     Ok(Json(Value::Array(
         rows.into_iter()
-            .map(|(id, code, name, description, created_at, updated_at)| {
-                json!({
-                    "id": id,
-                    "code": code,
-                    "name": name,
-                    "description": description,
-                    "isActive": true,
-                    "createdAt": iso_at(created_at),
-                    "updatedAt": iso_at(updated_at),
-                })
-            })
+            .map(
+                |(
+                    id,
+                    code,
+                    name,
+                    description,
+                    is_active,
+                    tenant_id,
+                    created_at,
+                    updated_at,
+                    deleted_at,
+                )| {
+                    // Nest `returnReason.findMany` không `select` → trả full row.
+                    json!({
+                        "id": id,
+                        "code": code,
+                        "name": name,
+                        "description": description,
+                        "isActive": is_active,
+                        "tenantId": tenant_id,
+                        "createdAt": iso_at(created_at),
+                        "updatedAt": iso_at(updated_at),
+                        "deletedAt": deleted_at.map_or(Value::Null, crate::routes::support::iso),
+                    })
+                },
+            )
             .collect(),
     )))
 }

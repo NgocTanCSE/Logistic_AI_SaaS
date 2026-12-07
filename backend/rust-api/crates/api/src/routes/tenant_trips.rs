@@ -12,11 +12,12 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
+
+use chrono::Utc;
 
 use crate::{
     auth::AuthUser,
@@ -25,7 +26,7 @@ use crate::{
     state::AppState,
 };
 
-use infra::TenantTx;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
@@ -106,71 +107,23 @@ fn is_active_trip_status(status: &str) -> bool {
     )
 }
 
-/// `(id, full_name, phone, license_class, license_expiry)`.
-type DriverLicenseRow = (String, String, Option<String>, String, DateTime<Utc>);
-
 /// `(id, full_name, phone, license_class, status)` — driver đang đăng nhập.
 type DriverSessionRow = (String, String, Option<String>, String, String);
 
-/// `(id, tracking_code, recipient_name, recipient_phone, recipient_address,
-/// created_at)` — đơn chưa gán chuyến.
-type UnassignedOrderRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<DateTime<Utc>>,
-);
-
-/// `(id, trip_code, vehicle_id, driver_id, status, total_weight_kg,
-/// total_volume_cbm, estimated_distance_km, actual_distance_km, ai_optimized,
-/// departure_time, return_time, created_at, updated_at)`.
-#[allow(clippy::type_complexity)]
-type TripRow = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    f64,
-    f64,
-    Option<f64>,
-    Option<f64>,
-    bool,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    DateTime<Utc>,
-    DateTime<Utc>,
-);
-
-const TRIP_SELECT: &str = "t.id, t.trip_code, t.vehicle_id, t.driver_id, t.status, \
-     t.total_weight_kg::float8, t.total_volume_cbm::float8, \
-     t.estimated_distance_km::float8, t.actual_distance_km::float8, t.ai_optimized, \
-     t.departure_time, t.return_time, t.created_at, t.updated_at";
+/// `(id, trip_json)` — cả row `trips` trả bằng `to_jsonb` rồi camelize.
+///
+/// Lý do: Nest `trip.findMany` không `select` nên trả **mọi** cột
+/// (`plannedRouteGeometry`, `actualRouteGeometry`, `metadata`, `syncVersion`,
+/// `tenantId`…). Liệt kê tay từng cột vượt giới hạn 16 phần tử của tuple sqlx và
+/// dễ lệch khi schema thêm cột.
+type TripRow = (String, Value);
 
 fn trip_json(row: &TripRow) -> Value {
-    json!({
-        "id": row.0,
-        "tripCode": row.1,
-        "vehicleId": row.2,
-        "driverId": row.3,
-        "status": row.4,
-        "totalWeightKg": row.5,
-        "totalVolumeCbm": row.6,
-        "estimatedDistanceKm": row.7,
-        "actualDistanceKm": row.8,
-        "aiOptimized": row.9,
-        "departureTime": opt_iso(row.10),
-        "returnTime": opt_iso(row.11),
-        "createdAt": iso(row.12),
-        "updatedAt": iso(row.13),
-    })
+    crate::routes::support::camelize(row.1.clone())
 }
 
 async fn load_trip(tx: &mut Transaction<'static, Postgres>, id: &str) -> Result<TripRow, ApiError> {
-    let sql = format!("SELECT {TRIP_SELECT} FROM trips t WHERE t.id = $1 LIMIT 1");
-    sqlx::query_as(&sql)
+    sqlx::query_as("SELECT id, to_jsonb(t) FROM trips t WHERE t.id = $1 LIMIT 1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
@@ -185,26 +138,29 @@ async fn load_driver_json(
         return Ok(Value::Null);
     };
 
-    let row: Option<DriverLicenseRow> = sqlx::query_as(
-        "SELECT d.id, d.full_name, u.phone, d.license_class, d.license_expiry \
-         FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id WHERE d.id = $1 LIMIT 1",
+    // Nest `driver: { include: { user: true } }` → full row `drivers` + `user`
+    // (trừ `password_hash`/`reset_token*`).
+    let row: Option<(Value, Option<Value>)> = sqlx::query_as(
+        "SELECT to_jsonb(d) AS driver, \
+                (to_jsonb(u) - 'password_hash' - 'reset_token' - 'reset_token_expiry') \
+                  AS user_json \
+         FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id \
+         WHERE d.id = $1 LIMIT 1",
     )
     .bind(driver_id)
     .fetch_optional(&mut **tx)
     .await?;
 
-    Ok(row.map_or(
-        Value::Null,
-        |(id, full_name, phone, license_class, expiry)| {
-            json!({
-                "id": id,
-                "fullName": full_name,
-                "phone": phone,
-                "licenseClass": license_class,
-                "licenseExpiry": iso(expiry),
-            })
-        },
-    ))
+    Ok(row.map_or(Value::Null, |(driver, user)| {
+        let mut value = crate::routes::support::camelize(driver);
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "user".to_string(),
+                user.map_or(Value::Null, crate::routes::support::camelize),
+            );
+        }
+        value
+    }))
 }
 
 async fn load_vehicle_json(
@@ -215,51 +171,29 @@ async fn load_vehicle_json(
         return Ok(Value::Null);
     };
 
-    let row: Option<(String, String, String, f64, f64)> = sqlx::query_as(
-        "SELECT id, plate_number, \"type\", capacity_kg::float8, capacity_cbm::float8 \
-         FROM vehicles WHERE id = $1 LIMIT 1",
-    )
-    .bind(vehicle_id)
-    .fetch_optional(&mut **tx)
-    .await?;
+    // Nest `vehicle: true` → full row.
+    let row: Option<(Value,)> =
+        sqlx::query_as("SELECT to_jsonb(v) FROM vehicles v WHERE v.id = $1 LIMIT 1")
+            .bind(vehicle_id)
+            .fetch_optional(&mut **tx)
+            .await?;
 
-    Ok(row.map_or(
-        Value::Null,
-        |(id, plate, kind, capacity_kg, capacity_cbm)| {
-            json!({
-                "id": id,
-                "plateNumber": plate,
-                "type": kind,
-                "capacityKg": capacity_kg,
-                "capacityCbm": capacity_cbm,
-            })
-        },
-    ))
+    Ok(row.map_or(Value::Null, |(vehicle,)| {
+        crate::routes::support::camelize(vehicle)
+    }))
 }
 
-/// `(id, stop_type, sequence, address, status, planned_eta, actual_arrival_time,
-/// tracking_code, recipient_name, cod_amount)`.
-#[allow(clippy::type_complexity)]
-type StopRow = (
-    String,
-    String,
-    i32,
-    Option<String>,
-    String,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<String>,
-    Option<String>,
-    Option<f64>,
-);
-
+/// Stops của chuyến. Nest `stops: { include: { order: { select } } }` — mỗi
+/// phần tử là row `trip_stops` (full) kèm `order` rút gọn.
 async fn load_stops(
     tx: &mut Transaction<'static, Postgres>,
     trip_id: &str,
 ) -> Result<Value, ApiError> {
-    let rows: Vec<StopRow> = sqlx::query_as(
-        "SELECT s.id, s.stop_type, s.sequence, s.address, s.status, s.planned_eta, \
-                s.actual_arrival_time, o.tracking_code, o.recipient_name, o.cod_amount::float8 \
+    let rows: Vec<(Value, Option<Value>)> = sqlx::query_as(
+        "SELECT to_jsonb(s) AS stop, \
+                CASE WHEN o.id IS NULL THEN NULL ELSE jsonb_build_object( \
+                  'trackingCode', o.tracking_code, 'recipientName', o.recipient_name, \
+                  'lat', o.lat, 'lng', o.lng, 'codAmount', o.cod_amount) END AS order_json \
          FROM trip_stops s LEFT JOIN orders o ON o.id = s.order_id \
          WHERE s.trip_id = $1 ORDER BY s.sequence ASC",
     )
@@ -269,35 +203,16 @@ async fn load_stops(
 
     Ok(Value::Array(
         rows.into_iter()
-            .map(
-                |(
-                    id,
-                    stop_type,
-                    sequence,
-                    address,
-                    status,
-                    planned_eta,
-                    arrival,
-                    code,
-                    name,
-                    cod,
-                )| {
-                    json!({
-                        "id": id,
-                        "stopType": stop_type,
-                        "sequence": sequence,
-                        "address": address,
-                        "status": status,
-                        "plannedEta": opt_iso(planned_eta),
-                        "actualArrivalTime": opt_iso(arrival),
-                        "order": code.map(|code| json!({
-                            "trackingCode": code,
-                            "recipientName": name,
-                            "codAmount": cod,
-                        })),
-                    })
-                },
-            )
+            .map(|(stop, order)| {
+                let mut value = crate::routes::support::camelize(stop);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "order".to_string(),
+                        order.map_or(Value::Null, crate::routes::support::camelize),
+                    );
+                }
+                value
+            })
             .collect(),
     ))
 }
@@ -307,8 +222,10 @@ async fn full_trip(
     row: &TripRow,
 ) -> Result<Value, ApiError> {
     let mut value = trip_json(row);
-    let driver = load_driver_json(tx, row.3.as_deref()).await?;
-    let vehicle = load_vehicle_json(tx, row.2.as_deref()).await?;
+    let driver_id = row.1.get("driver_id").and_then(Value::as_str);
+    let vehicle_id = row.1.get("vehicle_id").and_then(Value::as_str);
+    let driver = load_driver_json(tx, driver_id).await?;
+    let vehicle = load_vehicle_json(tx, vehicle_id).await?;
     let stops = load_stops(tx, &row.0).await?;
 
     if let Some(object) = value.as_object_mut() {
@@ -363,12 +280,12 @@ async fn list_trips(
     let pattern = format!("%{}%", query.search.trim());
     let status = query.status.trim();
 
-    let rows: Vec<TripRow> = sqlx::query_as(&format!(
-        "SELECT {TRIP_SELECT} FROM trips t \
+    let rows: Vec<TripRow> = sqlx::query_as(
+        "SELECT id, to_jsonb(t) FROM trips t \
          WHERE ($1 = '' OR t.status = $1) \
            AND ($2 = '%%' OR t.trip_code ILIKE $2) \
-         ORDER BY t.created_at DESC LIMIT $3 OFFSET $4"
-    ))
+         ORDER BY t.created_at DESC, t.id DESC LIMIT $3 OFFSET $4",
+    )
     .bind(status)
     .bind(&pattern)
     .bind(page_query.limit())
@@ -431,12 +348,12 @@ async fn create_trip(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let code = format!("TRP-{}", Utc::now().timestamp_millis() % 100_000_000_i64);
+    let code = format!("TRP-{}", DbTime::now().timestamp_millis() % 100_000_000_i64);
 
-    let row: TripRow = sqlx::query_as(&format!(
-        "INSERT INTO trips (trip_code, vehicle_id, driver_id, status, total_weight_kg, total_volume_cbm) \
-         VALUES ($1, $2, $3, 'PLANNED', $4, $5) RETURNING {TRIP_SELECT}"
-    ))
+    let row: TripRow = sqlx::query_as(
+        "INSERT INTO trips AS t (trip_code, vehicle_id, driver_id, status, total_weight_kg, total_volume_cbm, id, updated_at) \
+         VALUES ($1, $2, $3, 'PLANNED', $4, $5, gen_random_uuid(), now()) RETURNING t.id, to_jsonb(t)",
+    )
     .bind(&code)
     .bind(body.vehicle_id.as_deref())
     .bind(body.driver_id.as_deref())
@@ -474,14 +391,14 @@ async fn update_trip(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let row: Option<TripRow> = sqlx::query_as(&format!(
+    let row: Option<TripRow> = sqlx::query_as(
         "UPDATE trips t SET vehicle_id = COALESCE($2, t.vehicle_id), \
            driver_id = COALESCE($3, t.driver_id), \
            total_weight_kg = COALESCE($4, t.total_weight_kg), \
            total_volume_cbm = COALESCE($5, t.total_volume_cbm), \
            ai_optimized = COALESCE($6, t.ai_optimized), updated_at = now() \
-         WHERE t.id = $1 RETURNING {TRIP_SELECT}"
-    ))
+         WHERE t.id = $1 RETURNING t.id, to_jsonb(t)",
+    )
     .bind(&id)
     .bind(body.vehicle_id.as_deref())
     .bind(body.driver_id.as_deref())
@@ -521,15 +438,20 @@ async fn dispatch_trip(
     let tx = tx_of(&mut guard)?;
 
     let trip = load_trip(tx, &id).await?;
-    if !matches!(trip.4.as_str(), "PLANNED" | "DRAFT" | "NEW") {
+    let trip_status = trip
+        .1
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !matches!(trip_status.as_str(), "PLANNED" | "DRAFT" | "NEW") {
         return Err(ApiError::BadRequest(format!(
-            "Chuyến đang ở trạng thái {} không dispatch lại được.",
-            trip.4
+            "Chuyến đang ở trạng thái {trip_status} không dispatch lại được."
         )));
     }
 
     if let Some(driver_id) = &driver_id {
-        let driver: Option<(String, DateTime<Utc>)> =
+        let driver: Option<(String, DbTime)> =
             sqlx::query_as("SELECT status, license_expiry FROM drivers WHERE id = $1 LIMIT 1")
                 .bind(driver_id)
                 .fetch_optional(&mut **tx)
@@ -541,7 +463,7 @@ async fn dispatch_trip(
                 "Tài xế không sẵn sàng (trạng thái {status})."
             )));
         }
-        if expiry < Utc::now() {
+        if expiry < DbTime::now() {
             return Err(ApiError::BadRequest(format!(
                 "Bằng lái đã hết hạn từ {}.",
                 expiry.to_rfc3339()
@@ -594,11 +516,11 @@ async fn dispatch_trip(
         }
     }
 
-    let row: TripRow = sqlx::query_as(&format!(
+    let row: TripRow = sqlx::query_as(
         "UPDATE trips t SET driver_id = COALESCE($2, t.driver_id), \
            vehicle_id = COALESCE($3, t.vehicle_id), status = 'DISPATCHED', updated_at = now() \
-         WHERE t.id = $1 RETURNING {TRIP_SELECT}"
-    ))
+         WHERE t.id = $1 RETURNING t.id, to_jsonb(t)",
+    )
     .bind(&id)
     .bind(driver_id.as_deref())
     .bind(vehicle_id.as_deref())
@@ -685,10 +607,10 @@ async fn start_trip(
         )));
     }
 
-    let row: TripRow = sqlx::query_as(&format!(
+    let row: TripRow = sqlx::query_as(
         "UPDATE trips t SET status = 'IN_PROGRESS', departure_time = now(), updated_at = now() \
-         WHERE t.id = $1 RETURNING {TRIP_SELECT}"
-    ))
+         WHERE t.id = $1 RETURNING t.id, to_jsonb(t)",
+    )
     .bind(&id)
     .fetch_one(&mut **tx)
     .await?;
@@ -714,10 +636,10 @@ async fn complete_trip(
         )));
     }
 
-    let row: TripRow = sqlx::query_as(&format!(
+    let row: TripRow = sqlx::query_as(
         "UPDATE trips t SET status = 'COMPLETED', return_time = now(), updated_at = now() \
-         WHERE t.id = $1 RETURNING {TRIP_SELECT}"
-    ))
+         WHERE t.id = $1 RETURNING t.id, to_jsonb(t)",
+    )
     .bind(&id)
     .fetch_one(&mut **tx)
     .await?;
@@ -744,10 +666,10 @@ async fn cancel_trip(
         )));
     }
 
-    let row: TripRow = sqlx::query_as(&format!(
+    let row: TripRow = sqlx::query_as(
         "UPDATE trips t SET status = 'CANCELLED', updated_at = now() \
-         WHERE t.id = $1 RETURNING {TRIP_SELECT}"
-    ))
+         WHERE t.id = $1 RETURNING t.id, to_jsonb(t)",
+    )
     .bind(&id)
     .fetch_one(&mut **tx)
     .await?;
@@ -845,16 +767,9 @@ async fn add_stop(
     .fetch_one(&mut **tx)
     .await?;
 
-    let row: (
-        String,
-        String,
-        i32,
-        Option<String>,
-        String,
-        Option<DateTime<Utc>>,
-    ) = sqlx::query_as(
-        "INSERT INTO trip_stops (trip_id, order_id, stop_type, sequence, address, planned_eta) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+    let row: (String, String, i32, Option<String>, String, Option<DbTime>) = sqlx::query_as(
+        "INSERT INTO trip_stops (trip_id, order_id, stop_type, sequence, address, planned_eta, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, gen_random_uuid(), now()) \
          RETURNING id, stop_type, sequence, address, status, planned_eta",
     )
     .bind(&id)
@@ -897,6 +812,10 @@ async fn trip_stops(
     Ok(Json(load_stops(tx, &id).await?))
 }
 
+/// `GET /logistics/dispatch/unassigned-orders` — Nest `order.findMany({ where,
+/// take: 50 })` **không `select`, không `orderBy`**, nên trả full row `orders`
+/// theo thứ tự vật lý. Bỏ `ORDER BY` để cùng trang 50 dòng với Nest trên cùng
+/// dữ liệu.
 async fn unassigned_orders(
     _state: State<AppState>,
     user: AuthUser,
@@ -907,28 +826,16 @@ async fn unassigned_orders(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let rows: Vec<UnassignedOrderRow> = sqlx::query_as(
-        "SELECT id, tracking_code, recipient_name, recipient_phone, recipient_address, created_at \
-         FROM orders \
-         WHERE status IN ('NEW','UNASSIGNED') AND driver_id IS NULL AND deleted_at IS NULL \
-         ORDER BY created_at DESC LIMIT 50",
+    let rows: Vec<(Value,)> = sqlx::query_as(
+        "SELECT to_jsonb(o) FROM orders o \
+         WHERE o.status IN ('NEW','UNASSIGNED') AND o.driver_id IS NULL LIMIT 50",
     )
     .fetch_all(&mut **tx)
     .await?;
 
     Ok(Json(Value::Array(
         rows.into_iter()
-            .map(|(id, code, name, phone, address, created_at)| {
-                json!({
-                    "id": id,
-                    "trackingCode": code,
-                    "recipientName": name,
-                    "recipientPhone": phone,
-                    "recipientAddress": address,
-                    "status": "NEW",
-                    "createdAt": opt_iso(created_at),
-                })
-            })
+            .map(|(order,)| crate::routes::support::camelize(order))
             .collect(),
     )))
 }
@@ -939,7 +846,7 @@ async fn current_driver(
     sub: &str,
 ) -> Result<DriverSessionRow, ApiError> {
     sqlx::query_as(
-        "SELECT d.id, d.full_name, u.phone, d.license_class, d.status \
+        "SELECT d.id, COALESCE(u.full_name, ''), u.phone, d.license_class, d.status \
          FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id \
          WHERE d.user_id = $1 LIMIT 1",
     )
@@ -981,7 +888,7 @@ async fn driver_remittance(
     let tx = tx_of(&mut guard)?;
     let (driver_id, _, _, _, _) = current_driver(tx, &user.0.sub).await?;
 
-    let rows: Vec<(String, f64, f64, f64, String, DateTime<Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, f64, f64, f64, String, DbTime)> = sqlx::query_as(
         "SELECT id, total_cod_collected::float8, total_expenses_deducted::float8, \
                 amount_remitted::float8, status, created_at \
          FROM cod_remittances WHERE driver_id = $1 ORDER BY created_at DESC LIMIT 20",
@@ -1056,9 +963,9 @@ async fn create_driver_expense(
         _ => "OTHER".to_string(),
     };
 
-    let row: (String, f64, String, Option<String>, String, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO driver_expenses (driver_id, trip_id, amount, category, note, status) \
-         VALUES ($1, $2, $3, $4, $5, 'PENDING') \
+    let row: (String, f64, String, Option<String>, String, DbTime) = sqlx::query_as(
+        "INSERT INTO driver_expenses (driver_id, trip_id, amount, category, note, status, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'PENDING', gen_random_uuid(), now()) \
          RETURNING id, amount::float8, category, note, status, created_at",
     )
     .bind(&driver_id)
@@ -1099,35 +1006,37 @@ async fn create_driver_sos(
     let tx = tx_of(&mut guard)?;
     let (driver_id, _, _, _, _) = current_driver(tx, &user.0.sub).await?;
 
-    let code: String =
-        sqlx::query_scalar("SELECT 'SOS-' || lpad((count(*) + 1)::text, 4, '0') FROM sos_alerts")
-            .fetch_one(&mut **tx)
-            .await?;
-
-    let row: (String, String, String, Option<String>, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO sos_alerts (sos_code, driver_id, trip_id, message, status) \
-         VALUES ($1, $2, $3, $4, 'OPEN') \
-         RETURNING id, sos_code, status, message, created_at",
+    // Bảng `sos_alerts` không có cột `sos_code`; mã `SOS-xxxx` sinh từ số thứ
+    // tự để UI hiển thị, không ghi vào DB.
+    let row: (String, String, Option<String>, DbTime) = sqlx::query_as(
+        "INSERT INTO sos_alerts (driver_id, trip_id, message, status, id, updated_at) \
+         VALUES ($1, $2, $3, 'OPEN', gen_random_uuid(), now()) \
+         RETURNING id, status, message, created_at",
     )
-    .bind(&code)
     .bind(&driver_id)
     .bind(body.trip_id.as_deref())
     .bind(body.message.as_deref())
     .fetch_one(&mut **tx)
     .await?;
 
+    let sequence: i64 = sqlx::query_scalar("SELECT count(*)::int8 FROM sos_alerts")
+        .fetch_one(&mut **tx)
+        .await?;
+
     Ok(Json(json!({
         "id": row.0,
-        "sosCode": row.1,
-        "status": row.2,
-        "message": row.3,
-        "createdAt": iso(row.4),
+        "sosCode": format!("SOS-{sequence:04}"),
+        "status": row.1,
+        "message": row.2,
+        "createdAt": iso(row.3),
     })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use chrono::{DateTime, Utc};
 
     #[test]
     fn only_planned_trips_can_dispatch() {

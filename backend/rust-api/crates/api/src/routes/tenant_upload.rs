@@ -18,7 +18,6 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use chrono::Utc;
 use domain::Permission;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
@@ -32,6 +31,7 @@ use crate::{
     state::AppState,
 };
 
+use chrono::Utc;
 use infra::TenantTx;
 
 pub const PUBLIC_PATHS: &[&str] = &["POST /api/v1/webhooks/stripe"];
@@ -322,8 +322,8 @@ async fn upload_orders(
         );
         let row: (String,) = sqlx::query_as(
             "INSERT INTO orders (tracking_code, client_order_ref, status, recipient_name, \
-                 recipient_phone, recipient_address, cod_amount, shipping_fee) \
-             VALUES ($1, $2, 'NEW', $3, $4, $5, $6, $7) RETURNING id",
+                 recipient_phone, recipient_address, cod_amount, shipping_fee, id, updated_at) \
+             VALUES ($1, $2, 'NEW', $3, $4, $5, $6, $7, gen_random_uuid(), now()) RETURNING id",
         )
         .bind(&code)
         .bind(reference.as_deref())
@@ -336,8 +336,8 @@ async fn upload_orders(
         .await?;
 
         sqlx::query(
-            "INSERT INTO order_tracking_events (order_id, status, location, description) \
-             VALUES ($1, 'NEW', 'System', 'Order created via CSV upload')",
+            "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+             VALUES ($1, 'NEW', 'System', 'Order created via CSV upload', gen_random_uuid())",
         )
         .bind(&row.0)
         .execute(&mut **tx)

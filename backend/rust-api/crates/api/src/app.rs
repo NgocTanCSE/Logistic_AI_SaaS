@@ -109,37 +109,52 @@ pub fn router(state: AppState) -> Router {
 }
 
 #[cfg(test)]
+/// Dựng state không cần DB thật. `connect_lazy` chỉ parse URL.
+pub(crate) fn test_state() -> AppState {
+    use std::sync::Arc;
+
+    use crate::{config::Config, ratelimit::RateLimiter};
+
+    let config = Config {
+        app_env: "test".to_string(),
+        port: 0,
+        database_url: "postgres://user:pass@127.0.0.1:5432/smartlogi".to_string(),
+        db_max_connections: 1,
+        jwt_secret: "test-only-secret-at-least-32-characters".to_string(),
+        jwt_refresh_secret: "test-only-refresh-at-least-32-chars".to_string(),
+        allowed_origins: Vec::new(),
+        request_timeout_secs: 30,
+        google_client_id: None,
+        stripe_secret_key: None,
+        stripe_webhook_secret: None,
+        static_dir: None,
+        s3_endpoint: None,
+        s3_bucket: None,
+        s3_region: None,
+        s3_access_key: None,
+        s3_secret_key: None,
+        gps_auth_token: None,
+        gps_udp_port: 0,
+        webhook_auth_token: None,
+        allow_insecure_webhooks: false,
+        ai_api_key: None,
+    };
+
+    let db = sqlx::PgPool::connect_lazy(&config.database_url).expect("DATABASE_URL hợp lệ");
+
+    AppState {
+        db,
+        config: Arc::new(config),
+        rate_limiter: Arc::new(RateLimiter::new()),
+        idempotency: Arc::new(routes::webhook::Idempotency::default()),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{config::Config, ratelimit::RateLimiter, state::AppState};
-
-    /// Dựng state không cần DB thật. `connect_lazy` chỉ parse URL.
-    fn test_state() -> AppState {
-        let config = Config {
-            app_env: "test".to_string(),
-            port: 0,
-            database_url: "postgres://user:pass@127.0.0.1:5432/smartlogi".to_string(),
-            db_max_connections: 1,
-            jwt_secret: "test-only-secret-at-least-32-characters".to_string(),
-            jwt_refresh_secret: "test-only-refresh-at-least-32-chars".to_string(),
-            allowed_origins: Vec::new(),
-            request_timeout_secs: 30,
-            google_client_id: None,
-            stripe_secret_key: None,
-            stripe_webhook_secret: None,
-            static_dir: None,
-        };
-
-        let db = sqlx::PgPool::connect_lazy(&config.database_url).expect("DATABASE_URL hợp lệ");
-
-        AppState {
-            db,
-            config: Arc::new(config),
-            rate_limiter: Arc::new(RateLimiter::new()),
-        }
-    }
 
     /// axum 0.8 panic ngay khi `.route(":id", ...)`. Test này bắt lỗi đó mà
     /// `cargo check` không thấy.

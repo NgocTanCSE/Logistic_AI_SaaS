@@ -13,7 +13,6 @@ use axum::{
     routing::{get, patch},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
 use domain::Permission;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -26,7 +25,7 @@ use crate::{
     state::AppState,
 };
 
-use infra::TenantTx;
+use infra::{DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 pub const PROTECTED_PATHS: &[&str] = &[
@@ -77,7 +76,8 @@ pub fn protected_router() -> Router<AppState> {
 static BRANCHES: Table = Table {
     name: "branches",
     select: "id, \"type\", code, name, address, lat::float8 AS lat, lng::float8 AS lng, \
-             capacity_cbm::float8 AS capacity_cbm, manager_id, status, created_at, updated_at",
+             capacity_cbm::float8 AS capacity_cbm, manager_id, status, tenant_id, \
+             created_at, updated_at, deleted_at",
     order: "name ASC",
     fields: &[
         Field::text("id", "id"),
@@ -90,8 +90,10 @@ static BRANCHES: Table = Table {
         Field::opt_float("capacity_cbm", "capacityCbm"),
         Field::opt_text("manager_id", "managerId"),
         Field::text("status", "status"),
+        Field::text("tenant_id", "tenantId"),
         Field::timestamp("created_at", "createdAt"),
         Field::timestamp("updated_at", "updatedAt"),
+        Field::opt_timestamp("deleted_at", "deletedAt"),
     ],
     writable: &[
         "type",
@@ -151,8 +153,8 @@ type UserRow = (
     String,
     Option<String>,
     String,
-    Option<DateTime<Utc>>,
-    DateTime<Utc>,
+    Option<DbTime>,
+    DbTime,
 );
 
 /// `(id, code, name, address, type, status, ...)`.
@@ -163,8 +165,8 @@ struct UserWithState {
     full_name: String,
     phone: Option<String>,
     status: String,
-    last_login: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
+    last_login: Option<DbTime>,
+    created_at: DbTime,
 }
 
 fn user_row(row: UserRow) -> UserWithState {
@@ -179,7 +181,7 @@ fn user_row(row: UserRow) -> UserWithState {
     }
 }
 
-fn iso(value: DateTime<Utc>) -> String {
+fn iso(value: DbTime) -> String {
     value.to_rfc3339()
 }
 
@@ -188,8 +190,11 @@ async fn role_permissions(
     tx: &mut Transaction<'static, Postgres>,
     role_id: &str,
 ) -> Result<Vec<Value>, ApiError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT resource, action FROM role_permissions WHERE role_id = $1 ORDER BY resource, action",
+    // Nest `permissions: true` trả full row `role_permissions`
+    // (`roleId`, `resource`, `action`, `tenantId`).
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT role_id, resource, action, tenant_id FROM role_permissions \
+         WHERE role_id = $1 ORDER BY ctid",
     )
     .bind(role_id)
     .fetch_all(&mut **tx)
@@ -197,18 +202,146 @@ async fn role_permissions(
 
     Ok(rows
         .into_iter()
-        .map(|(resource, action)| json!({ "resource": resource, "action": action }))
+        .map(|(role_id, resource, action, tenant_id)| {
+            json!({
+                "roleId": role_id,
+                "resource": resource,
+                "action": action,
+                "tenantId": tenant_id,
+            })
+        })
         .collect())
 }
 
 /// Roles của một user, dạng `[{ role: { id, name, ... } }]` như Prisma include.
+/// `(role_id, role_name, user_role_role_id, is_system_default, user_id, tenant_id,
+/// created_at, updated_at, deleted_at)` — shape `user_roles` + `role`.
+#[allow(clippy::type_complexity)]
+/// `(role_id, name, ur.role_id, is_system_default, user_id, tenant_id, created_at,
+/// updated_at, deleted_at)` — một dòng `user_roles` join `custom_roles`.
+type UserRoleRow = (
+    String,
+    String,
+    String,
+    bool,
+    String,
+    Option<String>,
+    DbTime,
+    DbTime,
+    Option<DbTime>,
+);
+
+/// Các trường cần để dựng một phần tử `roles[]` (đã join `user_roles` với
+/// `custom_roles`).
+struct RoleEntry {
+    role_id: String,
+    name: String,
+    is_system_default: bool,
+    user_id: String,
+    tenant_id: Option<String>,
+    created_at: DbTime,
+    updated_at: DbTime,
+    deleted_at: Option<DbTime>,
+}
+
+/// Dựng một phần tử `roles[]` từ dòng đã join.
+fn user_role_json(entry: RoleEntry, permissions: Value) -> Value {
+    let RoleEntry {
+        role_id,
+        name,
+        is_system_default,
+        user_id,
+        tenant_id,
+        created_at,
+        updated_at,
+        deleted_at,
+    } = entry;
+    // Nest `roles: { include: { role: true } }` **không** kèm permissions —
+    // chỉ `tenant/roles/:id` mới có. Kèm vào danh sách users là key thừa.
+    json!({
+        "userId": user_id,
+        "roleId": role_id,
+        "tenantId": tenant_id,
+        "role": {
+            "id": role_id,
+            "name": name,
+            "isSystemDefault": is_system_default,
+            "tenantId": tenant_id,
+            "createdAt": iso(created_at),
+            "updatedAt": iso(updated_at),
+            "deletedAt": deleted_at.map_or(Value::Null, crate::routes::support::iso),
+            "permissions": permissions,
+        },
+    })
+}
+
+/// Tất cả role của nhiều user trong **một** truy vấn.
+///
+/// Trước đây `list_users` gọi `user_roles()` cho từng user: 408 user ⇒ 408
+/// vòng round-trip DB, p95 `/tenant/users` chậm 2,4× Nest (xem `load.mjs`).
+async fn user_roles_bulk(
+    tx: &mut Transaction<'static, Postgres>,
+    user_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<Value>>, ApiError> {
+    let mut grouped: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    if user_ids.is_empty() {
+        return Ok(grouped);
+    }
+
+    let rows: Vec<UserRoleRow> = sqlx::query_as(
+        "SELECT r.id, r.name, ur.role_id, r.is_system_default, ur.user_id, ur.tenant_id, \
+                r.created_at, r.updated_at, r.deleted_at \
+         FROM user_roles ur \
+         JOIN custom_roles r ON r.id = ur.role_id \
+         WHERE ur.user_id = ANY($1) ORDER BY ur.user_id, r.name",
+    )
+    .bind(user_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for (
+        role_id,
+        name,
+        _,
+        is_system_default,
+        user_id,
+        tenant_id,
+        created_at,
+        updated_at,
+        deleted_at,
+    ) in rows
+    {
+        grouped
+            .entry(user_id.clone())
+            .or_default()
+            .push(user_role_json(
+                RoleEntry {
+                    role_id,
+                    name,
+                    is_system_default,
+                    user_id,
+                    tenant_id,
+                    created_at,
+                    updated_at,
+                    deleted_at,
+                },
+                Value::Null,
+            ));
+    }
+
+    Ok(grouped)
+}
+
 async fn user_roles(
     tx: &mut Transaction<'static, Postgres>,
     user_id: &str,
     with_permissions: bool,
 ) -> Result<Vec<Value>, ApiError> {
-    let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
-        "SELECT r.id, r.name, ur.role_id, r.is_system_default FROM user_roles ur \
+    let rows: Vec<UserRoleRow> = sqlx::query_as(
+        "SELECT r.id, r.name, ur.role_id, r.is_system_default, ur.user_id, ur.tenant_id, \
+                r.created_at, r.updated_at, r.deleted_at \
+         FROM user_roles ur \
          JOIN custom_roles r ON r.id = ur.role_id WHERE ur.user_id = $1 ORDER BY r.name",
     )
     .bind(user_id)
@@ -216,19 +349,40 @@ async fn user_roles(
     .await?;
 
     let mut output = Vec::new();
-    for (role_id, name, _, is_system_default) in rows {
+    for (
+        role_id,
+        name,
+        _,
+        is_system_default,
+        user_id,
+        tenant_id,
+        created_at,
+        updated_at,
+        deleted_at,
+    ) in rows
+    {
+        // Nest `roles: { include: { role: true } }` **không** kèm permissions —
+        // chỉ `tenant/roles/:id` mới có. Kèm vào danh sách users là key thừa.
         let permissions = if with_permissions {
             Value::Array(role_permissions(tx, &role_id).await?)
         } else {
-            Value::Array(Vec::new())
+            Value::Null
         };
 
+        // Mỗi phần tử là row
+        // `user_roles` (`userId`, `roleId`, `tenantId`) kèm `role` đầy đủ.
         output.push(json!({
+            "userId": user_id,
             "roleId": role_id,
+            "tenantId": tenant_id,
             "role": {
                 "id": role_id,
                 "name": name,
                 "isSystemDefault": is_system_default,
+                "tenantId": tenant_id,
+                "createdAt": iso(created_at),
+                "updatedAt": iso(updated_at),
+                "deletedAt": deleted_at.map_or(Value::Null, crate::routes::support::iso),
                 "permissions": permissions,
             },
         }));
@@ -272,12 +426,10 @@ async fn list_users(
          WHERE deleted_at IS NULL \
            AND ($1 = '' OR full_name ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%') \
            AND ($2 = '' OR status = $2) \
-         ORDER BY full_name ASC LIMIT $3 OFFSET $4",
+         ORDER BY full_name ASC",
     )
     .bind(term)
     .bind(status)
-    .bind(query.limit.clamp(1, 500))
-    .bind(query.offset())
     .fetch_all(&mut **tx)
     .await?;
 
@@ -291,17 +443,22 @@ async fn list_users(
     .fetch_one(&mut **tx)
     .await?;
 
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let row = user_row(row);
-        let roles = user_roles(tx, &row.id, false).await?;
-        items.push(user_json(&row, roles));
-    }
+    let users: Vec<UserWithState> = rows.into_iter().map(user_row).collect();
+    let ids: Vec<String> = users.iter().map(|user| user.id.clone()).collect();
+    let mut roles_by_user = user_roles_bulk(tx, &ids).await?;
 
-    Ok(Json(json!({
-        "data": items,
-        "meta": { "total": total, "page": query.page.max(1), "limit": query.limit.clamp(1, 500) },
-    })))
+    let items: Vec<Value> = users
+        .iter()
+        .map(|user| {
+            let roles = roles_by_user.remove(&user.id).unwrap_or_default();
+            user_json(user, roles)
+        })
+        .collect();
+
+    // Nest `tenant/users` trả mảng trần (findMany không phân trang). Giữ đúng
+    // envelope để portal Next và bản Leptos đọc cùng một shape.
+    let _ = total;
+    Ok(Json(Value::Array(items)))
 }
 
 async fn user_detail(
@@ -420,7 +577,7 @@ async fn create_user(
     let hash = crate::routes::auth::hash_password(secret).await?;
 
     let row: UserRow = sqlx::query_as(
-        "INSERT INTO tenant_users (email, password_hash, full_name) VALUES ($1, $2, $3) \
+        "INSERT INTO tenant_users (email, password_hash, full_name, id, updated_at) VALUES ($1, $2, $3, gen_random_uuid(), now()) \
          RETURNING id, email, full_name, phone, status, last_login, created_at",
     )
     .bind(body.email.trim().to_lowercase())
@@ -617,18 +774,31 @@ async fn set_user_roles(
 }
 
 /// `(id, name, is_system_default, created_at, updated_at, member_count)`.
-type RoleRow = (String, String, bool, DateTime<Utc>, DateTime<Utc>, i64);
+type RoleRow = (
+    String,
+    String,
+    bool,
+    DbTime,
+    DbTime,
+    i64,
+    String,
+    Option<DbTime>,
+);
 
 fn role_json(tx_permissions: Vec<Value>, row: RoleRow) -> Value {
-    let (id, name, is_system_default, created_at, updated_at, member_count) = row;
+    let (id, name, is_system_default, created_at, updated_at, member_count, tenant_id, deleted_at) =
+        row;
+    // Bỏ `memberCount` phẳng: Nest chỉ trả `_count.users`. Thêm `tenantId`/
+    // `deletedAt` vì Nest `customRole.findMany` không `select`.
     json!({
         "id": id,
         "name": name,
         "isSystemDefault": is_system_default,
+        "tenantId": tenant_id,
         "createdAt": iso(created_at),
         "updatedAt": iso(updated_at),
+        "deletedAt": deleted_at.map_or(Value::Null, crate::routes::support::iso),
         "permissions": tx_permissions,
-        "memberCount": member_count,
         "_count": { "users": member_count },
     })
 }
@@ -648,11 +818,11 @@ async fn list_roles(
 
     let rows: Vec<RoleRow> = sqlx::query_as(
         "SELECT r.id, r.name, r.is_system_default, r.created_at, r.updated_at, \
-                count(ur.user_id)::int8 AS member_count \
+                count(ur.user_id)::int8 AS member_count, r.tenant_id, r.deleted_at \
          FROM custom_roles r LEFT JOIN user_roles ur ON ur.role_id = r.id \
          WHERE r.deleted_at IS NULL \
            AND ($1 = '' OR r.name ILIKE '%' || $1 || '%') \
-         GROUP BY r.id ORDER BY r.name ASC LIMIT $2 OFFSET $3",
+         GROUP BY r.id, r.tenant_id ORDER BY r.name ASC LIMIT $2 OFFSET $3",
     )
     .bind(query.q.trim())
     .bind(query.limit.clamp(1, 500))
@@ -666,10 +836,7 @@ async fn list_roles(
         items.push(role_json(permissions, row));
     }
 
-    Ok(Json(json!({
-        "data": items,
-        "meta": { "total": items.len(), "page": query.page.max(1), "limit": query.limit.clamp(1, 500) },
-    })))
+    Ok(Json(Value::Array(items)))
 }
 
 async fn role_detail(
@@ -687,9 +854,9 @@ async fn role_detail(
 
     let row: Option<RoleRow> = sqlx::query_as(
         "SELECT r.id, r.name, r.is_system_default, r.created_at, r.updated_at, \
-                count(ur.user_id)::int8 AS member_count \
+                count(ur.user_id)::int8 AS member_count, r.tenant_id, r.deleted_at \
          FROM custom_roles r LEFT JOIN user_roles ur ON ur.role_id = r.id \
-         WHERE r.id = $1 AND r.deleted_at IS NULL GROUP BY r.id LIMIT 1",
+         WHERE r.id = $1 AND r.deleted_at IS NULL GROUP BY r.id, r.tenant_id LIMIT 1",
     )
     .bind(&id)
     .fetch_optional(&mut **tx)
@@ -764,8 +931,9 @@ async fn create_role(
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
     let row: RoleRow = sqlx::query_as(
-        "INSERT INTO custom_roles (name) VALUES ($1) \
-         RETURNING id, name, is_system_default, created_at, updated_at, 0::int8",
+        "INSERT INTO custom_roles (name, id, updated_at) VALUES ($1, gen_random_uuid(), now()) \
+         RETURNING id, name, is_system_default, created_at, updated_at, 0::int8, \
+                   tenant_id, deleted_at",
     )
     .bind(name)
     .fetch_one(&mut **tx)
@@ -819,9 +987,9 @@ async fn update_role(
 
     let row: Option<RoleRow> = sqlx::query_as(
         "SELECT r.id, r.name, r.is_system_default, r.created_at, r.updated_at, \
-                count(ur.user_id)::int8 AS member_count \
+                count(ur.user_id)::int8 AS member_count, r.tenant_id, r.deleted_at \
          FROM custom_roles r LEFT JOIN user_roles ur ON ur.role_id = r.id \
-         WHERE r.id = $1 GROUP BY r.id LIMIT 1",
+         WHERE r.id = $1 GROUP BY r.id, r.tenant_id LIMIT 1",
     )
     .bind(&id)
     .fetch_optional(&mut **tx)
@@ -892,10 +1060,10 @@ async fn list_branches(
     )
     .await?;
 
-    Ok(Json(json!({
-        "data": items,
-        "meta": { "total": total, "page": query.page.max(1), "limit": query.limit.clamp(1, 500) },
-    })))
+    // Nest `tenant/users` trả mảng trần (findMany không phân trang). Giữ đúng
+    // envelope để portal Next và bản Leptos đọc cùng một shape.
+    let _ = total;
+    Ok(Json(Value::Array(items)))
 }
 
 async fn branch_detail(
