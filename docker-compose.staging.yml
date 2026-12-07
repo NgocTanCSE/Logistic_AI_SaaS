@@ -1,0 +1,43 @@
+# Override cho staging: mở cổng để chạy parity/security từ host.
+#
+#   docker compose -p slgtest -f docker-compose.yml -f docker-compose.staging.yml up -d
+#
+# Không dùng cho production. `core-api` mặc định không publish cổng (chỉ nội bộ
+# sau gateway); ở staging cần gọi trực tiếp để so JSON với rust-api.
+services:
+  core-api:
+    ports:
+      - "8081:8081"
+    environment:
+      # Staging chưa cấu hình SendGrid/Twilio/FCM; core-api từ chối khởi động
+      # ở production với provider console. Đây là staging nội bộ nên cho phép,
+      # đúng cờ mà chính service khai báo.
+      - APP_ENV=development
+      - ALLOW_CONSOLE_NOTIFICATIONS=true
+
+  rust-api:
+    ports:
+      - "8082:8080"
+
+  api-gateway:
+    # Máy dev có thể đã có service khác giữ 3000; staging publish 3001 để
+    # không phải dừng container của project khác.
+    # `!override` thay hẳn danh sách ports của file gốc; nếu không, compose
+    # cộng dồn và vẫn giữ 3000 (đụng project khác trên máy dev).
+    ports: !override
+      - "3001:3000"
+    # Gateway là proxy Node đơn luồng: 0.25 CPU chỉ đạt ~40 req/s, thấp hơn
+    # nhiều so với năng lực của backend phía sau (Rust ~440 req/s). Đo tải song
+    # song sẽ bão hoà ở gateway chứ không phải ở backend. Staging đặt 1.0 CPU
+    # giống một instance thật; production cần ≥ 1 CPU hoặc nhiều replica.
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+    environment:
+      # Canary: chuyển toàn bộ tiền tố nghiệp vụ sang Rust. Đặt 0 để rollback
+      # tức thì về core-api (Nest) mà không cần build lại.
+      - RUST_API_URL=http://rust-api:8080
+      - RUST_PREFIXES=/api/v1
+      - RUST_CANARY_PERCENT=${RUST_CANARY_PERCENT:-0}

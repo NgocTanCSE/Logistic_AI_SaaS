@@ -70,3 +70,6 @@ __pycache__/
 
 # TypeScript incremental build cache
 *.tsbuildinfo
+
+# Log soak dài hạn (chạy 7 ngày, không commit)
+.soak/

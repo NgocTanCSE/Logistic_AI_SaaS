@@ -73,23 +73,27 @@ export const SERVICES: ServiceConfig[] = [
     prefix: '/api/v1',
     healthPath: '/health',
   },
+  // AI đã gộp vào rust-api (module `routes/ai.rs`). Giữ tên service để
+  // `ROUTE_RULES` và health aggregation không phải đổi.
   {
     name: 'ai-worker',
-    url: process.env.AI_WORKER_URL || 'http://localhost:8787',
+    url: process.env.RUST_API_URL || 'http://rust-api:8080',
     prefix: '/api/v1',
-    healthPath: '/health',
+    healthPath: '/api/v1/health',
   },
+  // GPS + webhook đã gộp vào rust-api (xem `backend/rust-api/.../routes/gps.rs`
+  // và `routes/webhook.rs`) — không còn service Go riêng để trỏ tới.
   {
     name: 'gps-ingestion',
-    url: process.env.GPS_INGESTION_URL || 'http://gps-ingestion-service:8090',
+    url: process.env.RUST_API_URL || 'http://rust-api:8080',
     prefix: '/api/v1',
-    healthPath: '/health',
+    healthPath: '/api/v1/gps/health',
   },
   {
     name: 'webhook-service',
-    url: process.env.WEBHOOK_SERVICE_URL || 'http://webhook-service:8092',
+    url: process.env.RUST_API_URL || 'http://rust-api:8080',
     prefix: '/api/v1',
-    healthPath: '/health',
+    healthPath: '/api/v1/inbound/webhooks/health',
   },
 ];
 
@@ -124,9 +128,6 @@ export interface RouteRule {
   timeoutMs?: number;
 }
 
-/** Go services and the AI worker do not use the Nest `/api/v1` global prefix. */
-const stripApiPrefix = (path: string): string => path.replace(/^\/api\/v1/, '') || '/';
-
 /**
  * Routing table.
  *
@@ -137,13 +138,18 @@ export const ROUTE_RULES: RouteRule[] = [
   // --- Edge / infrastructure services (no Nest global prefix) ---
   // Driver GPS batches are handled by core-api (`POST /gps/batch`);
   // the Go ingestion service is exposed at a distinct path for devices.
-  { prefix: '/api/v1/gps/ingest', service: 'gps-ingestion', mapPath: (path) => path.replace(/^\/api\/v1\/gps\/ingest/, '/gps/batch'), timeoutMs: 60000 },
-  { prefix: '/api/v1/inbound/webhooks', service: 'webhook-service', mapPath: (path) => path.replace(/^\/api\/v1\/inbound/, ''), timeoutMs: 15000 },
-  { prefix: '/api/v1/routing', service: 'ai-worker', mapPath: stripApiPrefix, timeoutMs: 120000 },
+  // Rust phục vụ đúng path gốc (`/api/v1/gps/ingest`, `/api/v1/inbound/webhooks/*`)
+  // nên không cần `mapPath` nữa.
+  { prefix: '/api/v1/gps/ingest', service: 'gps-ingestion', timeoutMs: 60000 },
+  { prefix: '/api/v1/inbound/webhooks', service: 'webhook-service', timeoutMs: 15000 },
+  // Rust phục vụ đúng path (`POST /api/v1/routing/solve`) nên bỏ `mapPath`.
+  { prefix: '/api/v1/routing', service: 'ai-worker', timeoutMs: 120000 },
 
-  // --- AI worker (mounted at /api/v1/ai) vs logistics-owned AI metadata ---
-  { prefix: '/api/v1/ai/v1', service: 'ai-worker', timeoutMs: 60000 },
+  // --- AI (rust-api, module `routes/ai.rs`) ---
+  // `/api/v1/ai/models` là route hợp đồng Nest (bảng ai_models trong schema
+  // tenant) — rule dài hơn phải đứng trước để không bị `/api/v1/ai` nuốt.
   { prefix: '/api/v1/ai/models', service: 'core-api' },
+  { prefix: '/api/v1/ai/v1', service: 'ai-worker', timeoutMs: 60000 },
   { prefix: '/api/v1/ai', service: 'ai-worker', timeoutMs: 60000 },
 
   // --- Auth endpoints (most specific first) ---
@@ -253,8 +259,8 @@ export const PUBLIC_PATHS = [
   '/api/gateway/health',
   // Public tracking + partner callbacks.
   '/api/v1/public',
-  // Thiết bị GPS dùng GPS_AUTH_TOKEN (xác thực tại chính gps-ingestion-service)
-  // nên không được chặn bằng JWT ở edge.
+  // Thiết bị GPS dùng GPS_AUTH_TOKEN và webhook dùng WEBHOOK_AUTH_TOKEN
+  // (xác thực ngay trong rust-api) nên không được chặn bằng JWT ở edge.
   '/api/v1/gps/ingest',
   '/api/v1/track',
   '/api/v1/health',

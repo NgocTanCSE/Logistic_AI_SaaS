@@ -69,6 +69,24 @@ describe('shouldUseRust', () => {
     expect(mod.shouldUseRust('/orders')).toBe(first);
   });
 
+  it('gps và webhook giờ trỏ về rust-api, không còn service Go', () => {
+    // Sau khi gộp, hai nhóm route này cùng trỏ về binary Rust. URL của rule
+    // không phụ thuộc biến môi trường nên test không cần dựng gateway.
+    expect(matchRoute('/api/v1/gps/ingest')?.service).toBe('gps-ingestion');
+    expect(matchRoute('/api/v1/inbound/webhooks/deliver')?.service).toBe('webhook-service');
+    expect(matchRoute('/api/v1/inbound/webhooks/deliver')?.mapPath).toBeUndefined();
+  });
+
+  it('AI và routing giờ trỏ về rust-api, không cần rewrite path', () => {
+    // Rust phục vụ đúng `/api/v1/ai/v1/*` và `/api/v1/routing/solve`.
+    expect(matchRoute('/api/v1/ai/v1/chat')?.service).toBe('ai-worker');
+    expect(matchRoute('/api/v1/ai/v1/chat')?.mapPath).toBeUndefined();
+    expect(matchRoute('/api/v1/routing/solve')?.service).toBe('ai-worker');
+    expect(matchRoute('/api/v1/routing/solve')?.mapPath).toBeUndefined();
+    // `/ai/models` vẫn là route hợp đồng Nest (không phải AI worker).
+    expect(matchRoute('/api/v1/ai/models')?.service).toBe('core-api');
+  });
+
   it('matchRoute vẫn giữ luật dài nhất thắng', () => {
     expect(matchRoute('/api/v1/gps/ingest')?.service).toBe('gps-ingestion');
     expect(matchRoute('/api/v1/orders/abc')?.service).toBe('core-api');
