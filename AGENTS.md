@@ -28,12 +28,11 @@ frontend/reporting/tenant-portal        Tenant Portal (Next 15) — back-office 
 frontend/reporting/customer-portal      Customer Portal (Next 15) — B2B self-service
 frontend/reporting/pack-station-web     Pack Station (Next 15) — trạm đóng gói
 frontend/rust-web                       Lepton CSR: 4 portal web + app tài xế (PWA) thay bản Next/RN
-frontend/mobile/driver-app              Driver App cũ (Expo / React Native) — đã thay bằng frontend/rust-web/crates/driver
+                                        (app tài xế cũ Expo/RN đã xoá, xem frontend/rust-web/crates/driver)
 backend/core-api                        NestJS modular monolith, toàn bộ route /api/v1
-backend/gps-ingestion-service           Go, UDP 8091 + PostGIS (đã gộp vào rust-api, profile legacy)
-backend/webhook-service                 Go, phát webhook ra ngoài (đã gộp vào rust-api, profile legacy)
+                                        (gps-ingestion-service và webhook-service Go đã xoá, nằm trong rust-api)
 backend/rust-api                        Rust workspace — backend thay thế (API + GPS + webhook + AI + outbox)
-workers/ai-worker                       Cloudflare Worker (đã gộp vào rust-api, giữ để đối chiếu)
+                                        (workers/ai-worker đã xoá, nằm trong rust-api)
 packages/ui-tokens                      token màu/font duy nhất
 packages/ui-kit                         shell + editorial primitives
 packages/ui-components                  bảng, form, modal, toast, trạng thái dữ liệu
@@ -99,7 +98,7 @@ Nguồn chuẩn: `tasks/design-language.md` (màu lấy mẫu pixel từ ảnh t
 |---|---|---|---|
 | A0 | Nền tảng (đã xong, đóng băng) | — | `frontend/reporting/tenant-portal/src/lib/**` — mọi sửa đổi |
 | A1 | WMS & đơn hàng | `tenant-portal/src/app/orders/**`, `app/inventory/**`, `app/wms/**` | `src/lib/**`, `app/logistics/**`, `app/finance/**`, `app/admin/**`, `app/roles/**`, `app/users/**`, `app/settings/**`, `app/warehouses/**`, `app/profile/**` |
-| A2 | TMS & đội xe | `tenant-portal/src/app/logistics/**`, `app/drivers/**`, `app/warehouses/**`, `frontend/mobile/driver-app/src/**` | `src/lib/**`, `app/orders/**`, `app/inventory/**`, `app/wms/**`, `app/finance/**`, `app/admin/**`, `app/profile/**` |
+| A2 | TMS & đội xe | `tenant-portal/src/app/logistics/**`, `app/drivers/**`, `app/warehouses/**` | `src/lib/**`, `app/orders/**`, `app/inventory/**`, `app/wms/**`, `app/finance/**`, `app/admin/**`, `app/profile/**` |
 | A3 | Tài chính & quản trị tenant | `tenant-portal/src/app/finance/**`, `app/admin/**`, `app/roles/**`, `app/users/**`, `app/settings/**`, `app/branches/**`, `app/profile/**` | `src/lib/**`, `app/logistics/**`, `app/orders/**`, `app/inventory/**`, `app/wms/**`, `app/warehouses/**` |
 | A4 | Admin portal | toàn bộ `frontend/feature-test/admin-portal/**` | các portal khác, `packages/**` |
 | A5 | Customer + Pack Station | `frontend/reporting/customer-portal/**`, `frontend/reporting/pack-station-web/**` | tenant/admin portal, `packages/**`, lockfile |

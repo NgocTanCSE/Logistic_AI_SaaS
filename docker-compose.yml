@@ -156,7 +156,9 @@ services:
       - S3_ACCESS_KEY=${S3_ACCESS_KEY:-test}
       - S3_SECRET_KEY=${S3_SECRET_KEY:-test}
       # --- module Notification (email / SMS / push) ---
-      - WEBHOOK_SERVICE_URL=http://webhook-service:8092
+      # `webhook-service` Go đã xoá; delivery nằm trong `rust-api`. Giữ tiền tố
+      # `/api/v1/inbound/webhooks` vì đó là path thật của service webhook.
+      - WEBHOOK_SERVICE_URL=${RUST_API_URL:-http://rust-api:8080}/api/v1/inbound/webhooks
       - WEBHOOK_AUTH_TOKEN=${WEBHOOK_AUTH_TOKEN}
       - EMAIL_PROVIDER=${EMAIL_PROVIDER:-console}
       - SMS_PROVIDER=${SMS_PROVIDER:-console}
@@ -267,72 +269,10 @@ services:
           memory: 256M
           cpus: "0.5"
 
-  # --- Hai service Go cũ: chỉ bật khi cần so sánh/rollback ---
-  # Đặt sau profile `legacy` để `docker compose up` không khởi động chúng nữa.
-  # `docker compose --profile legacy up gps-ingestion-service webhook-service`
-  gps-ingestion-service:
-    profiles: ["legacy"]
-    build:
-      context: ./backend/gps-ingestion-service
-    environment:
-      # Schema PostgreSQL chứa dữ liệu của tenant mà thiết bị thuộc về.
-      # `public` là schema của tenant demo; production nên đặt theo tenant.
-      - DB_SCHEMA=${DB_SCHEMA:-public}
-      - UDP_PORT=${UDP_PORT:-8091}
-      - DATABASE_URL=postgresql://${APP_DB_USER:-smartlogi_app}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-smartlogi}
-      - GPS_AUTH_TOKEN=${GPS_AUTH_TOKEN}
-    ports:
-      - "8090:8090"
-      - "8091:8091/udp"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      db-migrator:
-        condition: service_completed_successfully
-    networks:
-      - smartlogi-net
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8090/health >/dev/null || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-          cpus: "0.25"
-
-  webhook-service:
-    profiles: ["legacy"]
-    build:
-      context: ./backend/webhook-service
-    environment:
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
-      - DATABASE_URL=postgresql://${APP_DB_USER:-smartlogi_app}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-smartlogi}
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - PORT=8092
-      - WEBHOOK_AUTH_TOKEN=${WEBHOOK_AUTH_TOKEN}
-    networks:
-      - smartlogi-net
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      db-migrator:
-        condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8092/health >/dev/null || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-          cpus: "0.25"
+  # Hai service Go cũ (`gps-ingestion-service`, `webhook-service`) và
+  # `workers/ai-worker` đã **xoá**: chức năng nằm trong `rust-api`
+  # (`routes/gps.rs`, `routes/webhook.rs`, `routes/ai.rs`). Rollback ở tầng
+  # gateway bằng `RUST_CANARY_PERCENT=0` (không cần dựng lại service Go).
 
   # --- API Gateway ---
   api-gateway:
@@ -522,7 +462,7 @@ services:
     networks:
       - smartlogi-net
 
-  # Ứng dụng tài xế (PWA) thay `frontend/mobile/driver-app`.
+  # Ứng dụng tài xế (PWA) — bản Expo/React Native cũ đã xoá.
   driver-app:
     build:
       context: .
