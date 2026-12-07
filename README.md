@@ -13,13 +13,13 @@ frontend/feature-test/admin-portal   Admin Portal — quản trị nền tảng 
 frontend/reporting/tenant-portal     Tenant Portal — WMS/TMS/back-office (Next 15)
 frontend/reporting/customer-portal   Customer Portal — B2B self-service (Next 15)
 frontend/reporting/pack-station-web  Pack Station — trạm đóng gói (Next 15)
-frontend/mobile/driver-app           Driver App — Expo / React Native
+frontend/mobile/driver-app           Driver App cũ — Expo / React Native (đã thay bằng crates/driver)
 
 api/api-gateway                      Gateway NestJS :3000 (JWT edge, rate limit, proxy)
 backend/core-api                     NestJS modular monolith :8081, route /api/v1
-backend/gps-ingestion-service        Go, UDP :8091 + PostGIS
-backend/webhook-service              Go, phát webhook ra ngoài :8092
-backend/rust-api                     Workspace axum, thay thế một phần core-api
+backend/gps-ingestion-service        Go, UDP :8091 (đã gộp vào rust-api, profile `legacy`)
+backend/webhook-service              Go, webhook ra ngoài (đã gộp vào rust-api, profile `legacy`)
+backend/rust-api                     Workspace axum: 287 route + GPS ingest + webhook + outbox dispatcher
 workers/ai-worker                    Cloudflare Worker (VRP heuristic + LLM)
 
 packages/ui-tokens                   token màu/font
@@ -103,8 +103,8 @@ trạng thái mã nguồn, không phải số liệu đo.
 | Định tuyến / bản đồ | Một phần | Leaflet với toạ độ thật; khoảng cách VRP là haversine × 1.41, không có OSRM hay ma trận đường thật |
 | Đóng gói (pack station) | Mock | Core-api chỉ có `GET/POST /api/v1/inventory/ops/pack-log`; không có bảng phiên đóng gói, không đối chiếu trọng lượng. Phần phiên chỉ chạy ở mock |
 | Geocoding | Một phần | Nominatim (OpenStreetMap) trước, Google Geocoding nếu có `GOOGLE_GEOCODING_API_KEY`; không có service nội bộ |
-| rust-api | Chưa có | Phần lớn route trả `501 not_implemented` |
-| Webhook ra ngoài | Chưa kiểm chứng | Service Go có mã nguồn nhưng chưa có test đầu-cuối với hệ thống thật |
+| rust-api | Đủ chức năng | 287/287 route `/api/v1` có handler thật; phục vụ thêm `/gps/ingest` (UDP 8091), `/inbound/webhooks/*`, outbox dispatcher. Còn chờ C1/C2 parity trên staging trước khi bật canary 100% |
+| Webhook ra ngoài | Đã port sang Rust | `routes/webhook.rs`: chặn SSRF, HMAC, retry backoff, idempotency; chưa có test đầu-cuối với hệ thống thật |
 
 ## Kiểm thử
 

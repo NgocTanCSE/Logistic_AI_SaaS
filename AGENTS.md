@@ -27,12 +27,13 @@ frontend/feature-test/admin-portal      Admin Portal (Next 15) — site deploy c
 frontend/reporting/tenant-portal        Tenant Portal (Next 15) — back-office vận hành
 frontend/reporting/customer-portal      Customer Portal (Next 15) — B2B self-service
 frontend/reporting/pack-station-web     Pack Station (Next 15) — trạm đóng gói
-frontend/mobile/driver-app              Driver App (Expo / React Native)
+frontend/rust-web                       Lepton CSR: 4 portal web + app tài xế (PWA) thay bản Next/RN
+frontend/mobile/driver-app              Driver App cũ (Expo / React Native) — đã thay bằng frontend/rust-web/crates/driver
 backend/core-api                        NestJS modular monolith, toàn bộ route /api/v1
-backend/gps-ingestion-service           Go, UDP 8091 + PostGIS
-backend/webhook-service                 Go, phát webhook ra ngoài
-backend/rust-api                        Rust workspace — backend thay thế tương lai
-workers/ai-worker                       Cloudflare Worker
+backend/gps-ingestion-service           Go, UDP 8091 + PostGIS (đã gộp vào rust-api, profile legacy)
+backend/webhook-service                 Go, phát webhook ra ngoài (đã gộp vào rust-api, profile legacy)
+backend/rust-api                        Rust workspace — backend thay thế (API + GPS + webhook + AI + outbox)
+workers/ai-worker                       Cloudflare Worker (đã gộp vào rust-api, giữ để đối chiếu)
 packages/ui-tokens                      token màu/font duy nhất
 packages/ui-kit                         shell + editorial primitives
 packages/ui-components                  bảng, form, modal, toast, trạng thái dữ liệu

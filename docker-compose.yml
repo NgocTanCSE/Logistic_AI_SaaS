@@ -202,8 +202,76 @@ services:
           memory: 512M
           cpus: "0.5"
 
-  # --- Core Backends (AI served via Cloudflare Worker — see workers/ai-worker) ---
+  # --- Rust API: thay core-api (287 route) + gps-ingestion + webhook-service + ai-worker ---
+  # Các thành phần trước đây (Nest, 2 service Go, AI Worker) nay nằm trong 1 binary:
+  #   - `/api/v1/*` 287 route nghiệp vụ
+  #   - `/api/v1/gps/ingest` + UDP 8091 (thay gps-ingestion-service)
+  #   - `/api/v1/inbound/webhooks/*` (thay webhook-service)
+  #   - `/api/v1/ai/v1/*` + `/api/v1/routing/solve` (thay workers/ai-worker)
+  #   - outbox dispatcher nền (thay Kafka consumer)
+  # Gateway chuyển dần theo `RUST_PREFIXES` / `RUST_CANARY_PERCENT`.
+  rust-api:
+    build:
+      context: ./backend/rust-api
+    environment:
+      - APP_ENV=${APP_ENV:-development}
+      - PORT=8080
+      - DATABASE_URL=postgresql://${APP_DB_USER:-smartlogi_app}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-smartlogi}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:-}
+      - ALLOWED_ORIGINS=${CORS_ORIGINS:-http://localhost:4001,http://localhost:4002,http://localhost:4003,http://localhost:4004}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY:-}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
+      # --- Kho POD / chữ ký (thay @aws-sdk/client-s3 của Nest) ---
+      - S3_ENDPOINT=${S3_ENDPOINT:-http://s3:4566}
+      - S3_BUCKET=${S3_BUCKET:-smartlogi-pod}
+      - S3_REGION=${S3_REGION:-us-east-1}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:-test}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:-test}
+      # --- Thiết bị GPS (UDP + /gps/ingest) ---
+      - GPS_AUTH_TOKEN=${GPS_AUTH_TOKEN}
+      - UDP_PORT=${UDP_PORT:-8091}
+      # --- Webhook nội bộ (thay webhook-service Go) ---
+      - WEBHOOK_AUTH_TOKEN=${WEBHOOK_AUTH_TOKEN}
+      - ALLOW_INSECURE_WEBHOOKS=${ALLOW_INSECURE_WEBHOOKS:-false}
+      # --- AI (thay workers/ai-worker) ---
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - AI_API_KEY=${AI_API_KEY:-}
+      - DEFAULT_MODEL=${DEFAULT_MODEL:-}
+      - CLOUDFLARE_MODEL=${CLOUDFLARE_MODEL:-}
+    ports:
+      - "8082:8080"
+      - "8091:8091/udp"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-migrator:
+        condition: service_completed_successfully
+      s3:
+        condition: service_started
+    networks:
+      - smartlogi-net
+    healthcheck:
+      # Image runtime không có `curl`/`wget` (xem `backend/rust-api/Dockerfile`),
+      # nên probe bằng chính binary: `smartlogi-api --health` gọi
+      # `/api/v1/health` và thoát 0 khi DB sống. Kiểm cả DB, không chỉ "port mở".
+      test: ["CMD", "smartlogi-api", "--health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  # --- Hai service Go cũ: chỉ bật khi cần so sánh/rollback ---
+  # Đặt sau profile `legacy` để `docker compose up` không khởi động chúng nữa.
+  # `docker compose --profile legacy up gps-ingestion-service webhook-service`
   gps-ingestion-service:
+    profiles: ["legacy"]
     build:
       context: ./backend/gps-ingestion-service
     environment:
@@ -235,6 +303,7 @@ services:
           cpus: "0.25"
 
   webhook-service:
+    profiles: ["legacy"]
     build:
       context: ./backend/webhook-service
     environment:
@@ -284,13 +353,19 @@ services:
       - GATEWAY_RATE_LIMIT=${GATEWAY_RATE_LIMIT:-1000}
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-development}
-      - AI_WORKER_URL=${AI_WORKER_URL:-http://host.docker.internal:8787}
-      - GPS_INGESTION_URL=http://gps-ingestion-service:8090
-      - WEBHOOK_SERVICE_URL=http://webhook-service:8092
+      # Rust phục vụ cả nghiệp vụ, GPS ingest, webhook nội bộ và AI.
+      - RUST_API_URL=${RUST_API_URL:-http://rust-api:8080}
+      # Bật canary theo tiền tố; để trống = 100% đi core-api (rollback nhanh).
+      - RUST_PREFIXES=${RUST_PREFIXES:-}
+      - RUST_CANARY_PERCENT=${RUST_CANARY_PERCENT:-0}
+      - GPS_INGESTION_URL=${RUST_API_URL:-http://rust-api:8080}
+      - WEBHOOK_SERVICE_URL=${RUST_API_URL:-http://rust-api:8080}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
       core-api:
+        condition: service_healthy
+      rust-api:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -388,6 +463,80 @@ services:
       - smartlogi-net
 
   # --- Portal reverse proxy: one host per frontend (no more port juggling) ---
+  # --- 5 portal bản Rust (Leptos CSR) ---
+  # Mỗi container tự phục vụ tĩnh + proxy `/api/` sang rust-api, nên đường chạy
+  # không cần Node/Next/api-gateway. Portal Next ở trên giữ để rollback.
+  tenant-web:
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      args:
+        PORTAL: tenant
+        # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
+        # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
+        PREBUILT: ${RUST_WEB_PREBUILT:-1}
+    ports:
+      - "4202:80"
+    networks:
+      - smartlogi-net
+
+  customer-web:
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      args:
+        PORTAL: customer
+        # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
+        # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
+        PREBUILT: ${RUST_WEB_PREBUILT:-1}
+    ports:
+      - "4203:80"
+    networks:
+      - smartlogi-net
+
+  pack-web:
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      args:
+        PORTAL: pack
+        # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
+        # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
+        PREBUILT: ${RUST_WEB_PREBUILT:-1}
+    ports:
+      - "4204:80"
+    networks:
+      - smartlogi-net
+
+  admin-web:
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      args:
+        PORTAL: admin
+        # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
+        # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
+        PREBUILT: ${RUST_WEB_PREBUILT:-1}
+    ports:
+      - "4201:80"
+    networks:
+      - smartlogi-net
+
+  # Ứng dụng tài xế (PWA) thay `frontend/mobile/driver-app`.
+  driver-app:
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      args:
+        PORTAL: driver
+        # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
+        # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
+        PREBUILT: ${RUST_WEB_PREBUILT:-1}
+    ports:
+      - "4100:80"
+    networks:
+      - smartlogi-net
+
   portals-proxy:
     build:
       context: ./infra/nginx
@@ -399,6 +548,11 @@ services:
       - tenant-portal
       - customer-portal
       - pack-station-web
+      - driver-app
+      - tenant-web
+      - admin-web
+      - customer-web
+      - pack-web
     networks:
       - smartlogi-net
 

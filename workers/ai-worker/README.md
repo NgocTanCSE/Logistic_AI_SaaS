@@ -1,3 +1,27 @@
+# AI Worker (đã thay bằng `backend/rust-api`, module `routes/ai.rs`)
+
+Toàn bộ endpoint của Worker (`/ai/v1/chat`, `/ai/v1/predict/*`, `/ai/v1/detect/anomalies`,
+`/ai/v1/analyze`, `/ai/v1/routing/solve`, `/routing/solve`, `/ai/v1/models`,
+`/ai/v1/feedback(s)`, `/ai/v1/train/*`) **đã port sang Rust** trong
+`backend/rust-api/crates/api/src/routes/ai.rs`, giữ nguyên path + shape JSON.
+
+Gateway `api/api-gateway` giờ trỏ `/api/v1/ai/v1/*` và `/api/v1/routing/solve`
+về `rust-api` (biến `RUST_API_URL`), không còn gọi Worker.
+
+Khác biệt khi chạy bản Rust:
+
+- Model/feedback lưu ở PostgreSQL (`ai_models`, `ai_feedbacks`) thay vì D1;
+  cùng bảng với core-api để không có hai nguồn sự thật.
+- Không có Workers AI binding / KV cache. Đặt `OPENAI_API_KEY` để bật LLM;
+  không có thì dự báo/churn trả công thức tất định và chat trả câu trả lời theo
+  chủ đề (đúng hợp đồng "endpoint không bao giờ 500" của bản Worker).
+- `/ai/v1/train/{type}` vẫn trả 501 vì chưa có pipeline huấn luyện, như trước.
+
+Thư mục này giữ lại làm nguồn đối chiếu (hợp đồng + heuristic VRP) cho tới khi
+dọn toolchain Node. Xem thêm `tasks/plan-full-cutover.md`.
+
+---
+
 # SmartLogi AI Worker (Cloudflare)
 
 Cloudflare Worker that replaces the legacy `backend/ai-service` Python/FastAPI service.

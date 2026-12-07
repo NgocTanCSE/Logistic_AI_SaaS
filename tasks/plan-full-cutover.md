@@ -12,16 +12,24 @@ ID, phạm vi, điều kiện nghiệm thu và trạng thái. Chỉ báo cáo ho
 
 1. **287/287 route** `/api/v1/*` của Nest có handler Rust thật, đúng method + path + quyền +
    envelope; **0 route thừa** ngoài hợp đồng (trừ `GET /meta/routes` của chính Rust).
-2. **95/95 trang** của 4 portal có bản Leptos; mỗi bảng đủ 4 trạng thái; mọi action ghi cập nhật UI.
+2. **107/107 trang** của 4 portal + app tài xế có bản Leptos; mỗi bảng đủ 4 trạng thái;
+   mọi action ghi cập nhật UI.
 3. **Bố cục:** `layout-check` 0 chồng chéo / 0 tràn ở 1440·1024·768·420 cho mọi trang × 4 trạng thái.
+   Cổng gộp: `node frontend/rust-web/scripts/layout-gate.mjs` — **246/246 PASS** (82 route × 3 trạng thái, 5 portal) ngày 08/12/2026.
 4. **Auth thật:** verify mật khẩu hash bcrypt hiện có, JWT access/refresh tương thích Nest,
    401/403/tenant-isolation đúng.
 5. **Một binary Rust** phục vụ `/api/v1` + tĩnh `dist/`, gateway chuyển prefix sang Rust,
    4 portal Next vẫn chạy được để rollback.
 6. **Soak 7 ngày** trên canary 100%: error rate không tăng, không mất dữ liệu, rollback đã thử.
 
-Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; chỉ giữ hợp đồng API
-`/mobile/*` + `/driver-app/*` để app cũ chạy tiếp. Muốn port thì mở kế hoạch riêng.
+**Quyết định 06/12/2026:** `frontend/mobile/driver-app` (React Native) **được port** sang
+`frontend/rust-web/crates/driver` (Leptos CSR + PWA) vì mục tiêu là xoá hẳn toolchain cũ
+(Node/Expo). Hai service Go `gps-ingestion-service` và `webhook-service` cũng **gộp vào
+rust-api** (module `routes/gps.rs`, `routes/webhook.rs`), UDP 8091 nhận điểm GPS như cũ.
+Kafka producer/consumer được thay bằng outbox dispatcher trong cùng tiến trình
+(`routes/outbox.rs`), nên không còn phụ thuộc broker khi chạy một binary.
+`workers/ai-worker` (TypeScript/Cloudflare) cũng gộp vào `routes/ai.rs`; model/feedback
+chuyển sang PostgreSQL, LLM gọi OpenAI qua `OPENAI_API_KEY` (thiếu thì fallback tất định).
 
 ---
 
@@ -37,16 +45,18 @@ Ngoài phạm vi: `frontend/mobile/driver-app` (React Native) **không port**; c
 | Route trả dữ liệu thật | **2/287** | `GET /health`, `GET /logistics/drivers/ranking` (synthetic) |
 | Route AI synthetic | 0 | 8 route phantom đã xoá; B14b port đúng `/ai/models`, `/logistics/ai/*` |
 | Path param | 287/287 `{id}` | trước B0 dùng `:id` → axum 0.8 panic khi dựng router |
-| Test backend | **133 pass** | `cargo test` trong `backend/rust-api` |
-| Test FE | **113 pass** | `cargo test --workspace` trong `frontend/rust-web` |
+| Test backend | **175 pass** | `cargo test` trong `backend/rust-api` (đã chạy thật trên Postgres) |
+| Test FE | **122 pass** | `cargo test --workspace` trong `frontend/rust-web` |
 | Test hợp đồng Node | **17 pass** | `node --test backend/core-api/test/*.cjs` |
-| Test gateway | **13 pass** | `jest` trong `api/api-gateway` |
+| Test gateway | **15 pass** | `jest` trong `api/api-gateway` |
 
 **Kết luận:** trước B0 khung route không phải bản sao hợp đồng (36/226 path, `:id` làm axum panic).
 B0 đã dựng lại `contract.rs` 287/287 và test router dựng thật; từ đây mỗi gói B chỉ thay handler
 501 bằng handler thật, không sửa path.
 
-**Tiến độ hiện tại:** 287/287 route thật, 0 còn 501. Toàn bộ route backend đã port.
+**Tiến độ hiện tại:** 287/287 route thật, 0 còn 501. Toàn bộ route backend đã port, và
+đã **kiểm chứng trên Postgres thật**: 113/113 route GET trả 200/404 (0 lỗi 5xx),
+21/21 thao tác ghi thành công — xem `docs/rust-api-db-verification.md`.
 `meta.rs` không còn khai tay `IMPLEMENTED` — số liệu lấy từ `routes::real_paths()` lúc chạy,
 nên không thể lệch với router thật.
 
@@ -58,7 +68,8 @@ nên không thể lệch với router thật.
 | customer | 13 | 13 | 0 |
 | pack-station | 6 | 6 | 0 |
 | admin | 23 | 23 | 0 |
-| **Tổng** | **95** | **95** | **0** |
+| driver (PWA thay Expo) | 12 | 12 | 0 |
+| **Tổng** | **107** | **107** | **0** |
 
 - 4 crate `tenant`/`customer`/`pack`/`admin` đều mount `AppRouter`; `route_table()` có test đếm
   đúng số trang của từng portal.
@@ -167,8 +178,9 @@ node --test ../../backend/core-api/test/*.cjs     # gồm parity 2 chiều
 | F15 | Admin dashboard, orders, orders/new, orders/upload, shipments, pricing | 6 | R4 | B14a | [x] |
 | F16 | Admin tenants, tenant detail, billing, customer-support, audit-logs | 5 | R4 | B14a | [x] |
 | F17 | Admin control-tower, ai-insights, ai-models, driver-assistant, managerial-insights, profile | 6 | R4 | B14b | [x] |
+| **F19** | App tài xế (Leptos PWA thay React Native): đăng nhập mobile, chuyến hôm nay, danh sách chuyến, điểm dừng, POD, nộp COD, chi phí, SOS, theo dõi GPS, hồ sơ | 12 | R5 | B11b | [x] |
 
-**Tổng: 95 trang / 21 gói.** Tất cả route đã render; action ghi mới có ở đơn hàng tenant và tạo đơn Customer. Các form CRUD còn lại là việc tiếp theo, không chặn route parity.
+**Tổng: 107 trang / 22 gói** (95 portal web + 12 app tài xế). Tất cả route đã render; action ghi mới có ở đơn hàng tenant và tạo đơn Customer. Các form CRUD còn lại là việc tiếp theo, không chặn route parity.
 
 ### Cổng kiểm frontend (mỗi gói)
 
@@ -191,10 +203,10 @@ node scripts/layout-check.mjs <route> data|empty|error|loading
 
 | ID | Nội dung | Phụ thuộc | Trạng thái |
 |---|---|---|---|
-| **C1** | Harness parity: `scripts/rust/parity.mjs` gọi cùng corpus lên Nest và Rust, diff JSON theo key (bỏ `id`/`createdAt`), báo % khớp, fail nếu < 99% | B15, F17 | [~] code xong, **chờ DB staging** |
-| **C2** | `scripts/rust/security.mjs`: 401 không token/token hỏng, refresh không dùng như access, cách ly tenant (đơn chéo + slug đổi), 401 sai mật khẩu, 429 quá 5/phút, tracking công khai không lộ SĐT/COD | C1 | [~] code xong, **chờ DB staging** |
-| **C3** | Binary một cổng: `STATIC_DIR` + `ServeDir` fallback `index.html`, Dockerfile `--locked`, gateway `RUST_PREFIXES` + `RUST_CANARY_PERCENT` hash ổn định theo tenant | C2 | [x] |
-| **C4** | Soak 7 ngày, đo error rate/p95, thử rollback, lưu trữ Next, **báo cáo hoàn tất** | C3 | [ ] |
+| **C1** | Harness parity: `scripts/rust/parity.mjs` gọi cùng corpus lên Nest và Rust, diff JSON theo key (bỏ `id`/`createdAt`), báo % khớp, fail nếu < 99% | B15, F17 | [x] **100%** (26.530/26.530 key), 0/65 route lệch — 07/12/2026 |
+| **C2** | `scripts/rust/security.mjs`: 401 không token/token hỏng, refresh không dùng như access, cách ly tenant (đơn chéo + slug đổi), 401 sai mật khẩu, 429 quá 5/phút, tracking công khai không lộ SĐT/COD | C1 | [x] **12/12** — 07/12/2026 |
+| **C3** | Binary một cổng: `STATIC_DIR` + `ServeDir` fallback `index.html`, Dockerfile `--locked`, gateway `RUST_PREFIXES` + `RUST_CANARY_PERCENT` hash ổn định theo tenant; service `rust-api` trong compose, 2 service Go sang profile `legacy` | C2 | [x] **canary.mjs 4/4**, rollback 7 s — 07/12/2026 |
+| **C4** | Soak 7 ngày, đo error rate/p95, thử rollback, lưu trữ Next, **báo cáo hoàn tất** | C3 | [~] p95 0,27× Nest, rollback 7 s, layout 246/246, harness soak xong; **chờ chạy đủ 7 ngày**. Báo cáo: `docs/plans/cutover-report.md` |
 
 **Điều kiện cutover:** parity đọc ≥ 99%, ghi 100%, 0 sai envelope, 0 rò tenant, p95 ≤ 1,5× Nest,
 rollback < 5 phút. Thiếu một điều kiện ⇒ dừng, không tuyên bố xong.
@@ -218,8 +230,9 @@ nếu quota cho phép. Không tính 01/01/2027.
 | M7 | Mock + auth + tenant core | F0a–F1b | xong 06/12/2026 |
 | M8 | Tenant modules | F2–F9 | xong 06/12/2026 |
 | M9 | Customer + pack + admin | F10–F17 | xong 06/12/2026 |
-| M10 | Parity + load + canary | C1–C3 | C3 xong; C1/C2 chờ DB staging |
-| M11 | Soak 7 ngày + báo cáo | C4 | chưa bắt đầu |
+| M9b | App tài xế PWA + gộp 2 service Go + outbox dispatcher | F19, R1–R3 | xong 06/12/2026 |
+| M10 | Parity + load + canary | C1–C3 | **xong 07/12/2026**: C1 100%, C2 12/12, C3 canary 4/4, p95 0,27× Nest, rollback 7 s |
+| M11 | Soak 7 ngày + báo cáo | C4 | harness sẵn sàng; cần chạy `HOURS=168` |
 
 - **Mốc cam kết: 05/02/2027** (dự phòng 2 ngày).
 - **Đường nhanh: 22/01/2027** nếu ngày 2 gói và staging DB sẵn từ đầu.
@@ -261,9 +274,19 @@ nếu quota cho phép. Không tính 01/01/2027.
 | 06/12/2026 | F18 | Thay mọi trang "chỉ giải thích" bằng trang chạy được: dự báo nhu cầu (nhóm đơn theo ngày), định giá (bảng giá + quy đổi 1 m³ = 167 kg), khoá lạc quan (đọc `version` thật), demo (đổi chế độ mock + trả seed), trợ lý AI (`/ai/v1/chat` qua gateway), tải đơn `.xlsx`, tạo đơn admin (chọn sản phẩm thật), `/` redirect dashboard, pack `/` → `/pack` | xem `git log` |
 | 06/12/2026 | C3 | `STATIC_DIR` + `ServeDir` fallback SPA trong axum (test dựng router với thư mục tĩnh thật); Dockerfile `rust:1.88` + `--locked`; gateway thêm `RUST_API_URL`, `RUST_PREFIXES`, `RUST_CANARY_PERCENT` hash FNV-1a ổn định theo tenant, 8 test Jest | 13 test Jest |
 
+| 06/12/2026 | R1 | **Port phần còn thiếu sang Rust.** Upload POD thật (`storage.rs`: SigV4 ký tay, không SDK; kiểm MIME ảnh ≤10MB; tài xế chỉ upload cho delivery của mình). `routes/gps.rs` thay service Go: `POST /api/v1/gps/ingest` + UDP 8091, tra tenant theo driver rồi mở tx `search_path`+`app.tenant_id`; bỏ `DB_SCHEMA` cố định nên một binary phục vụ nhiều tenant. `routes/webhook.rs` thay service Go: `/deliver`, `/status`, CRUD webhook, chặn SSRF (https-only, chặn loopback/private/host dạng số), HMAC-SHA256, retry 5 lần backoff, idempotency RAM; đọc/ghi `client_webhooks` qua schema tenant (RLS). `routes/outbox.rs` thay Kafka dispatcher: claim `UPDATE…RETURNING FOR UPDATE SKIP LOCKED`, xử lý `WEBHOOK` và `KAFKA` (email/push/SMS theo đúng 6 topic `EventController`) tại chỗ, backoff 10·2^(n-1)s. | 131 test Rust (trước 125) |
+| 06/12/2026 | R2 | **App tài xế bản Leptos** (`crates/driver`, PWA): 11 màn hình — đăng nhập mobile, chuyến hôm nay, danh sách chuyến, chi tiết chuyến + điểm dừng, chụp ảnh POD (`<input capture=environment>` thay camera native), nộp COD, báo chi phí, SOS, theo dõi GPS + hàng đợi gửi lại, hồ sơ. `Portal::Driver` có key phiên riêng. Mock dùng chung seed tenant + route `/mobile/*`, `/driver-app/*`. | clippy `-D` + 2 test driver; layout-check PASS 8 route × data/empty/error; thao tác ghi kiểm bằng Chrome (POD, COD, chi phí, SOS + validation) |
+| 07/12/2026 | R5 | **Kiểm chứng rust-api trên Postgres thật** (migrate + seed + login thật). Phát hiện 10 lớp lỗi mà 168 test đơn vị không thấy: tenant schema `public` bị coi là platform; 158 chỗ decode `TIMESTAMP` thành `TIMESTAMPTZ` (thêm `infra::DbTime`); INT4 decode thành INT8 (thêm `infra::DbInt`); 6 tên cột không tồn tại (`sos_code`, `return_type`→`"returnType"`, `drivers.full_name`, `vehicles.driver_id`, `client_users.deleted_at`); 68 INSERT thiếu `id` và 57 thiếu `updated_at` (Prisma sinh ở client); `UPDATE/INSERT ... RETURNING` thiếu alias bảng; `LIMIT $2` bind 1 tham số; `/public/track` đọc ngoài transaction tenant; `webhook_deliveries` chưa được tạo. Chi tiết: `docs/rust-api-db-verification.md`. | 175 test Rust; 113/113 route GET 200/404; 21/21 thao tác ghi PASS |
+| 06/12/2026 | R4 | **AI gộp vào rust-api** (`routes/ai.rs`, thay `workers/ai-worker`): chat (+vision), predict demand/delivery-time/churn, detect/anomalies (z-score), analyze, routing VRP nearest-neighbour+2-opt, models/feedbacks CRUD trên PostgreSQL, train trả 501 kèm lý do. Sửa 2 lỗi của bản Worker: tuyến một điểm bị lọc mất khỏi response dù vẫn tính đã gán, và `stops` đếm thiếu 1. Gateway trỏ `/ai/v1/*` + `/routing/solve` về rust-api, bỏ `mapPath`. | 168 test Rust (trước 145), 15 test Jest |
+| 06/12/2026 | R3 | **Hạ tầng một binary:** `docker-compose` thêm service `rust-api` (port 8082 + UDP 8091), 2 service Go chuyển sang profile `legacy` (chỉ bật khi rollback), gateway trỏ `GPS_INGESTION_URL`/`WEBHOOK_SERVICE_URL` về rust-api và bỏ `mapPath` không còn cần. `driver-app` Dockerfile + nginx SPA fallback + `driver.localhost` qua portals-proxy. `.env.example` thêm `RUST_API_URL`/`RUST_PREFIXES`/`RUST_CANARY_PERCENT`/`ALLOW_INSECURE_WEBHOOKS`. | 14 test Jest gateway |
+
+| 07/12/2026 | C1+C2 | **Parity đọc 100%** (26.530/26.530 key, 0/65 route lệch) và **security 12/12** trên staging thật với user DB `smartlogi_app` (RLS có hiệu lực). Sửa: full row + include lồng cho inventory/bins/trips/warehouses/returns/expenses/remittances/branches; `drivers/ranking` suy từ trips/deliveries/trip_stops/driver_expenses; `admin/dashboard/*` viết lại theo Nest; timestamp `to_jsonb` chuẩn hoá 3 chữ số ms; harness tách `NEST_DEFECTS` (2 route Nest 404 do `@Get(":id")` che). Phát hiện & sửa 3 lỗi thật: `GET /branches` panic (tuple 11 cột vs SELECT 9), nhánh platform thiếu `app.bypass_rls` (dashboard admin toàn 0), `x-tenant-slug` lệch token bị bỏ qua im lặng (nay 403). | 176 test Rust; 113 route GET + 19 bước ghi |
+| 07/12/2026 | C3+C4 | **Canary thật qua gateway** (`scripts/rust/canary.mjs` 4/4, rollback 7 s), **p95 0,27× Nest** qua cùng gateway (7,8 ms vs 28,8 ms; 41.423 vs 18.115 req/20 s) bằng `scripts/rust/load.mjs` mới, harness soak `scripts/rust/soak.mjs` (bắt đúng sự cố Rust chết → 100% lỗi + 502). Sửa 3 lỗi chặn: container Rust không có `curl`/`wget` nên healthcheck luôn fail (gateway `depends_on service_healthy` không bao giờ chạy) → thêm `smartlogi-api --health`; `/tenant/users` N+1 408 query → `user_roles_bulk` (483 ms → 43 ms); gateway 0,25 CPU bão hoà ở ~40 req/s → staging 1,0 CPU. | 3 suite Jest + 22 test |
+
+| 08/12/2026 | C4 (bố cục) | **Cổng bố cục hợp nhất** `layout-gate.mjs`: lấy route từ `app.rs` của từng portal rồi chạy `layout-check` cho route × trạng thái. Kết quả **246/246 PASS** (tenant 126 · admin 60 · customer 36 · driver 18 · pack 6), 0 chồng chéo, 0 tràn ở 1440/1024/768/420. Sửa 3 lỗi báo động giả của harness: CDP port hardcode 9336 làm Chrome tranh cổng và treo; Chrome mồ côi tích tụ ăn CPU (dọn process group + timeout); selector nhầm `header` (nhầm `EditorialPageHeader` với nav shell) và `grid-cols-2` (nhầm lưới thẻ SOS với KPI band). | `layout-check` / `layout-gate` |
+
 ### Việc làm ngay sau tài liệu này
 
-1. **C1/C2** — cần DB staging. Scripts đã có (`scripts/rust/parity.mjs`, `scripts/rust/security.mjs`), tự dừng mã 2 nếu thiếu `EMAIL`/`PASSWORD`.
-2. **C4** — soak 7 ngày sau khi C1/C2 xanh trên staging.
+1. **C4** — chạy soak đủ 7 ngày: `HOURS=168 WINDOW=300 RPS=10 node scripts/rust/soak.mjs`, rồi chốt báo cáo hoàn tất.
 
 Chỉ khi **C4** xong mới gửi báo cáo "đã chuyển hết".
