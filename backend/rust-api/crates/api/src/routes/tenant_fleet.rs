@@ -307,7 +307,7 @@ struct UpdateVehicleBody {
     status: Option<String>,
 }
 
-fn valid_vehicle_status(status: &str) -> bool {
+pub(crate) fn valid_vehicle_status(status: &str) -> bool {
     matches!(status, "AVAILABLE" | "IN_USE" | "MAINTENANCE")
 }
 

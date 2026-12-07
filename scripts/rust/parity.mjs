@@ -121,6 +121,45 @@ const NEST_DEFECTS = {
 };
 
 /**
+ * Field mà **Nest tính sai** (Rust cố ý trả đúng), theo từng path.
+ *
+ * Khác `NEST_DEFECTS`: route vẫn so được bình thường, chỉ bỏ qua đúng những
+ * field đã biết là lỗi phía Nest. Không tính các field đó vào % parity — nếu
+ * tính thì Rust bị trừ điểm vì đã sửa đúng.
+ *
+ * `/tenant/dashboard/stats.activeVehicles` **và** `fleetUtilization` (được tính
+ * từ `activeVehicles`): Nest lọc `status = 'ACTIVE'` trên bảng `vehicles` vốn chỉ
+ * có `AVAILABLE|IN_USE|MAINTENANCE`, nên cả hai luôn ra 0. Rust dùng
+ * `AVAILABLE|IN_USE` (xem `ACTIVE_VEHICLE_STATUSES`).
+ */
+const NEST_FIELD_DEFECTS = {
+  '/tenant/dashboard/stats': {
+    activeVehicles: 'Nest lọc status="ACTIVE" — giá trị không tồn tại trong vehicles',
+    fleetUtilization: 'Suy từ activeVehicles sai của Nest, nên luôn 0',
+  },
+};
+
+/**
+ * Bỏ các field đã biết Nest sai trước khi so, và báo lại để không im lặng.
+ * Trả về số field bị bỏ.
+ */
+function dropNestFieldDefects(body, path, out) {
+  const defects = NEST_FIELD_DEFECTS[path];
+  if (!defects || !body || typeof body !== 'object') return 0;
+  let dropped = 0;
+  for (const field of Object.keys(defects)) {
+    if (field in body) {
+      delete body[field];
+      dropped += 1;
+    }
+  }
+  if (dropped) {
+    out.fieldDefects = { ...(out.fieldDefects ?? {}), ...defects };
+  }
+  return dropped;
+}
+
+/**
  * `/health` bị loại khỏi corpus: đây là endpoint hạ tầng, mỗi service tự mô tả
  * (`{data:{status,service,version,...}}` của Rust vs `{status,service,uptime,
  * memory}` của Nest). C1 so dữ liệu nghiệp vụ, không so nội dung health.
@@ -389,6 +428,16 @@ for (const path of wanted) {
     entry.mismatches.push(`status ${nest.status} ≠ ${rust.status}`);
   }
   if (nest.status === 200 && rust.status === 200) {
+    // Bỏ field Nest tính sai ở **cả hai** phía trước khi so: giữ shape hai bên
+    // bằng nhau nhưng không chấm điểm trên giá trị đã biết là lỗi của Nest.
+    const droppedNest = dropNestFieldDefects(nest.body, path, entry);
+    const droppedRust = dropNestFieldDefects(rust.body, path, entry);
+    if (droppedNest || droppedRust) {
+      console.log(
+        `[KNOWN-NEST-BUG] ${path}: bỏ ${Object.keys(NEST_FIELD_DEFECTS[path]).join(', ')} ` +
+          `(${NEST_FIELD_DEFECTS[path][Object.keys(NEST_FIELD_DEFECTS[path])[0]]})`,
+      );
+    }
     const result = diff(nest.body, rust.body, path);
     entry.compared = result.compared;
     entry.unstable = result.unstable ?? 0;

@@ -725,6 +725,25 @@ async fn count(tx: &mut sqlx::Transaction<'static, Postgres>, sql: &str) -> Resu
         .await?)
 }
 
+/// Trạng thái xe được tính là "đang hoạt động" trong dashboard.
+///
+/// Bảng `vehicles` chỉ có `AVAILABLE|IN_USE|MAINTENANCE`; **không** có `ACTIVE`.
+/// Nest (và bản Rust cũ) lọc `status = 'ACTIVE'` nên con số luôn bằng 0. Danh
+/// sách đặt ở đây để test và SQL dùng cùng một nguồn.
+const ACTIVE_VEHICLE_STATUSES: &[&str] = &["AVAILABLE", "IN_USE"];
+
+/// Dựng danh sách literal SQL an toàn từ một mảng hằng: `'A','B'`.
+///
+/// Chỉ dùng cho hằng trong code (không bao giờ từ input), và trích dẫn lại để
+/// không phụ thuộc nội dung chuỗi. Xem `sql_status_list_is_safe_for_constants`.
+fn sql_status_list(statuses: &[&str]) -> String {
+    statuses
+        .iter()
+        .map(|status| format!("'{}'", status.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 async fn dashboard_stats(
     _state: State<AppState>,
     user: AuthUser,
@@ -737,109 +756,99 @@ async fn dashboard_stats(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let total_orders = count(tx, "SELECT count(*) FROM orders WHERE deleted_at IS NULL")
-        .await
-        .unwrap_or(0);
+    let total_orders = count(tx, "SELECT count(*) FROM orders WHERE deleted_at IS NULL").await?;
 
     let open_orders = count(
         tx,
         r#"SELECT count(*) FROM orders WHERE deleted_at IS NULL AND status IN
            ('NEW','UNASSIGNED','PENDING_PICKUP','PICKING','PACKED','IN_TRANSIT','OUT_FOR_DELIVERY')"#,
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let orders_today = count(
         tx,
         "SELECT count(*) FROM orders WHERE created_at >= date_trunc('day', now()) AND deleted_at IS NULL",
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let delivered_today = count(
         tx,
         r#"SELECT count(*) FROM orders WHERE status = 'DELIVERED'
            AND updated_at >= date_trunc('day', now()) AND deleted_at IS NULL"#,
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let active_trips = count(
         tx,
         r#"SELECT count(*) FROM trips WHERE status IN ('DISPATCHED','IN_PROGRESS')"#,
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let unassigned = count(
         tx,
         r#"SELECT count(*) FROM orders WHERE deleted_at IS NULL AND status IN ('NEW','UNASSIGNED')"#,
     )
-    .await
-    .unwrap_or(0);
+    .await?;
+    // "Đang hoạt động" của xe = AVAILABLE hoặc IN_USE. `vehicles` **không** có
+    // trạng thái `ACTIVE` (chỉ `AVAILABLE|IN_USE|MAINTENANCE`, xem
+    // `valid_vehicle_status` ở `tenant_fleet.rs`); Nest lọc `status = 'ACTIVE'`
+    // nên luôn trả 0 và dashboard hiện "0/150 xe hoạt động". Đây là lỗi nghiệp
+    // vụ của Nest, Rust cố ý trả số đúng — harness parity đánh dấu route này đã
+    // biết lệch (xem `NEST_DEFECTS` trong `scripts/rust/parity.mjs`).
     let active_vehicles = count(
         tx,
-        r#"SELECT count(*) FROM vehicles WHERE status = 'ACTIVE' AND deleted_at IS NULL"#,
+        &format!(
+            "SELECT count(*) FROM vehicles WHERE status IN ({}) AND deleted_at IS NULL",
+            sql_status_list(ACTIVE_VEHICLE_STATUSES)
+        ),
     )
-    .await
-    .unwrap_or(0);
-    let total_vehicles = count(tx, "SELECT count(*) FROM vehicles WHERE deleted_at IS NULL")
-        .await
-        .unwrap_or(0);
+    .await?;
+    let total_vehicles =
+        count(tx, "SELECT count(*) FROM vehicles WHERE deleted_at IS NULL").await?;
     let active_waves = count(
         tx,
         r#"SELECT count(*) FROM wave_picking WHERE status IN ('ALLOCATED','READY','PICKING')"#,
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let sos_open = count(
         tx,
         r#"SELECT count(*) FROM sos_alerts WHERE status <> 'RESOLVED'"#,
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let returns_open = count(
         tx,
         r#"SELECT count(*) FROM return_requests
            WHERE status NOT IN ('REFUNDED','REJECTED','CLOSED')"#,
     )
-    .await
-    .unwrap_or(0);
-    let product_count = count(tx, "SELECT count(*) FROM products WHERE deleted_at IS NULL")
-        .await
-        .unwrap_or(0);
+    .await?;
+    let product_count = count(tx, "SELECT count(*) FROM products WHERE deleted_at IS NULL").await?;
     let in_stock = count(
         tx,
         "SELECT count(DISTINCT product_id) FROM inventory WHERE quantity_on_hand > 0",
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let delivered_total = count(
         tx,
         "SELECT count(*) FROM orders WHERE status = 'DELIVERED' AND deleted_at IS NULL",
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let late_orders = count(
         tx,
         r#"SELECT count(*) FROM orders WHERE status = 'DELIVERED'
            AND actual_delivery_time IS NOT NULL AND estimated_delivery_date IS NOT NULL
            AND actual_delivery_time > estimated_delivery_date AND deleted_at IS NULL"#,
     )
-    .await
-    .unwrap_or(0);
+    .await?;
 
     let cod_pending: f64 = sqlx::query_scalar(
         r#"SELECT COALESCE(sum(amount_remitted), 0)::float8 FROM cod_remittances
            WHERE status IN ('PENDING','SUBMITTED','DISPUTED')"#,
     )
     .fetch_one(&mut **tx)
-    .await
-    .unwrap_or(0.0);
+    .await?;
 
     let revenue_month: f64 = sqlx::query_scalar(
         r#"SELECT COALESCE(sum(total_amount), 0)::float8 FROM invoices
            WHERE status NOT IN ('PAID','VOID') AND deleted_at IS NULL"#,
     )
     .fetch_one(&mut **tx)
-    .await
-    .unwrap_or(0.0);
+    .await?;
 
     // Nest lọc chi phí **trong ngày** (`createdAt >= startOfDay`), không phải
     // trong tháng; `revenueMonth` mới là tổng hoá đơn chưa PAID/VOID.
@@ -848,8 +857,7 @@ async fn dashboard_stats(
          WHERE created_at >= date_trunc('day', now())",
     )
     .fetch_one(&mut **tx)
-    .await
-    .unwrap_or(0.0);
+    .await?;
 
     let fleet_utilization = if total_vehicles > 0 {
         ((active_vehicles as f64 / total_vehicles as f64) * 100.0).round() as i64
@@ -1619,5 +1627,34 @@ mod tests {
         assert_eq!(start.format("%Y-%m-%d").to_string(), "2026-12-01");
         assert_eq!(end.format("%Y-%m-%d").to_string(), "2027-01-01");
         assert_eq!(days, 31);
+    }
+
+    /// Hồi quy: `activeVehicles` từng lọc `status = 'ACTIVE'`, giá trị **không
+    /// tồn tại** trong `vehicles` (`AVAILABLE|IN_USE|MAINTENANCE`), nên dashboard
+    /// luôn hiện 0/150 xe hoạt động dù dữ liệu đúng. Parity không bắt được vì
+    /// Nest cũng sai y hệt; đây là điểm mù "cùng sai = khớp".
+    #[test]
+    fn active_vehicle_statuses_exist_and_exclude_active() {
+        // Mọi trạng thái dùng trong SQL phải là trạng thái thật của `vehicles`.
+        for status in ACTIVE_VEHICLE_STATUSES {
+            assert!(
+                crate::routes::tenant_fleet::valid_vehicle_status(status),
+                "{status} không phải trạng thái hợp lệ của bảng vehicles"
+            );
+        }
+        // `ACTIVE` không phải trạng thái xe — trấn an rằng nó không quay lại.
+        assert!(!ACTIVE_VEHICLE_STATUSES.contains(&"ACTIVE"));
+        assert!(!crate::routes::tenant_fleet::valid_vehicle_status("ACTIVE"));
+    }
+
+    /// `sql_status_list` chỉ dựng literal từ hằng; trích dấu nháy để không vỡ SQL
+    /// nếu một ngày có trạng thái chứa `'`.
+    #[test]
+    fn sql_status_list_quotes_values() {
+        assert_eq!(
+            sql_status_list(&["AVAILABLE", "IN_USE"]),
+            "'AVAILABLE','IN_USE'"
+        );
+        assert_eq!(sql_status_list(&["a'b"]), "'a''b'");
     }
 }
