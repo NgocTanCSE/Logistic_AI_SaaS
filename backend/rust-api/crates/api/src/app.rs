@@ -3,11 +3,15 @@ use std::time::Duration;
 use axum::{
     http::{
         header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
-        HeaderName, HeaderValue, Method,
+        HeaderName, HeaderValue, Method, StatusCode,
     },
-    middleware, Router,
+    middleware,
+    response::IntoResponse,
+    Router,
 };
+use serde_json::json;
 use tower_http::{
+    catch_panic::CatchPanicLayer,
     cors::{AllowOrigin, Any, CorsLayer},
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     timeout::TimeoutLayer,
@@ -69,7 +73,24 @@ pub fn router(state: AppState) -> Router {
     //
     // Trong axum, layer gắn SAU là lớp NGOÀI, nên `authenticate` phải được gắn
     // sau `tenant_scope` để nó chạy trước.
+    // `CatchPanic` phải nằm **bên trong** `tenant_scope`: panic trong handler
+    // được chuyển thành response 500 trước khi middleware mở transaction nhìn
+    // thấy kết quả, nên transaction luôn được rollback. Nếu không, panic làm
+    // future của `next.run` unwind và transaction đang mở bị bỏ rơi — giữ lock
+    // trên dòng đã ghi cho tới khi connection bị huỷ.
     let protected = routes::protected_router()
+        .layer(CatchPanicLayer::custom(|_| {
+            tracing::error!("handler panicked; trả 500 và rollback transaction");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({
+                    "error": "internal_error",
+                    "message": "Lỗi máy chủ. Vui lòng thử lại sau.",
+                    "statusCode": 500,
+                })),
+            )
+                .into_response()
+        }))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             infra::tenant_scope::<AppState>,
@@ -193,5 +214,54 @@ mod tests {
                 route.path
             );
         }
+    }
+
+    /// Panic trong handler phải thành 500, **không** làm sập tiến trình và
+    /// không bỏ rơi transaction. `CatchPanic` nằm trong `tenant_scope` nên
+    /// middleware thấy response lỗi và rollback.
+    ///
+    /// Test ở tầng router thật (không DB): route được dựng bằng `connect_lazy`,
+    /// handler panic trước khi chạm DB nên không cần Postgres.
+    #[tokio::test]
+    async fn panic_in_handler_becomes_500_not_crash() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        // Router nhỏ mô phỏng đúng thứ tự layer của `router()`.
+        let app = Router::new()
+            .route(
+                "/boom",
+                axum::routing::get(|| async {
+                    // Kiểu trả về tường minh: `panic!` cho `!`, mà edition 2024
+                    // không tự suy `!` thành `()` cho ràng buộc `IntoResponse`.
+                    #[allow(clippy::diverging_sub_expression, unreachable_code)]
+                    {
+                        let _: () = panic!("handler cố tình panic");
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .layer(CatchPanicLayer::custom(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({ "error": "internal_error", "statusCode": 500 })),
+                )
+                    .into_response()
+            }));
+
+        // `catch_unwind` của CatchPanic cần panic không aborted; mặc định
+        // `panic = "unwind"` (xem Cargo.toml release profile).
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/boom")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router trả response");
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

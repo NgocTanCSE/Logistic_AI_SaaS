@@ -34,3 +34,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# `oneshot` để test router thật ở tầng service (không cần bind cổng).
+tower = { version = "0.5", features = ["util"] }
