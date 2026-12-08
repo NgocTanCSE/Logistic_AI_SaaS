@@ -101,9 +101,11 @@ struct ListQuery {
     status: String,
     #[serde(default)]
     search: String,
-    #[serde(default)]
+    #[serde(default, rename = "warehouseId")]
     warehouse_id: String,
-    #[serde(default)]
+    #[serde(default, rename = "rackId")]
+    rack_id: String,
+    #[serde(default, rename = "zoneId")]
     zone_id: String,
     #[serde(default = "default_page")]
     page: i64,
@@ -853,6 +855,16 @@ const fn relation(json_key: &'static str, table: &'static str, fk: &'static str)
     }
 }
 
+/// Relations cho `GET /locations/bins`: Nest `locations.listBins` là
+/// `include: { rack: true, warehouse: true }` — **không** lồng `zone` vào rack
+/// (khác `/bins` của inventory controller dùng `BIN_RELATIONS`).
+const LOCATION_BIN_RELATIONS: Relations = Relations {
+    items: &[
+        relation("rack", "racks", "rack_id"),
+        relation("warehouse", "warehouses", "warehouse_id"),
+    ],
+};
+
 const BIN_RELATIONS: Relations = Relations {
     items: &[
         // Nest `bins.controller.list` include `rack: { include: { zone: true } }`.
@@ -1243,19 +1255,23 @@ async fn list_location_bins(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant.".to_string()))?;
 
-    let (items, total) = crud::list(
-        tx,
-        &BINS,
-        Some(query.term()),
-        None,
-        query.limit,
-        query.offset(),
+    // Nest `locations.listBins` là `bin.findMany({ where, include })` — **không**
+    // phân trang (trả hết 2000+ bin, `crud::list` clamp cứng 500 thì không đủ)
+    // và trả **mảng trần**. Filter theo `warehouseId`/`rackId` như Nest; `q`/`search`
+    // không phải filter của endpoint này nhưng giữ cho không hụt term.
+    let rows: Vec<(Value,)> = sqlx::query_as(
+        "SELECT to_jsonb(b) FROM bins b \
+         WHERE ($1 = '' OR b.warehouse_id = $1) AND ($2 = '' OR b.rack_id = $2) \
+         ORDER BY b.id",
     )
+    .bind(query.warehouse_id.trim())
+    .bind(query.rack_id.trim())
+    .fetch_all(&mut **tx)
     .await?;
 
-    Ok(Json(
-        json!({ "data": items, "meta": page_meta(&query, total) }),
-    ))
+    let mut items: Vec<Value> = rows.into_iter().map(|(bin,)| camelize(bin)).collect();
+    enrich_relations(tx, &mut items, LOCATION_BIN_RELATIONS).await?;
+    Ok(Json(Value::Array(items)))
 }
 
 #[derive(Debug, Deserialize)]

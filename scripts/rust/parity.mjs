@@ -66,6 +66,8 @@ const GET_PATHS = [
   '/warehouses?limit=200',
   '/locations/zones?limit=200',
   '/locations/racks?limit=200',
+  // 2000 bin vượt mọi trần: nếu Rust cắt là lệch ngay (đã gặp 200 và 500).
+  '/locations/bins?limit=200',
   '/branches?limit=200',
   '/clients?limit=200',
   '/inventory?limit=20',
