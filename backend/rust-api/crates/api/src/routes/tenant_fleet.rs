@@ -728,14 +728,20 @@ async fn update_driver(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
+    // `$1` là `drivers.id`, nên không được dùng làm `tenant_users.id` — subquery
+    // cũ luôn trả NULL, và `DriverRow.1` là `String` (không `Option`) ⇒ decode
+    // UnexpectedNull ⇒ 500 sau khi UPDATE đã thành công. Tra user qua `drivers`.
     let row: Option<DriverRow> = sqlx::query_as(
         "UPDATE drivers SET license_class = COALESCE($2, license_class), \
            license_expiry = COALESCE($3, license_expiry), \
            status = COALESCE($4, status), updated_at = now() \
          WHERE id = $1 \
-         RETURNING id, (SELECT full_name FROM tenant_users WHERE id = $1), NULL::text, \
-                   license_class, status, license_expiry, \
-                   (SELECT COALESCE(email, '') FROM tenant_users WHERE id = $1)",
+         RETURNING id, \
+                   (SELECT u.full_name FROM tenant_users u \
+                     JOIN drivers dd ON dd.user_id = u.id WHERE dd.id = $1), \
+                   NULL::text, license_class, status, license_expiry, \
+                   (SELECT COALESCE(u.email, '') FROM tenant_users u \
+                     JOIN drivers dd ON dd.user_id = u.id WHERE dd.id = $1)",
     )
     .bind(&id)
     .bind(body.license_class.as_deref().map(str::trim))
@@ -745,7 +751,10 @@ async fn update_driver(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(driver_view(&row, None, None))),
+        Some(row) => {
+            let location = load_location(tx, &row.0).await?;
+            Ok(Json(driver_view(&row, None, location)))
+        }
         None => Err(ApiError::NotFound),
     }
 }

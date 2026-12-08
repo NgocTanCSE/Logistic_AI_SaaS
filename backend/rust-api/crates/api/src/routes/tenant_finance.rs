@@ -1019,6 +1019,8 @@ struct PickupTripBody {
     driver_id: String,
     #[serde(rename = "vehicleId", default)]
     vehicle_id: Option<String>,
+    #[serde(rename = "scheduledAt", default)]
+    scheduled_at: Option<String>,
 }
 
 async fn create_pickup_trip(
@@ -1072,13 +1074,28 @@ async fn create_pickup_trip(
     .fetch_one(&mut **tx)
     .await?;
 
+    // Phải chuyển sang PICKUP_SCHEDULED và lưu lịch hẹn: nếu chỉ ghi
+    // `pickup_trip_id` thì phiếu vẫn APPROVED, menu "Tạo chuyến lấy" vẫn hiện và
+    // lần bấm thứ hai tạo thêm chuyến mới, ghi đè `pickup_trip_id` (chuyến cũ mồ
+    // côi). Nest đặt cả `status` và `pickupScheduledAt`.
+    let scheduled_at = match body.scheduled_at.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map_err(|_| ApiError::BadRequest("scheduledAt không hợp lệ.".to_string()))?
+                .with_timezone(&Utc),
+        ),
+        _ => None,
+    };
     sqlx::query(
-        "UPDATE return_requests SET pickup_trip_id = $2, pickup_driver_id = $3, updated_at = now() \
+        "UPDATE return_requests SET pickup_trip_id = $2, pickup_driver_id = $3, \
+           pickup_scheduled_at = COALESCE($4, pickup_scheduled_at), \
+           status = 'PICKUP_SCHEDULED', updated_at = now() \
          WHERE id = $1",
     )
     .bind(&id)
     .bind(&trip.0)
     .bind((!driver_id.is_empty()).then_some(driver_id))
+    .bind(scheduled_at)
     .execute(&mut **tx)
     .await?;
 
@@ -1704,10 +1721,26 @@ async fn upload_pod(
     };
     let uploaded = storage::upload(&s3, folder, &file_name, &content_type, &bytes).await?;
 
-    // 4. Ghi URL + trạng thái. Ảnh POD là bằng chứng giao hàng nên đánh dấu
-    //    DELIVERED như controller Nest.
-    let mut guard = ctx(&tenant_tx).await?;
-    let tx = tx_of(&mut guard)?;
+    // 4. Ghi URL + trạng thái trên **transaction mới**.
+    //
+    //    KHÔNG dùng lại `tenant_tx` của middleware: ở bước 3 đã `take()` và
+    //    rollback transaction đó, nên `Option` giờ là `None` và
+    //    `tx_of(&mut guard)` trả "thiếu transaction tenant" ⇒ 500 sau khi file
+    //    đã nằm trên S3. Mở transaction riêng, ghim đúng schema + tenant như
+    //    `open_tenant_tx` để RLS vẫn giới hạn đúng tenant.
+    let schema = infra::safe_schema_name(&user.0.schema_name)
+        .or_else(|_| infra::safe_schema_name(&user.0.tenant_slug))
+        .map_err(|_| ApiError::Unauthorized)?;
+    let mut tx = _state.db.begin().await.map_err(ApiError::Database)?;
+    sqlx::query(&format!("SET LOCAL search_path TO \"{schema}\", public"))
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::Database)?;
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&user.0.tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::Database)?;
 
     // Chỉ đánh dấu DELIVERED khi delivery còn ở trạng thái trước khi giao.
     //
@@ -1732,7 +1765,7 @@ async fn upload_pod(
         ))
         .bind(&delivery_id)
         .bind(&uploaded.url)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?
     } else {
         sqlx::query(&format!(
@@ -1744,7 +1777,7 @@ async fn upload_pod(
         ))
         .bind(&delivery_id)
         .bind(&uploaded.url)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?
     };
     if affected.rows_affected() == 0 {
@@ -1755,9 +1788,10 @@ async fn upload_pod(
         sqlx::query("UPDATE deliveries SET cod_amount_collected = $2 WHERE id = $1")
             .bind(&delivery_id)
             .bind(cod)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await.map_err(ApiError::Database)?;
 
     Ok(Json(json!({ "ok": true, "url": uploaded.url })))
 }
@@ -1785,9 +1819,14 @@ async fn delivery_check_in(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Chỉ delivery thuộc tài xế đang đăng nhập mới được check-in.
+    // Chỉ delivery thuộc tài xế đang đăng nhập mới được check-in, và **không
+    // lùi trạng thái**: app retry check-in sau khi đơn đã DELIVERED từng kéo về
+    // ARRIVED, khiến đơn bị tính doanh thu/COD lần hai. Toạ độ check-in vẫn được
+    // ghi (bằng chứng), chỉ trạng thái là giữ nguyên khi đã qua ARRIVED.
     let row: Option<(String,)> = sqlx::query_scalar(
-        "UPDATE deliveries d SET checkin_lat = $2, checkin_lng = $3, status = 'ARRIVED', \
+        "UPDATE deliveries d SET checkin_lat = $2, checkin_lng = $3, \
+           status = CASE WHEN d.status IN ('PENDING','ASSIGNED','IN_TRANSIT','OUT_FOR_DELIVERY') \
+                         THEN 'ARRIVED' ELSE d.status END, \
            updated_at = now() \
          WHERE d.id = $1 \
            AND d.driver_id = (SELECT id FROM drivers WHERE user_id = $4 LIMIT 1) \

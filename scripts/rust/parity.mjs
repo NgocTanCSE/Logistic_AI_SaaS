@@ -136,6 +136,7 @@ const NEST_FIELD_DEFECTS = {
   '/tenant/dashboard/stats': {
     activeVehicles: 'Nest lọc status="ACTIVE" — giá trị không tồn tại trong vehicles',
     fleetUtilization: 'Suy từ activeVehicles sai của Nest, nên luôn 0',
+    codPending: 'Nest cộng amount_remitted (đã nộp) thay vì tiền phải thu còn giữ',
   },
   // Tài xế đã được điều phối (DISPATCHED) nhưng chưa xuất bến vẫn **đang dùng**
   // xe; Nest chỉ tính IN_PROGRESS nên bỏ sót. So theo phần tử nên `fieldDefects`

@@ -824,9 +824,18 @@ async fn dashboard_stats(
     )
     .await?;
 
+    // "COD đang chờ" = tiền **phải thu** còn giữ, không phải tiền **đã nộp**.
+    //
+    // Nest cộng `amount_remitted` (tiền đã nộp) cho các phiếu PENDING/SUBMITTED/
+    // DISPUTED, nên phiếu chưa nộp (amount_remitted = 0) đóng góp 0 dù tài xế
+    // đang giữ tiền, còn phiếu đã nộp lại bị tính là "đang chờ" ⇒ con số ngược
+    // nghĩa. Đúng phải là `total_cod_collected - total_expenses_deducted` của các
+    // phiếu **chưa** chốt (APPROVED/SETTLED). Lỗi của Nest; parity bỏ field này
+    // (`NEST_FIELD_DEFECTS`).
     let cod_pending: f64 = sqlx::query_scalar(
-        r#"SELECT COALESCE(sum(amount_remitted), 0)::float8 FROM cod_remittances
-           WHERE status IN ('PENDING','SUBMITTED','DISPUTED')"#,
+        r#"SELECT COALESCE(sum(total_cod_collected - total_expenses_deducted), 0)::float8
+           FROM cod_remittances
+           WHERE status NOT IN ('APPROVED','SETTLED','RECONCILED')"#,
     )
     .fetch_one(&mut **tx)
     .await?;
@@ -941,9 +950,18 @@ async fn report_summary(
     .await
     .unwrap_or(0.0);
 
+    // "COD đang chờ" = tiền **phải thu** còn giữ, không phải tiền **đã nộp**.
+    //
+    // Nest cộng `amount_remitted` (tiền đã nộp) cho các phiếu PENDING/SUBMITTED/
+    // DISPUTED, nên phiếu chưa nộp (amount_remitted = 0) đóng góp 0 dù tài xế
+    // đang giữ tiền, còn phiếu đã nộp lại bị tính là "đang chờ" ⇒ con số ngược
+    // nghĩa. Đúng phải là `total_cod_collected - total_expenses_deducted` của các
+    // phiếu **chưa** chốt (APPROVED/SETTLED). Lỗi của Nest; parity bỏ field này
+    // (`NEST_FIELD_DEFECTS`).
     let cod_pending: f64 = sqlx::query_scalar(
-        r#"SELECT COALESCE(sum(amount_remitted), 0)::float8 FROM cod_remittances
-           WHERE status IN ('PENDING','SUBMITTED','DISPUTED')"#,
+        r#"SELECT COALESCE(sum(total_cod_collected - total_expenses_deducted), 0)::float8
+           FROM cod_remittances
+           WHERE status NOT IN ('APPROVED','SETTLED','RECONCILED')"#,
     )
     .fetch_one(&mut **tx)
     .await
@@ -1488,8 +1506,27 @@ async fn record_payment(
     .fetch_one(&mut **tx)
     .await?;
 
-    let paid = body.amount >= total_amount;
-    if paid {
+    // Tất toán theo **tổng các giao dịch** đã nhận, không phải riêng lần này.
+    //
+    // So riêng lần trả với tổng hoá đơn (như Nest) khiến khách trả nhiều đợt nhỏ
+    // không bao giờ tất toán, và `revenueMonth` (lọc `NOT IN ('PAID','VOID')`)
+    // tiếp tục cộng hoá đơn đã trả hết. Đồng thời chặn trả vượt phần còn nợ.
+    let paid_so_far: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(amount), 0)::float8 FROM payment_transactions \
+         WHERE invoice_id = $1 AND status NOT IN ('FAILED','CANCELLED')",
+    )
+    .bind(&body.invoice_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    if body.amount + paid_so_far > total_amount + 0.01 {
+        return Err(ApiError::BadRequest(format!(
+            "Số tiền vượt phần còn nợ ({} ₫).",
+            (total_amount - paid_so_far).max(0.0)
+        )));
+    }
+
+    if paid_so_far + 0.01 >= total_amount {
         sqlx::query("UPDATE invoices SET status = 'PAID', paid_at = now(), updated_at = now() WHERE id = $1")
             .bind(&body.invoice_id)
             .execute(&mut **tx)
