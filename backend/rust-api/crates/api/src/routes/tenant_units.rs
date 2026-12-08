@@ -470,6 +470,10 @@ static PRODUCTS: Table = Table {
     updated_at: true,
 };
 
+/// Trần số dòng cho bảng mà Nest **không** phân trang: đủ rộng cho dữ liệu thật
+/// nhưng vẫn có chặn trên, khớp trần `crud::list` (500).
+const MAX_UNPAGED_ROWS: i64 = 500;
+
 static WAREHOUSES: Table = Table {
     name: "warehouses",
     select: "id, name, code, address, status, manager_id, tenant_id, \
@@ -640,13 +644,17 @@ async fn list_warehouses(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
+    // Nest `warehouse.findMany({ include: { manager: true }, orderBy })` **không**
+    // phân trang ⇒ trả mọi kho của tenant. Áp `limit` của query (mặc định 20) làm
+    // hai backend lệch ngay khi tenant có hơn 20 kho — chỉ lộ sau khi thêm kho
+    // thứ 21. Dùng trần của `crud::list` (500) thay vì `query.limit`.
     let (mut items, _total) = crud::list(
         tx,
         &WAREHOUSES,
         Some(query.term()),
         Some(query.status.as_str()),
-        query.limit,
-        query.offset(),
+        MAX_UNPAGED_ROWS,
+        0,
     )
     .await?;
     enrich_relations(tx, &mut items, WAREHOUSE_RELATIONS).await?;

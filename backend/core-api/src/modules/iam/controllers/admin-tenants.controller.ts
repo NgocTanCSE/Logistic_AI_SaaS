@@ -1,5 +1,4 @@
 ﻿import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards, InternalServerErrorException, NotFoundException, BadRequestException, Logger } from "@nestjs/common"
-import { SchemaProvisioner } from '../../../core/provisioner/schema-provisioner';
 import { TenantCreateDto } from "../dtos/tenant-create.dto"
 import { UpdateTenantDto } from "../dtos/tenant-update.dto"
 import { Permissions, PermissionsGuard, RequirePermissions } from "../../../core/types/shared-types"
@@ -83,7 +82,7 @@ export class AdminTenantsController {
         ]);
         usersCount = users;
         ordersMonthly = orders;
-      });
+      }, tenant.id);
     } catch (error: any) {
       this.logger.warn(`Could not read usage for tenant ${id}: ${error.message}`);
     }
@@ -98,20 +97,29 @@ export class AdminTenantsController {
     };
   }
 
+  /**
+   * Tạo tenant mới.
+   *
+   * Kiến trúc là **một schema `public` + row-level security**, không phải
+   * schema-per-tenant: `schema.prisma` không khai `multiSchema` nên mọi lệnh
+   * Prisma sinh ra đều ghi `"public"."<table>"` cứng, và `SET LOCAL search_path`
+   * chỉ ảnh hưởng SQL viết tay chứ không ảnh hưởng Prisma. Cách ly tenant nằm ở
+   * `tenant_id` + policy RLS (migration `20240618000000_tenant_scoped_unique`
+   * đã đổi mọi unique nghiệp vụ sang `(tenant_id, cột)`).
+   *
+   * Trước đây hàm này tạo schema riêng rồi chèn role/user vào đó, trong khi
+   * Prisma vẫn chèn vào `public` ⇒ tenant mới có schema rỗng, `public` có dữ
+   * liệu nhưng `db_schema_name` trỏ schema rỗng, nên **không đăng nhập được**
+   * (đã gặp thật khi kiểm cách ly tenant). Tenant demo chạy được vì
+   * `dbSchemaName = "public"`.
+   */
   @Post()
   @RequirePermissions(Permissions.TenantsManage)
   async create(@Body() body: TenantCreateDto & { adminEmail?: string, adminPassword?: string }) {
-    const dbSchemaName = `tenant_${body.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}_${Date.now().toString(36)}`;
-    
-    let ddlStatements: string[] = [];
-    try {
-      ddlStatements = await SchemaProvisioner.getProvisioningSql(dbSchemaName);
-    } catch (error: any) {
-      throw new InternalServerErrorException(error.message);
-    }
+    const dbSchemaName = 'public';
 
     return await this.prisma.$transaction(async (tx) => {
-      // 1. Táº¡o Tenant record trong public
+      // 1. Tenant record trong `public` (bảng platform, không RLS).
       const tenant = await tx.tenant.create({
         data: {
           name: body.name,
@@ -119,76 +127,90 @@ export class AdminTenantsController {
           dbSchemaName,
           status: "ACTIVE",
           planId: body.planId,
-        }
+        },
       });
 
       try {
-        // 2. Táº¡o PostgreSQL Schema
-        await tx.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${dbSchemaName}"`);
+        // 2. Gắn tenant context: `app.tenant_id` là giá trị mặc định của cột
+        // `tenant_id` và điều kiện của policy RLS. Bảng đã tồn tại trong
+        // `public` (db-migrator tạo) nên không chạy DDL ở đây.
+        await tx.$executeRawUnsafe(
+          `SELECT set_config('app.tenant_id', $1, true)`,
+          tenant.id,
+        );
 
-        // 3. Chuyển transaction sang schema của tenant TRƯỚC khi chạy DDL.
-        // Các câu lệnh tạo bảng lấy từ schema.prisma không qualify tên bảng,
-        // nên search_path quyết định chúng được tạo ở schema nào.
-        await tx.$executeRawUnsafe(`SET LOCAL search_path TO "${dbSchemaName}", public`);
-
-        // 4. Gắn tenant context: `app.tenant_id` là điều kiện của policy
-        // row-level-security và là giá trị mặc định của cột `tenant_id`.
-        await tx.$executeRawUnsafe(`SELECT set_config('app.tenant_id', $1, true)`, tenant.id);
-
-        // 5. Chạy toàn bộ DDL (tự động extract từ schema.prisma)
-        for (const statement of ddlStatements) {
-          await tx.$executeRawUnsafe(statement);
-        }
-
-        // 6. Seed đầy đủ role + permission mặc định. Nếu thiếu bước này,
-        // TENANT_ADMIN đăng nhập được nhưng mọi endpoint có guard đều 403.
+        // 3. Seed role + permission mặc định, lọc theo tenant_id tường minh.
         const roleIds: Record<string, string> = {};
         for (const roleName of DEFAULT_ROLES) {
-          const role = await tx.customRole.create({
-            data: { name: roleName, isSystemDefault: true },
-          });
-          roleIds[roleName] = role.id;
+          const roleRows = await tx.$queryRawUnsafe<{ id: string }[]>(
+            `INSERT INTO public.custom_roles
+               (id, tenant_id, name, is_system_default, created_at, updated_at)
+             VALUES (gen_random_uuid(), $1, $2, true, now(), now())
+             RETURNING id`,
+            tenant.id,
+            roleName,
+          );
+          const roleId = roleRows[0].id;
+          roleIds[roleName] = roleId;
 
           const permissions = ROLE_PERMISSION_MAP[roleName] || [];
           if (permissions.length > 0) {
-            await tx.rolePermission.createMany({
-              data: permissionRows(role.id, permissions),
-              skipDuplicates: true,
-            });
+            // Một lệnh cho cả lô: `$1` tenant, `$2` role, rồi (resource, action).
+            const values: string[] = [];
+            const params: unknown[] = [tenant.id, roleId];
+            for (const [index, permission] of permissions.entries()) {
+              const [resource, action] = permission.split(':');
+              const base = index * 2;
+              values.push(`($1, $2, $${base + 3}, $${base + 4})`);
+              params.push(resource, action);
+            }
+            await tx.$executeRawUnsafe(
+              `INSERT INTO public.role_permissions (tenant_id, role_id, resource, action)
+               VALUES ${values.join(', ')}
+               ON CONFLICT DO NOTHING`,
+              ...params,
+            );
           }
         }
 
-        // 7. Seed Admin đầu tiên cho Tenant
+        // 4. Admin đầu tiên của tenant.
         if (body.adminEmail && body.adminPassword) {
-          // Validate password length
           if (body.adminPassword.length < 8) {
-            throw new BadRequestException("Password must be at least 8 characters long");
+            throw new BadRequestException(
+              'Password must be at least 8 characters long',
+            );
           }
           const passwordHash = await bcrypt.hash(body.adminPassword, 10);
 
-          const userResult = await tx.tenantUser.create({
-            data: {
-              email: body.adminEmail,
-              passwordHash,
-              fullName: `Admin ${body.name}`,
-              status: 'ACTIVE',
-            }
-          });
-          const userId = userResult.id;
+          const userRows = await tx.$queryRawUnsafe<{ id: string }[]>(
+            `INSERT INTO public.tenant_users
+               (id, tenant_id, email, password_hash, full_name, status,
+                created_at, updated_at, sync_version)
+             VALUES (gen_random_uuid(), $1, $2, $3, $4, 'ACTIVE', now(), now(), 1)
+             RETURNING id`,
+            tenant.id,
+            body.adminEmail,
+            passwordHash,
+            `Admin ${body.name}`,
+          );
+          const userId = userRows[0].id;
 
-          // Gán role TENANT_ADMIN đã seed ở bước 5
-          await tx.userRole.create({
-            data: {
-              userId,
-              roleId: roleIds.TENANT_ADMIN,
-            }
-          });
+          await tx.$executeRawUnsafe(
+            `INSERT INTO public.user_roles (tenant_id, user_id, role_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING`,
+            tenant.id,
+            userId,
+            roleIds.TENANT_ADMIN,
+          );
         }
 
         return tenant;
       } catch (error) {
         this.logger.error(`Provisioning failed: ${error.message}`);
-        throw new InternalServerErrorException(`Failed to provision tenant database: ${error.message}`);
+        throw new InternalServerErrorException(
+          `Failed to provision tenant database: ${error.message}`,
+        );
       }
     }, { timeout: 120000, maxWait: 15000 });
   }

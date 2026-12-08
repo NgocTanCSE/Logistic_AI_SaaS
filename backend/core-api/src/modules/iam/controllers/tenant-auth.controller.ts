@@ -112,7 +112,7 @@ export class TenantAuthController {
     if (!schemaName) {
       throw new UnauthorizedException('Invalid tenant context.');
     }
-    return this.authService.changePasswordTenantUser(schemaName, req.user.sub, body.oldPassword, body.newPassword);
+    return this.authService.changePasswordTenantUser(schemaName, req.user.sub, body.oldPassword, body.newPassword, req.user.tenant_id);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -122,7 +122,7 @@ export class TenantAuthController {
     if (!schemaName) {
       throw new UnauthorizedException('Invalid tenant context.');
     }
-    return this.authService.getProfileTenantUser(req.user.sub, schemaName);
+    return this.authService.getProfileTenantUser(req.user.sub, schemaName, req.user.tenant_id);
   }
 
   @UseGuards(JwtAuthGuard)

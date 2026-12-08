@@ -292,7 +292,13 @@ export class AuthService {
     if (PrismaService.isSqlite) {
       return callback(this.prisma);
     }
-    return this.prisma.runWithSchema(tenant.dbSchemaName, () => callback(this.prisma.getTenantDb()));
+    // Truyền `tenant.id`: nhiều tenant cùng schema `public`, nên tra theo schema
+    // không xác định được tenant và RLS sẽ lọc sai.
+    return this.prisma.runWithSchema(
+      tenant.dbSchemaName,
+      () => callback(this.prisma.getTenantDb()),
+      tenant.id,
+    );
   }
 
   /** Emails are stored lowercase; still match case-insensitively on PostgreSQL. */
@@ -562,7 +568,7 @@ export class AuthService {
         });
       }
       return { ok: true, message: 'If this email exists, a reset link has been sent.' };
-    });
+    }, tenant.id);
   }
 
   async resetPasswordTenantUser(tenantSlug: string, email: string, token: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
@@ -597,7 +603,7 @@ export class AuthService {
         data: { passwordHash, resetToken: null, resetTokenExpiry: null },
       });
       return { ok: true, message: 'Password has been reset successfully.' };
-    });
+    }, tenant.id);
   }
 
   async changePasswordSuperAdmin(email: string, oldPassword: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
@@ -617,7 +623,7 @@ export class AuthService {
     return { ok: true, message: 'Password changed successfully.' };
   }
 
-  async changePasswordTenantUser(schemaName: string, userId: string, oldPassword: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
+  async changePasswordTenantUser(schemaName: string, userId: string, oldPassword: string, newPassword: string, tenantId?: string): Promise<{ ok: boolean; message: string }> {
     const isSqlite = (process.env.DATABASE_URL || '').startsWith('file:');
 
     if (isSqlite) {
@@ -653,7 +659,7 @@ export class AuthService {
         data: { passwordHash },
       });
       return { ok: true, message: 'Password changed successfully.' };
-    });
+    }, tenantId);
   }
 
   async updateProfileSuperAdmin(adminId: string, data: { fullName?: string }): Promise<{ ok: boolean; message: string }> {
@@ -689,7 +695,7 @@ export class AuthService {
     return { id: admin.id, email: admin.email, fullName: admin.fullName, status: admin.status };
   }
 
-  async getProfileTenantUser(userId: string, schemaName?: string): Promise<any> {
+  async getProfileTenantUser(userId: string, schemaName?: string, tenantId?: string): Promise<any> {
     const isSqlite = (process.env.DATABASE_URL || '').startsWith('file:');
 
     if (isSqlite) {
@@ -727,7 +733,7 @@ export class AuthService {
           status: user.status,
           role: roles.map(r => r.role.name).join(','),
         };
-      });
+      }, tenantId);
     }
     return { id: userId, email: '', fullName: '', phone: '', status: 'ACTIVE', role: 'TENANT_USER' };
   }

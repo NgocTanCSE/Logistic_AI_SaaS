@@ -1,0 +1,12 @@
+-- 3B - `Tenant.db_schema_name` không còn unique
+--
+-- Kiến trúc đích là **một schema `public` + row-level security**: migration
+-- `20240618000000_tenant_scoped_unique` đã đổi unique của các bảng nghiệp vụ
+-- sang `(tenant_id, cột)`, tức mọi tenant chia sẻ cùng schema và cách ly bằng
+-- `app.tenant_id`. Nhưng `Tenant.db_schema_name` vẫn còn `@unique` từ thiết kế
+-- schema-per-tenant cũ, nên tenant thứ hai trở đi (dùng `public`) bị
+-- `Unique constraint failed on (db_schema_name)` — đã gặp thật khi tạo tenant
+-- mới: cả Nest lẫn Rust đều không đăng nhập được.
+--
+-- `slug` đã unique nên vẫn đủ định danh tenant.
+DROP INDEX IF EXISTS "Tenant_db_schema_name_key";

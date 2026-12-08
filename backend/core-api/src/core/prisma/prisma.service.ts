@@ -107,7 +107,13 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    * tenant provisioning). Reuses the ambient request transaction when one is
    * already open, because Prisma forbids nested interactive transactions.
    */
-  public async runWithSchema<T>(schemaName: string, callback: () => Promise<T>): Promise<T> {
+  public async runWithSchema<T>(
+    schemaName: string,
+    callback: () => Promise<T>,
+    // Tenant đã biết sẵn (login/provision). Bỏ trống ⇒ tra theo schema như cũ,
+    // nhưng cách đó **không phân biệt được** nhiều tenant cùng dùng `public`.
+    knownTenantId?: string,
+  ): Promise<T> {
     const target = schemaName || 'public';
 
     if (PrismaService.isSqlite) {
@@ -122,7 +128,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           `SET LOCAL search_path TO "${this.assertSchemaName(target)}", public`,
         );
       }
-      const tenantId = await this.applyTenantGuc(ambient.tx, target);
+      const tenantId = await this.applyTenantGuc(ambient.tx, target, knownTenantId);
       return this.runWithTenant({ ...ambient, tenantId: ambient.tenantId || tenantId || undefined, schemaName: target }, callback);
     }
 
@@ -133,7 +139,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
             `SET LOCAL search_path TO "${this.assertSchemaName(target)}", public`,
           );
         }
-        const tenantId = await this.applyTenantGuc(tx, target);
+        const tenantId = await this.applyTenantGuc(tx, target, knownTenantId);
         return this.runWithTenant({ tenantId: tenantId || undefined, schemaName: target, tx }, callback);
       },
       { timeout: 30000, maxWait: 10000 },
@@ -198,12 +204,25 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    * compare against. The GUC is transaction-local, so it never leaks to the
    * next request that reuses the pooled connection.
    */
-  private async applyTenantGuc(tx: any, schemaName: string): Promise<string | null> {
-    const rows = (await tx.$queryRawUnsafe(
-      `SELECT id::text AS id FROM public."Tenant" WHERE db_schema_name = $1 LIMIT 1`,
-      schemaName,
-    )) as { id: string }[];
-    const tenantId = rows[0]?.id ?? null;
+  private async applyTenantGuc(
+    tx: any,
+    schemaName: string,
+    knownTenantId?: string,
+  ): Promise<string | null> {
+    // Khi caller **đã biết** tenant (login, provision, request có JWT) thì dùng
+    // thẳng: tra theo `db_schema_name` là sai khi nhiều tenant cùng schema
+    // `public` — `LIMIT 1` sẽ trả tenant đầu tiên, RLS lọc sang tenant khác và
+    // người dùng thấy 401 vô cớ.
+    let tenantId = knownTenantId && knownTenantId.trim() ? knownTenantId : null;
+
+    if (!tenantId) {
+      const rows = (await tx.$queryRawUnsafe(
+        `SELECT id::text AS id FROM public."Tenant" WHERE db_schema_name = $1 LIMIT 1`,
+        schemaName,
+      )) as { id: string }[];
+      tenantId = rows[0]?.id ?? null;
+    }
+
     await tx.$executeRawUnsafe(`SELECT set_config('app.tenant_id', $1, true)`, tenantId || '');
     return tenantId;
   }

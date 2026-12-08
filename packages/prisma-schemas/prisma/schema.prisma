@@ -43,7 +43,11 @@ model Tenant {
   logoUrl           String?           @map("logo_url")
   planId            String?           @map("plan_id")
   plan              SubscriptionPlan? @relation(fields: [planId], references: [id])
-  dbSchemaName      String            @unique @map("db_schema_name")
+  /// Schema chứa dữ liệu tenant. Kiến trúc hiện tại là **một schema `public`
+  /// + row-level security** (xem migration `20240618000000_tenant_scoped_unique`
+  /// đổi unique sang `(tenant_id, cột)`), nên nhiều tenant cùng dùng `public` —
+  /// trước đây cột này `@unique` khiến tenant thứ hai trở đi không tạo được.
+  dbSchemaName      String            @map("db_schema_name")
   status            String            @default("PENDING")
   maxUsers          Int               @default(10) @map("max_users")
   maxWarehouses     Int               @default(3) @map("max_warehouses")
