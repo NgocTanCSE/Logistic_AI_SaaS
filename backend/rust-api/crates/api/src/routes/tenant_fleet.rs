@@ -1182,8 +1182,12 @@ async fn list_shipments(
             json!({
                 "id": id,
                 "trackingNumber": code,
-                "driver": driver.unwrap_or_else(|| "Unassigned".to_string()),
-                "vehicle": plate.unwrap_or_else(|| "—".to_string()),
+                // Nest: `trip.driver?.user?.fullName || "Unassigned"`. `COALESCE`
+                // trong SQL trả chuỗi rỗng (không phải NULL) khi driver chưa có
+                // user, nên phải kiểm rỗng — `unwrap_or_else` không chạy với
+                // `Some("")`, làm field ra `""` thay vì "Unassigned".
+                "driver": non_empty_or(driver, "Unassigned"),
+                "vehicle": non_empty_or(plate, "—"),
                 "origin": origin,
                 "destination": destination,
                 "status": state,
@@ -1194,6 +1198,13 @@ async fn list_shipments(
         .collect();
 
     Ok(Json(json!({ "data": items })))
+}
+
+/// `Some("")` coi như không có, trả `fallback` — giống `x || "fallback"` của JS.
+fn non_empty_or(value: Option<String>, fallback: &str) -> String {
+    value
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// `GET /logistics/reports/trips` — đúng `getTripReport(range)` của Nest:
