@@ -4,8 +4,9 @@
 //! - `branches` (không có tiền tố `tenant/`) dùng cho quản lý kho;
 //! - `clients` + `clients/:id/users` cho CRM;
 //! - `ai/models` CRUD: khi đặt `isCurrent` thì hạ cờ mô hình cũ cùng `type`;
-//! - `logistics/routing/optimize-async` tạo job, `jobs/:id` đọc, `apply` ghi
-//!   thứ tự dừng vào `trip_stops` — không gọi model ngoài.
+//! - `logistics/routing/optimize-async` tạo job (tính tuyến ngay tại request —
+//!   không có worker nền nên job không bao giờ tự chuyển COMPLETED), `jobs/:id`
+//!   đọc, `apply` ghi thứ tự dừng vào `trip_stops` — không gọi model ngoài.
 
 use axum::{
     extract::{Path, Query, State},
@@ -1268,10 +1269,287 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-#[derive(Debug, Deserialize)]
+/// Body của `optimize-async`.
+///
+/// Portal gửi `{ orderIds }` (xem `tenant-portal/src/lib/mock/repository.ts →
+/// trips.optimize`: lấy `orderId` của các stop rồi gọi endpoint này), còn bản
+/// Rust cũ chỉ nhận `{ tripId }` — vì vậy mọi lần gọi từ portal đều 400 dù
+/// chuyến có điểm dừng. Nhận cả hai; `tripId` được ưu tiên khi có.
+#[derive(Debug, Deserialize, Default)]
 struct OptimizeBody {
     #[serde(rename = "tripId", default)]
-    trip_id: String,
+    trip_id: Option<String>,
+    #[serde(rename = "orderIds", default)]
+    order_ids: Vec<String>,
+}
+
+/// Kế hoạch tối ưu đọc lại từ `route_optimization_jobs.payload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoutingPlan {
+    trip_id: Option<String>,
+    order_ids: Vec<String>,
+}
+
+/// Bỏ khoảng trắng, bỏ chuỗi rỗng và bỏ trùng nhưng **giữ thứ tự** client gửi
+/// — thứ tự đó là thứ tự ưu tiên, không được sắp lại theo alphabet.
+fn normalise_ids(raw: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    raw.iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .filter(|value| seen.insert(value.to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Payload cũ (`{"tripId": "..."}`) và payload portal (`{"orderIds": [...]}`)
+/// đều phải đọc được: job đã nằm trong DB từ trước khi sửa vẫn áp dụng được.
+fn parse_routing_plan(raw: &str) -> Result<RoutingPlan, ApiError> {
+    let value: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| ApiError::BadRequest("Job có payload không phải JSON hợp lệ.".to_string()))?;
+
+    let trip_id = value
+        .get("tripId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    let order_ids = value
+        .get("orderIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            let raw_ids: Vec<String> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            normalise_ids(&raw_ids)
+        })
+        .unwrap_or_default();
+
+    if trip_id.is_none() && order_ids.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Job thiếu tripId và orderIds.".to_string(),
+        ));
+    }
+
+    Ok(RoutingPlan { trip_id, order_ids })
+}
+
+/// `(stop_id, lat, lng)` của một điểm dừng.
+///
+/// Toạ độ lấy từ `orders.lat/lng` qua `JOIN orders o ON o.id = s.order_id`.
+/// Lý do: `trip_stops.location` là cột **TEXT** (schema chỉ khai `geofences.polygon`
+/// và `drivers.last_known_location` là geometry) và không writer nào ghi vào đó
+/// (`add_stop` chỉ ghi `address`), nên `ST_Y(s.location::geometry)` vừa ném
+/// 22023 khi cột có chữ vừa luôn NULL khi cột rỗng ⇒ không xếp tuyến được.
+type StopPoint = (String, Option<f64>, Option<f64>);
+
+async fn trip_stop_points(
+    tx: &mut Transaction<'static, Postgres>,
+    trip_id: &str,
+) -> Result<Vec<StopPoint>, ApiError> {
+    // `LEFT JOIN` + `ORDER BY sequence` để stop kho/chặng không gắn đơn vẫn còn
+    // trong tuyến (chỉ là không có toạ độ), thay vì biến mất khỏi kết quả.
+    Ok(sqlx::query_as(
+        "SELECT s.id, o.lat::float8, o.lng::float8 \
+         FROM trip_stops s LEFT JOIN orders o ON o.id = s.order_id \
+         WHERE s.trip_id = $1 ORDER BY s.sequence ASC",
+    )
+    .bind(trip_id)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+/// Toạ độ các đơn trong `orderIds`, giữ đúng thứ tự client gửi.
+///
+/// Đơn không tồn tại thì 400 (không lặng lẽ bỏ qua: route thiếu điểm sẽ khiến
+/// tài xế bỏ sót đơn). Đơn thiếu toạ độ bị xếp sau cùng thay vì chặn cả tuyến,
+/// nhưng nếu **tất cả** đều thiếu toạ độ thì 400 — không bịa vị trí.
+async fn order_points_from_db(
+    tx: &mut Transaction<'static, Postgres>,
+    order_ids: &[String],
+) -> Result<Vec<StopPoint>, ApiError> {
+    let rows: Vec<StopPoint> = sqlx::query_as(
+        "SELECT id, lat::float8, lng::float8 FROM orders WHERE id = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(order_ids.to_vec())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut points = Vec::with_capacity(order_ids.len());
+    let mut missing = Vec::new();
+    let mut without_coords = Vec::new();
+    for id in order_ids {
+        match rows.iter().find(|(row_id, _, _)| row_id == id) {
+            None => missing.push(id.clone()),
+            Some((_, lat, lng)) => {
+                if lat.is_none() || lng.is_none() {
+                    without_coords.push(id.clone());
+                }
+                points.push((id.clone(), *lat, *lng));
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "Đơn không tồn tại trong tenant này: {}.",
+            missing.join(", ")
+        )));
+    }
+    if points.len() == without_coords.len() {
+        return Err(ApiError::BadRequest(format!(
+            "Các đơn sau thiếu toạ độ giao hàng (lat/lng): {}. Cập nhật toạ độ trước khi tối ưu.",
+            without_coords.join(", ")
+        )));
+    }
+
+    Ok(points)
+}
+
+/// Thứ tự dừng mới.
+///
+/// Điểm có toạ độ được xếp theo greedy nearest-neighbour; điểm **không** có toạ
+/// độ (stop kho/chặng chưa gắn đơn) giữ nguyên vị trí cũ thay vì bị đẩy xuống
+/// cuối — stop PICKUP ở vị trí 1 mà nhảy xuống cuối tuyến thì tài xế chạy sai
+/// hoàn toàn. Trả `None` khi không điểm nào có toạ độ — không bịa vị trí.
+fn order_points(points: &[StopPoint]) -> Option<Vec<(String, f64)>> {
+    let located: Vec<StopPoint> = points
+        .iter()
+        .filter(|(_, lat, lng)| lat.is_some() && lng.is_some())
+        .cloned()
+        .collect();
+    if located.is_empty() {
+        return None;
+    }
+
+    let ordered = greedy_route(&located)?;
+    let mut legs = ordered.into_iter();
+    Some(
+        points
+            .iter()
+            .map(|(id, lat, lng)| {
+                if lat.is_some() && lng.is_some() {
+                    // Điểm có toạ độ lấy theo thứ tự greedy; số phần tử khớp
+                    // đúng số điểm located nên `next()` luôn có giá trị.
+                    legs.next().unwrap_or_else(|| (id.clone(), 0.0))
+                } else {
+                    (id.clone(), 0.0)
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Xếp lại `sequence` của một chuyến theo toạ độ thật của đơn.
+///
+/// Trả `None` khi chuyến không còn điểm dừng nào (không phải lỗi — chuyến rỗng
+/// chỉ là không có gì để tối ưu).
+async fn optimize_trip(
+    tx: &mut Transaction<'static, Postgres>,
+    trip_id: &str,
+) -> Result<Option<Value>, ApiError> {
+    let stops = trip_stop_points(tx, trip_id).await?;
+    if stops.is_empty() {
+        return Ok(None);
+    }
+
+    let ordered = order_points(&stops).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "Chuyến {trip_id} thiếu toạ độ (orders.lat/lng), không xếp tuyến được."
+        ))
+    })?;
+
+    // Unique index `(trip_id, sequence)` khiến đổi chỗ hai stop đụng nhau (1→2
+    // trong khi stop kia còn giữ 2) và ném 23505. Đẩy tạm về số âm rồi ghi số
+    // thật để hoán vị luôn an toàn.
+    for (index, (stop_id, _)) in ordered.iter().enumerate() {
+        sqlx::query("UPDATE trip_stops SET sequence = $2, updated_at = now() WHERE id = $1")
+            .bind(stop_id)
+            .bind(-(index as i32) - 1)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for (index, (stop_id, _)) in ordered.iter().enumerate() {
+        sqlx::query("UPDATE trip_stops SET sequence = $2, updated_at = now() WHERE id = $1")
+            .bind(stop_id)
+            .bind(index as i32 + 1)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    sqlx::query("UPDATE trips SET ai_optimized = true, updated_at = now() WHERE id = $1")
+        .bind(trip_id)
+        .execute(&mut **tx)
+        .await?;
+
+    Ok(Some(json!({
+        "tripId": trip_id,
+        "stops": ordered.iter()
+            .map(|(id, km)| json!({ "stopId": id, "legKm": km }))
+            .collect::<Vec<_>>(),
+    })))
+}
+
+/// Áp dụng kế hoạch tối ưu cho một hoặc nhiều chuyến.
+///
+/// `tripId` là nguồn chính. Khi client chỉ gửi `orderIds` (portal luôn gửi dạng
+/// này — xem `trips.optimize` trong `repository.ts`), đơn được nhóm theo chuyến
+/// đang chứa chúng; đơn chưa thuộc chuyến nào được gom vào một chuyến mới, vì
+/// nếu bỏ qua thì bấm "áp dụng tối ưu" từ portal không ghi được gì.
+async fn apply_plan(
+    tx: &mut Transaction<'static, Postgres>,
+    plan: &RoutingPlan,
+) -> Result<Vec<Value>, ApiError> {
+    let mut trip_ids: Vec<String> = Vec::new();
+
+    match &plan.trip_id {
+        Some(trip_id) => {
+            let exists: Option<String> = sqlx::query_scalar("SELECT id FROM trips WHERE id = $1")
+                .bind(trip_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+            if exists.is_none() {
+                return Err(ApiError::NotFound);
+            }
+            trip_ids.push(trip_id.clone());
+        }
+        None => {
+            let existing: Vec<(String, String)> = sqlx::query_as(
+                "SELECT DISTINCT s.trip_id, s.order_id FROM trip_stops s \
+                 WHERE s.order_id = ANY($1)",
+            )
+            .bind(plan.order_ids.clone())
+            .fetch_all(&mut **tx)
+            .await?;
+
+            for (trip_id, _) in &existing {
+                if !trip_ids.contains(trip_id) {
+                    trip_ids.push(trip_id.clone());
+                }
+            }
+
+            let unassigned: Vec<String> = plan
+                .order_ids
+                .iter()
+                .filter(|order_id| !existing.iter().any(|(_, placed)| placed == *order_id))
+                .cloned()
+                .collect();
+            if !unassigned.is_empty() {
+                trip_ids.push(create_route_trip(tx, &unassigned).await?);
+            }
+        }
+    }
+
+    let mut applied: Vec<Value> = Vec::with_capacity(trip_ids.len());
+    for trip_id in &trip_ids {
+        if let Some(entry) = optimize_trip(tx, trip_id).await? {
+            applied.push(entry);
+        }
+    }
+    Ok(applied)
 }
 
 async fn create_routing_job(
@@ -1281,31 +1559,85 @@ async fn create_routing_job(
     Json(body): Json<OptimizeBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
-    if body.trip_id.trim().is_empty() {
-        return Err(ApiError::BadRequest("tripId là bắt buộc.".to_string()));
+
+    let plan = RoutingPlan {
+        trip_id: body
+            .trip_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        order_ids: normalise_ids(&body.order_ids),
+    };
+    if plan.trip_id.is_none() && plan.order_ids.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Cần tripId hoặc orderIds để tối ưu tuyến.".to_string(),
+        ));
     }
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM trips WHERE id = $1")
-        .bind(body.trip_id.trim())
-        .fetch_optional(&mut **tx)
-        .await?;
-    if exists.is_none() {
-        return Err(ApiError::NotFound);
+    // Kiểm tra sớm khi client chỉ gửi `orderIds`: đơn phải tồn tại và có toạ độ.
+    // Làm trước bước tạo chuyến để không sinh ra chuyến rỗng khi đơn thiếu toạ
+    // độ — transaction rollback được, nhưng báo lỗi sớm dễ hiểu hơn.
+    if plan.trip_id.is_none() {
+        order_points_from_db(tx, &plan.order_ids).await?;
     }
 
-    let payload = json!({ "tripId": body.trip_id.trim() }).to_string();
+    // Tính và ghi tuyến ngay trong request: rust-api không có worker nền và
+    // không có AI service, nên job để PENDING sẽ không bao giờ thành COMPLETED,
+    // còn `apply` thì vĩnh viễn 400. Greedy nearest-neighbour là tính toán cục
+    // bộ nên không cần queue. Portal cũng chỉ gọi route này, không gọi `apply`.
+    let applied = apply_plan(tx, &plan).await?;
+    if applied.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Không có điểm dừng nào để tối ưu.".to_string(),
+        ));
+    }
+
+    // `result` giữ hình dạng route AI worker trả về (`routes[].route[]`) để UI
+    // đọc được cùng một shape ở cả core-api và rust-api.
+    let routes: Vec<Value> = applied
+        .iter()
+        .map(|entry| {
+            json!({
+                "tripId": entry["tripId"],
+                "vehicle_id": "UNKNOWN",
+                "route": entry["stops"],
+            })
+        })
+        .collect();
+    let result = json!({ "tripId": plan.trip_id, "routes": routes }).to_string();
+    let payload = json!({
+        "tripId": plan.trip_id,
+        "orderIds": plan.order_ids,
+    })
+    .to_string();
+
     let row: RoutingJobRow = sqlx::query_as(
-        "INSERT INTO route_optimization_jobs (status, payload, id, updated_at) VALUES ('PENDING', $1, gen_random_uuid(), now()) \
+        "INSERT INTO route_optimization_jobs (status, payload, result, completed_at, id, updated_at) \
+         VALUES ('COMPLETED', $1, $2, now(), gen_random_uuid(), now()) \
          RETURNING id, status, payload, result, created_at, completed_at",
     )
     .bind(&payload)
+    .bind(&result)
     .fetch_one(&mut **tx)
     .await?;
 
-    Ok(Json(routing_job_json(&row)))
+    let first = &applied[0];
+    Ok(Json(json!({
+        "id": row.0,
+        "jobId": row.0,
+        "status": row.1,
+        "payload": row.2,
+        "result": row.3,
+        "createdAt": iso(row.4),
+        "completedAt": opt_iso(row.5),
+        "tripId": first["tripId"],
+        "stops": first["stops"],
+        "routes": applied,
+    })))
 }
 
 async fn routing_job(
@@ -1352,49 +1684,80 @@ async fn apply_routing_job(
         )));
     }
 
-    let trip_id = Some(payload.trim())
-        .filter(|raw| !raw.is_empty())
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| {
-            value
-                .get("tripId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .ok_or_else(|| ApiError::BadRequest("Job thiếu tripId.".to_string()))?;
+    let plan = parse_routing_plan(&payload)?;
+    let applied = apply_plan(tx, &plan).await?;
+    if applied.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Không có điểm dừng nào để áp dụng tuyến.".to_string(),
+        ));
+    }
 
-    // Đọc điểm dừng thật của chuyến, xếp lại theo khoảng cách, rồi cập nhật
-    // `sequence` trong cùng transaction.
-    let stops: Vec<(String, Option<f64>, Option<f64>)> = sqlx::query_as(
-        "SELECT s.id, ST_Y(s.location::geometry)::float8, ST_X(s.location::geometry)::float8 \
-         FROM trip_stops s WHERE s.trip_id = $1",
+    // `tripId`/`stops` ở mức ngoài giữ nguyên cho client cũ chỉ tối ưu một
+    // chuyến; `routes` phục vụ trường hợp orderIds trải trên nhiều chuyến.
+    let first = &applied[0];
+    Ok(Json(json!({
+        "ok": true,
+        "tripId": first["tripId"],
+        "stops": first["stops"],
+        "routes": applied,
+    })))
+}
+
+/// Tạo chuyến mới cho các đơn chưa thuộc chuyến nào, kèm điểm dừng lấy từ
+/// `orders` — dùng khi client chỉ gửi `orderIds` mà chưa lập chuyến.
+async fn create_route_trip(
+    tx: &mut Transaction<'static, Postgres>,
+    order_ids: &[String],
+) -> Result<String, ApiError> {
+    let orders: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, recipient_address FROM orders WHERE id = ANY($1) AND deleted_at IS NULL",
     )
-    .bind(&trip_id)
+    .bind(order_ids.to_vec())
     .fetch_all(&mut **tx)
     .await?;
 
-    let ordered = greedy_route(&stops).ok_or_else(|| {
-        ApiError::BadRequest("Điểm dừng thiếu toạ độ, không xếp tuyến được.".to_string())
-    })?;
-
-    for (index, (stop_id, _distance)) in ordered.iter().enumerate() {
-        sqlx::query("UPDATE trip_stops SET sequence = $2, updated_at = now() WHERE id = $1")
-            .bind(stop_id)
-            .bind(index as i32 + 1)
-            .execute(&mut **tx)
-            .await?;
+    if orders.len() != order_ids.len() {
+        return Err(ApiError::BadRequest(
+            "Có đơn trong orderIds không tồn tại trong tenant này.".to_string(),
+        ));
     }
 
-    sqlx::query("UPDATE trips SET ai_optimized = true, updated_at = now() WHERE id = $1")
+    // Mã chạy theo mili giây giống `tenant_trips::create_trip`; index unique là
+    // `(tenant_id, trip_code)` nên chỉ cần khác nhau trong cùng một tenant.
+    let code = format!("TRP-{}", DbTime::now().timestamp_millis() % 100_000_000_i64);
+    let trip_id: String = sqlx::query_scalar(
+        "INSERT INTO trips (trip_code, status, id, updated_at) \
+         VALUES ($1, 'PLANNED', gen_random_uuid(), now()) RETURNING id",
+    )
+    .bind(&code)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| match &error {
+        sqlx::Error::Database(database) if database.code().as_deref() == Some("23505") => {
+            ApiError::Conflict("Mã chuyến vừa sinh đã tồn tại, thử lại.".to_string())
+        }
+        _ => ApiError::Database(error),
+    })?;
+
+    for (index, order_id) in order_ids.iter().enumerate() {
+        let address = orders
+            .iter()
+            .find(|(id, _)| id == order_id)
+            .map(|(_, address)| address.clone())
+            .unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO trip_stops (trip_id, order_id, stop_type, sequence, address, id, updated_at) \
+             VALUES ($1, $2, 'DELIVERY', $3, $4, gen_random_uuid(), now())",
+        )
         .bind(&trip_id)
+        .bind(order_id)
+        .bind(index as i32 + 1)
+        .bind(address)
         .execute(&mut **tx)
         .await?;
+    }
 
-    Ok(Json(json!({
-        "ok": true,
-        "tripId": trip_id,
-        "stops": ordered.iter().map(|(id, km)| json!({ "stopId": id, "legKm": km })).collect::<Vec<_>>(),
-    })))
+    Ok(trip_id)
 }
 
 #[cfg(test)]
@@ -1459,5 +1822,61 @@ mod tests {
         // TP.HCM → Hà Nội xấp xỉ 1.140 km đường chim bay.
         let distance = haversine_km((10.7769, 106.7009), (21.0278, 105.8342));
         assert!((1_050.0..=1_250.0).contains(&distance), "km = {distance}");
+    }
+
+    #[test]
+    fn parse_plan_accepts_portal_order_ids() {
+        // Portal gửi đúng dạng này; bản cũ chỉ đọc `tripId` nên luôn 400.
+        let plan = parse_routing_plan(r#"{"orderIds":["o1","o2"]}"#).expect("plan");
+        assert_eq!(plan.trip_id, None);
+        assert_eq!(plan.order_ids, vec!["o1".to_string(), "o2".to_string()]);
+    }
+
+    #[test]
+    fn parse_plan_accepts_legacy_trip_id() {
+        let plan = parse_routing_plan(r#"{"tripId":"t1"}"#).expect("plan");
+        assert_eq!(plan.trip_id.as_deref(), Some("t1"));
+        assert!(plan.order_ids.is_empty());
+    }
+
+    #[test]
+    fn parse_plan_trims_and_dedupes_order_ids() {
+        let plan = parse_routing_plan(r#"{"orderIds":[" o1 ","", "o1", "o2"]}"#).expect("plan");
+        assert_eq!(plan.order_ids, vec!["o1".to_string(), "o2".to_string()]);
+    }
+
+    #[test]
+    fn parse_plan_rejects_empty_or_broken_payload() {
+        assert!(parse_routing_plan("").is_err());
+        assert!(parse_routing_plan("không phải json").is_err());
+        assert!(parse_routing_plan("{}").is_err());
+        assert!(parse_routing_plan(r#"{"orderIds":[]}"#).is_err());
+    }
+
+    #[test]
+    fn order_points_keeps_unlocated_stops_in_place() {
+        // Stop kho không gắn đơn ⇒ không có toạ độ. Nó phải giữ nguyên vị trí
+        // (index) chứ không bị đẩy xuống cuối — stop PICKUP ở đầu tuyến mà nhảy
+        // xuống cuối thì tài xế chạy sai hoàn toàn.
+        let points = vec![
+            ("depot".to_string(), None, None),
+            ("far".to_string(), Some(0.0), Some(10.0)),
+            ("near".to_string(), Some(0.0), Some(1.0)),
+        ];
+        let ordered = order_points(&points).expect("route");
+        assert_eq!(ordered.len(), 3);
+        // depot giữ index 0; hai điểm có toạ độ lấp hai chỗ còn lại theo greedy.
+        assert_eq!(ordered[0].0, "depot");
+        assert_eq!(ordered[1].0, "far");
+        assert_eq!(ordered[2].0, "near");
+    }
+
+    #[test]
+    fn order_points_needs_at_least_one_coordinate() {
+        let points = vec![
+            ("a".to_string(), None, None),
+            ("b".to_string(), Some(10.0), None),
+        ];
+        assert!(order_points(&points).is_none());
     }
 }

@@ -270,7 +270,11 @@ async fn create_vehicle(
     let tx = tx_of(&mut guard)?;
 
     let duplicate: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM vehicles WHERE plate_number = $1 AND deleted_at IS NULL",
+        // Không lọc `deleted_at`: unique index `(tenant_id, plate_number)` vẫn
+        // tính bản ghi đã xoá mềm, nên biển số của xe đã xoá vẫn chiếm chỗ.
+        // Lọc `deleted_at IS NULL` ở đây khiến INSERT bên dưới ném 23505 và
+        // người dùng nhận 500 thay vì 409 kèm lý do.
+        "SELECT id FROM vehicles WHERE plate_number = $1",
     )
     .bind(plate)
     .fetch_optional(&mut **tx)
@@ -288,7 +292,15 @@ async fn create_vehicle(
     .bind(body.capacity_kg.unwrap_or(0.0).max(0.0))
     .bind(body.capacity_cbm.unwrap_or(0.0).max(0.0))
     .fetch_one(&mut **tx)
-    .await?;
+    .await
+    // Chốt chặn cuối: hai request tạo cùng biển số song song có thể lọt qua
+    // bước kiểm tra phía trên; 23505 phải thành 409, không phải 500.
+    .map_err(|error| match &error {
+        sqlx::Error::Database(database) if database.code().as_deref() == Some("23505") => {
+            ApiError::Conflict(format!("Biển số {plate} đã tồn tại."))
+        }
+        _ => ApiError::Database(error),
+    })?;
 
     Ok(Json(vehicle_json(&row)))
 }
@@ -331,6 +343,28 @@ async fn update_vehicle(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
+    // Đổi biển số: kiểm trùng **không** lọc `deleted_at` vì unique index
+    // `(tenant_id, plate_number)` vẫn giữ bản ghi đã xoá mềm. Báo 409 kèm biển
+    // số thay vì để UPDATE ném 23505 thành 500.
+    if let Some(plate) = body
+        .plate_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let duplicate: Option<String> =
+            sqlx::query_scalar("SELECT id FROM vehicles WHERE plate_number = $1 AND id <> $2")
+                .bind(plate)
+                .bind(&id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if duplicate.is_some() {
+            return Err(ApiError::Conflict(format!(
+                "Biển số {plate} đã thuộc về xe khác."
+            )));
+        }
+    }
+
     let row: Option<VehicleRow> = sqlx::query_as(&format!(
         "UPDATE vehicles SET plate_number = COALESCE($2, plate_number), \
            \"type\" = COALESCE($3, \"type\"), \
@@ -346,7 +380,15 @@ async fn update_vehicle(
     .bind(body.capacity_cbm)
     .bind(body.status.as_deref())
     .fetch_optional(&mut **tx)
-    .await?;
+    .await
+    // Đổi sang biển số của xe khác (kể cả xe đã xoá mềm) đụng unique index
+    // `(tenant_id, plate_number)`; 23505 phải là 409 chứ không phải 500.
+    .map_err(|error| match &error {
+        sqlx::Error::Database(database) if database.code().as_deref() == Some("23505") => {
+            ApiError::Conflict("Biển số đã thuộc về xe khác.".to_string())
+        }
+        _ => ApiError::Database(error),
+    })?;
 
     match row {
         Some(row) => Ok(Json(vehicle_json(&row))),
@@ -501,10 +543,13 @@ async fn list_drivers(
 
     let pattern = format!("%{}%", query.term());
     let rows: Vec<DriverRow> = sqlx::query_as(
+        // `d.deleted_at IS NULL`: hồ sơ tài xế đã xoá mềm vẫn còn trong bảng,
+        // nhưng không được hiện ở màn hình đội xe (xe đã lọc đúng như vậy).
         "SELECT d.id, COALESCE(u.full_name, ''), u.phone, d.license_class, d.status, \
                 d.license_expiry, COALESCE(u.email, '') \
          FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id \
-         WHERE ($1 = '' OR d.status = $1) AND ($2 = '%%' OR u.full_name ILIKE $2) \
+         WHERE d.deleted_at IS NULL \
+           AND ($1 = '' OR d.status = $1) AND ($2 = '%%' OR u.full_name ILIKE $2) \
          ORDER BY u.full_name ASC",
     )
     .bind(query.status.trim())
@@ -550,7 +595,8 @@ async fn driver_detail(
     let row: Option<DriverRow> = sqlx::query_as(
         "SELECT d.id, COALESCE(u.full_name, ''), u.phone, d.license_class, d.status, \
                 d.license_expiry, COALESCE(u.email, '') \
-         FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id WHERE d.id = $1 LIMIT 1",
+         FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id \
+         WHERE d.id = $1 AND d.deleted_at IS NULL LIMIT 1",
     )
     .bind(&id)
     .fetch_optional(&mut **tx)
@@ -735,7 +781,7 @@ async fn update_driver(
         "UPDATE drivers SET license_class = COALESCE($2, license_class), \
            license_expiry = COALESCE($3, license_expiry), \
            status = COALESCE($4, status), updated_at = now() \
-         WHERE id = $1 \
+         WHERE id = $1 AND deleted_at IS NULL \
          RETURNING id, \
                    (SELECT u.full_name FROM tenant_users u \
                      JOIN drivers dd ON dd.user_id = u.id WHERE dd.id = $1), \
@@ -780,10 +826,11 @@ async fn driver_trip_log(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM drivers WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM drivers WHERE id = $1 AND deleted_at IS NULL")
+            .bind(&id)
+            .fetch_optional(&mut **tx)
+            .await?;
     if exists.is_none() {
         return Err(ApiError::NotFound);
     }
@@ -853,8 +900,12 @@ async fn resolve_driver_trip(
     }
 
     let row: Option<(String, String)> = sqlx::query_as(
+        // Chỉ lấy chuyến **đang chạy**: chuyến COMPLETED/CANCELLED vẫn giữ
+        // `driver_id`, nên thiếu điều kiện này thì chi phí bị gán vào chuyến đã
+        // đóng và báo cáo chi phí theo chuyến sai.
         "SELECT id, driver_id FROM trips \
          WHERE driver_id IS NOT NULL \
+           AND status IN ('DISPATCHED','IN_PROGRESS','IN_TRANSIT','STARTED') \
            AND ($1 = '' OR vehicle_id = $1) \
            AND ($2 = '' OR id = $2) \
          ORDER BY created_at DESC LIMIT 1",
@@ -1180,6 +1231,13 @@ async fn report_trips(
     })))
 }
 
+/// Trạng thái tài xế được tính là "đang hoạt động" trong `reports/fleet`.
+///
+/// `ON_TRIP` là tài xế đang chạy chuyến — rõ ràng đang làm việc. Chỉ đếm
+/// `AVAILABLE` khiến báo cáo hiển thị "2/10 tài xế hoạt động" trong khi 8 người
+/// đang ngoài đường, và dispatcher tưởng thiếu người.
+const ACTIVE_DRIVER_STATUSES: [&str; 2] = ["AVAILABLE", "ON_TRIP"];
+
 /// `GET /logistics/reports/fleet` — đúng `getFleetReport(range)` của Nest.
 async fn report_fleet(
     _state: State<AppState>,
@@ -1194,14 +1252,27 @@ async fn report_fleet(
     let range = query.normalised();
     let since = chrono::Utc::now() - chrono::Duration::days(range.days());
 
+    // `deleted_at IS NULL` cho cả tử số lẫn mẫu số: hồ sơ tài xế đã xoá mềm
+    // không còn là người của tenant, tính vào `total` sẽ làm tỉ lệ hoạt động sai.
     let (total_drivers, active_drivers): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE status = 'AVAILABLE') FROM drivers",
+        "SELECT count(*), count(*) FILTER (WHERE status = ANY($1)) \
+         FROM drivers WHERE deleted_at IS NULL",
+    )
+    // Bind `Vec<String>` (không phải `Vec<&str>`) cho đồng bộ với các chỗ khác
+    // trong workspace: tham số phải đúng kiểu `text[]`, nếu lệch PostgreSQL báo
+    // "operator does not exist: text = text[]".
+    .bind(
+        ACTIVE_DRIVER_STATUSES
+            .iter()
+            .map(|status| (*status).to_string())
+            .collect::<Vec<String>>(),
     )
     .fetch_one(&mut **tx)
     .await?;
 
     let (total_vehicles, active_vehicles): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE status IN ('AVAILABLE','IN_USE')) FROM vehicles",
+        "SELECT count(*), count(*) FILTER (WHERE status IN ('AVAILABLE','IN_USE')) \
+         FROM vehicles WHERE deleted_at IS NULL",
     )
     .fetch_one(&mut **tx)
     .await?;
@@ -1285,6 +1356,17 @@ mod tests {
         assert!(valid_driver_status("OFF_DUTY"));
         assert!(valid_driver_status("SUSPENDED"));
         assert!(!valid_driver_status("ACTIVE"));
+    }
+
+    #[test]
+    fn active_driver_statuses_include_on_trip() {
+        // Hồi quy: `reports/fleet` từng chỉ đếm AVAILABLE nên tài xế ON_TRIP bị
+        // coi là không hoạt động, báo cáo ra "2/10 hoạt động" dù 8 người đang chạy.
+        assert!(ACTIVE_DRIVER_STATUSES.contains(&"AVAILABLE"));
+        assert!(ACTIVE_DRIVER_STATUSES.contains(&"ON_TRIP"));
+        assert!(!ACTIVE_DRIVER_STATUSES.contains(&"OFF_DUTY"));
+        assert!(!ACTIVE_DRIVER_STATUSES.contains(&"SUSPENDED"));
+        assert!(!ACTIVE_DRIVER_STATUSES.contains(&"OFFLINE"));
     }
 
     #[test]
