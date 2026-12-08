@@ -85,7 +85,9 @@ async fn current_client(
     .bind(email)
     .fetch_optional(&mut **tx)
     .await?
-    .ok_or(ApiError::Forbidden)
+    // Nest `getClientId` throw `NotFoundException` → 404 khi email không là
+    // client (ví dụ admin gọi `/client/returns`), không phải 403.
+    .ok_or(ApiError::NotFound)
 }
 
 #[derive(Debug, Deserialize)]
@@ -808,9 +810,11 @@ async fn list_returns(
     let client_id = current_client(tx, &user.0.email).await?;
 
     let rows: Vec<ClientReturnRow> = sqlx::query_as(&format!(
+        // Nest `listMyReturns` là `returnRequest.findMany` **không take** —
+        // bỏ LIMIT 100 cố định.
         "SELECT {CLIENT_RETURN_SELECT} FROM return_requests r \
          JOIN orders o ON o.id = r.order_id \
-         WHERE o.client_id = $1 ORDER BY r.created_at DESC LIMIT 100"
+         WHERE o.client_id = $1 ORDER BY r.created_at DESC"
     ))
     .bind(&client_id)
     .fetch_all(&mut **tx)

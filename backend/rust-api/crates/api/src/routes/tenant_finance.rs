@@ -16,7 +16,7 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{camelize, guard, iso, opt_iso, page, sql_list, tx_of, PageQuery},
+    routes::support::{camelize, guard, iso, meta, opt_iso, sql_list, tx_of, PageQuery},
     state::AppState,
     storage,
 };
@@ -94,7 +94,7 @@ pub fn protected_router() -> Router<AppState> {
             "/logistics/finance/expenses/{id}/decision",
             patch(expense_decision),
         )
-        .route("/logistics/finance/sos", get(list_sos))
+        .route("/logistics/finance/sos", get(list_finance_sos))
         .route(
             "/logistics/finance/sos/{id}/resolve",
             patch(sos_resolve_patch),
@@ -570,9 +570,11 @@ async fn list_expenses(
     let tx = tx_of(&mut guard)?;
 
     let rows: Vec<ExpenseRow> = sqlx::query_as(&format!(
+        // Nest `getDriverExpenses` là `driverExpense.findMany` **không take** —
+        // LIMIT 200 cố định lệch khi tenant có hơn 200 phiếu chi.
         "SELECT {EXPENSE_SELECT} FROM driver_expenses e \
          WHERE ($1 = '' OR e.driver_id = $1) AND ($2 = '' OR e.status = $2) \
-         ORDER BY e.created_at DESC LIMIT 200"
+         ORDER BY e.created_at DESC"
     ))
     .bind(query.driver_id.trim())
     .bind(query.status.trim())
@@ -696,6 +698,10 @@ async fn list_sos(
     user.require(Permission::TripsRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
+    // Nest `list` của sos.controller: `take = Number(limit || 20)` —
+    // **không clamp**. Method `PageQuery::limit()` clamp 200 thì lệch khi client
+    // gọi limit > 200 (Nest trả hết, Rust cắt). Dùng field trực tiếp; offset
+    // tính tay từ limit không clamp (Nest skip = (page-1)*limit).
     let page_query = query.page_query();
     let status = query.status.trim();
 
@@ -705,8 +711,8 @@ async fn list_sos(
          ORDER BY s.created_at DESC LIMIT $2 OFFSET $3"
     ))
     .bind(status)
-    .bind(page_query.limit())
-    .bind(page_query.offset())
+    .bind(page_query.limit)
+    .bind((page_query.page - 1) * page_query.limit)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -717,8 +723,45 @@ async fn list_sos(
             .await?;
 
     let items: Vec<Value> = rows.iter().map(sos_json).collect();
-    // Nest chỉ trả `{data, meta}` — `total` phẳng là key thừa.
-    Ok(page(items, total, &page_query))
+    // Nest chỉ trả `{data, meta}` — `total` phẳng là key thừa. `meta()` dùng
+    // field limit trực tiếp (không clamp) cho khớp `limit` trong meta.
+    Ok(Json(json!({
+        "data": items,
+        "meta": meta(page_query.page, page_query.limit, total),
+    })))
+}
+
+/// `GET /logistics/finance/sos` — **khác** `GET /logistics/sos` ở Nest:
+/// `finance.controller.getSosAlerts` là `sosAlert.findMany` **không take** và
+/// trả `{data, total}` (không `meta`). Dùng handler riêng để shape khớp.
+async fn list_finance_sos(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TripsRead)?;
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+    let status = query.status.trim();
+
+    let rows: Vec<SosRow> = sqlx::query_as(&format!(
+        "SELECT {SOS_SELECT} FROM {SOS_FROM} \
+         WHERE ($1 = '' OR s.status = $1) \
+         ORDER BY s.created_at DESC"
+    ))
+    .bind(status)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sos_alerts s WHERE ($1 = '' OR s.status = $1)")
+            .bind(status)
+            .fetch_one(&mut **tx)
+            .await?;
+
+    let items: Vec<Value> = rows.iter().map(sos_json).collect();
+    Ok(Json(json!({ "data": items, "total": total })))
 }
 
 async fn sos_detail(
@@ -970,6 +1013,8 @@ async fn list_logistics_returns(
     user.require(Permission::ReturnsRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
+    // Nest `take = Number(limit || 20)` không clamp — tựa `list_sos`:
+    // dùng field limit trực tiếp, offset tính tay.
     let page_query = query.page_query();
     let status = query.status.trim();
 
@@ -979,8 +1024,8 @@ async fn list_logistics_returns(
          ORDER BY r.created_at DESC LIMIT $2 OFFSET $3"
     ))
     .bind(status)
-    .bind(page_query.limit())
-    .bind(page_query.offset())
+    .bind(page_query.limit)
+    .bind((page_query.page - 1) * page_query.limit)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -992,7 +1037,11 @@ async fn list_logistics_returns(
     .await?;
 
     let items: Vec<Value> = rows.iter().map(logistics_return_json).collect();
-    Ok(page(items, total, &page_query))
+    // `meta()` dùng field limit không clamp — tựa `list_sos`.
+    Ok(Json(json!({
+        "data": items,
+        "meta": meta(page_query.page, page_query.limit, total),
+    })))
 }
 
 async fn logistics_return_row(

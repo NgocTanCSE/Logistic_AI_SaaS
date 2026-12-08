@@ -68,6 +68,14 @@ const GET_PATHS = [
   '/locations/racks?limit=200',
   // 2000 bin vượt mọi trần: nếu Rust cắt là lệch ngay (đã gặp 200 và 500).
   '/locations/bins?limit=200',
+  // Nest `take = limit` không clamp ở returns/sos; expenses/feedbacks/client-returns
+  // hoàn toàn không take. Gọi limit lớn để bắt clamp/LIMIT cố định.
+  '/logistics/returns?limit=5000',
+  '/logistics/sos?limit=5000',
+  '/logistics/finance/sos?limit=5000',
+  '/logistics/finance/expenses?limit=5000',
+  '/logistics/ai/feedbacks?limit=5000',
+  '/client/returns?limit=5000',
   '/branches?limit=200',
   '/clients?limit=200',
   '/inventory?limit=20',

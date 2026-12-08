@@ -959,9 +959,11 @@ async fn list_ai_feedbacks(
     };
 
     let rows: Vec<FeedbackRow> = sqlx::query_as(&format!(
+        // Nest `getAiFeedbacks` là `aiFeedback.findMany` **không take** —
+        // bỏ LIMIT 200 cố định.
         "SELECT {FEEDBACK_SELECT} FROM ai_feedbacks \
          WHERE ($1 = '' OR model_id = $1) AND ($2::boolean IS NULL OR is_used_for_train = $2) \
-         ORDER BY created_at DESC LIMIT 200"
+         ORDER BY created_at DESC"
     ))
     .bind(query.model_id.trim())
     .bind(used)
