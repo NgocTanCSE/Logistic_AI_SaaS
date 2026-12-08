@@ -12,10 +12,6 @@ export class GpsController {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  private validateSchemaName(schemaName: string): boolean {
-    return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schemaName);
-  }
-
   private validateCoordinate(value: any, fieldName: string): number {
     const num = Number(value);
     if (isNaN(num)) {
@@ -86,19 +82,15 @@ export class GpsController {
 
     const latestLog = body.logs[body.logs.length - 1];
     if (latestLog) {
-      const schemaName = req.schemaName || 'tenant';
-      
-      if (!this.validateSchemaName(schemaName)) {
-        throw new BadRequestException("Invalid schema name");
-      }
-
+      // Single schema `public` + RLS: schema tên tenant chỉ là di sản, dữ liệu
+      // luôn nằm ở `public`. Raw SQL dùng `public.` tường minh.
       const lng = this.validateCoordinate(latestLog.lng, "lng");
       const lat = this.validateCoordinate(latestLog.lat, "lat");
 
       // Run on the request transaction so that the tenant context
       // (`app.tenant_id`) is active for the row-level-security policy.
       await this.prisma.tenantExec(
-        `UPDATE "${schemaName}"."drivers"
+        `UPDATE public."drivers"
         SET last_known_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
             location_updated_at = NOW()
         WHERE id = $3`,
@@ -107,7 +99,7 @@ export class GpsController {
 
       const geofenceAlerts: any[] = await this.prisma.tenantQuery(
         `SELECT name, zone_type 
-        FROM "${schemaName}"."geofences"
+        FROM public."geofences"
         WHERE is_active = true 
           AND ST_Contains(polygon, ST_SetSRID(ST_MakePoint($1, $2), 4326))`,
         lng, lat

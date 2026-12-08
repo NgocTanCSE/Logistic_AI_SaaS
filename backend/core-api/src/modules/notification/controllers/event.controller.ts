@@ -105,8 +105,18 @@ export class EventController {
 
   private async getClientUserEmail(clientId: string, schemaName?: string): Promise<string | null> {
     try {
-      return await this.eventPrisma.runWithSchema(schemaName || 'public', async (client) => {
-        const found = await client.client.findUnique({
+      // Single schema `public` + RLS: `runWithSchema` chỉ set GUC khi schema riêng,
+      // còn nhánh 'public' chạy thẳng → `app.tenant_id` rỗng → policy
+      // `tenant_id = current_setting('app.tenant_id')` không match → trả 0 dòng →
+      // email return-rejected mất. Lấy tenant_id của client rồi set GUC **trong
+      // cùng transaction** trước khi query (subquery chạy trước set_config nên
+      // không bị RLS chặn; client không tồn tại → GUC null → found null).
+      return await this.eventPrisma.$transaction(async (tx) => {
+        await tx.$queryRawUnsafe(
+          `SELECT set_config('app.tenant_id', (SELECT tenant_id::text FROM clients WHERE id = $1 LIMIT 1), true)`,
+          [clientId],
+        );
+        const found = await tx.client.findUnique({
           where: { id: clientId },
           include: { users: { take: 1 } }
         });

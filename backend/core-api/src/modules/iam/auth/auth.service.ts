@@ -550,25 +550,29 @@ export class AuthService {
       return { ok: true, message: 'If this email exists, a reset link has been sent.' };
     }
 
-    return this.prisma.runWithSchema(tenant.dbSchemaName, async () => {
-      const prismaWithTenant = this.prisma.getTenantDb();
-      const user = await prismaWithTenant.tenantUser.findFirst({ where: { email } });
-      if (user) {
-        const resetToken = crypto.randomBytes(32).toString('hex');
-        const resetTokenExpiry = new Date(Date.now() + RESET_TOKEN_EXPIRY_MINUTES * 60 * 1000);
-        await prismaWithTenant.tenantUser.update({
-          where: { id: user.id },
-          data: { resetToken, resetTokenExpiry },
-        });
-        await this.sendNotification({
-          channel: 'EMAIL',
-          to: email,
-          subject: 'Password Reset - SmartLogi',
-          body: `Your password reset token is: ${resetToken}. It expires in ${RESET_TOKEN_EXPIRY_MINUTES} minutes.`,
-        });
-      }
-      return { ok: true, message: 'If this email exists, a reset link has been sent.' };
-    }, tenant.id);
+    return this.prisma.runWithSchema(
+      tenant.dbSchemaName,
+      async () => {
+        const prismaWithTenant = this.prisma.getTenantDb();
+        const user = await prismaWithTenant.tenantUser.findFirst({ where: { email } });
+        if (user) {
+          const resetToken = crypto.randomBytes(32).toString('hex');
+          const resetTokenExpiry = new Date(Date.now() + RESET_TOKEN_EXPIRY_MINUTES * 60 * 1000);
+          await prismaWithTenant.tenantUser.update({
+            where: { id: user.id },
+            data: { resetToken, resetTokenExpiry },
+          });
+          await this.sendNotification({
+            channel: 'EMAIL',
+            to: email,
+            subject: 'Password Reset - SmartLogi',
+            body: `Your password reset token is: ${resetToken}. It expires in ${RESET_TOKEN_EXPIRY_MINUTES} minutes.`,
+          });
+        }
+        return { ok: true, message: 'If this email exists, a reset link has been sent.' };
+      },
+      tenant.id,
+    );
   }
 
   async resetPasswordTenantUser(tenantSlug: string, email: string, token: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
@@ -591,19 +595,23 @@ export class AuthService {
       return { ok: true, message: 'Password has been reset successfully.' };
     }
 
-    return this.prisma.runWithSchema(tenant.dbSchemaName, async () => {
-      const prismaWithTenant = this.prisma.getTenantDb();
-      const user = await prismaWithTenant.tenantUser.findFirst({ where: { email } });
-      if (!user || user.resetToken !== token || (user.resetTokenExpiry && user.resetTokenExpiry < new Date())) {
-        throw new BadRequestException('Invalid or expired reset token.');
-      }
-      const passwordHash = await bcrypt.hash(newPassword, 10);
-      await prismaWithTenant.tenantUser.update({
-        where: { id: user.id },
-        data: { passwordHash, resetToken: null, resetTokenExpiry: null },
-      });
-      return { ok: true, message: 'Password has been reset successfully.' };
-    }, tenant.id);
+    return this.prisma.runWithSchema(
+      tenant.dbSchemaName,
+      async () => {
+        const prismaWithTenant = this.prisma.getTenantDb();
+        const user = await prismaWithTenant.tenantUser.findFirst({ where: { email } });
+        if (!user || user.resetToken !== token || (user.resetTokenExpiry && user.resetTokenExpiry < new Date())) {
+          throw new BadRequestException('Invalid or expired reset token.');
+        }
+        const passwordHash = await bcrypt.hash(newPassword, 10);
+        await prismaWithTenant.tenantUser.update({
+          where: { id: user.id },
+          data: { passwordHash, resetToken: null, resetTokenExpiry: null },
+        });
+        return { ok: true, message: 'Password has been reset successfully.' };
+      },
+      tenant.id,
+    );
   }
 
   async changePasswordSuperAdmin(email: string, oldPassword: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
@@ -717,23 +725,27 @@ export class AuthService {
     }
 
     if (schemaName) {
-      return this.prisma.runWithSchema(schemaName, async () => {
-        const prismaWithTenant = this.prisma.getTenantDb();
-        const user = await prismaWithTenant.tenantUser.findUnique({ where: { id: userId } });
-        if (!user) throw new UnauthorizedException('User not found.');
-        const roles = await prismaWithTenant.userRole.findMany({
-          where: { userId: user.id },
-          include: { role: true },
-        });
-        return {
-          id: user.id,
-          email: user.email,
-          fullName: user.fullName,
-          phone: user.phone,
-          status: user.status,
-          role: roles.map(r => r.role.name).join(','),
-        };
-      }, tenantId);
+      return this.prisma.runWithSchema(
+        schemaName,
+        async () => {
+          const prismaWithTenant = this.prisma.getTenantDb();
+          const user = await prismaWithTenant.tenantUser.findUnique({ where: { id: userId } });
+          if (!user) throw new UnauthorizedException('User not found.');
+          const roles = await prismaWithTenant.userRole.findMany({
+            where: { userId: user.id },
+            include: { role: true },
+          });
+          return {
+            id: user.id,
+            email: user.email,
+            fullName: user.fullName,
+            phone: user.phone,
+            status: user.status,
+            role: roles.map(r => r.role.name).join(','),
+          };
+        },
+        tenantId,
+      );
     }
     return { id: userId, email: '', fullName: '', phone: '', status: 'ACTIVE', role: 'TENANT_USER' };
   }
