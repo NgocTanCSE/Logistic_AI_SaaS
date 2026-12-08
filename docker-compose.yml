@@ -135,6 +135,7 @@ services:
   # đẩy 100% `/api/v1` sang Rust. Service này chỉ giữ cho rollback tạm thời
   # (RUST_CANARY_PERCENT=0) trong thời gian soak, sẽ xoá khi chuyển đổi xong.
   core-api:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: backend/core-api/Dockerfile
@@ -279,6 +280,7 @@ services:
 
   # --- API Gateway ---
   api-gateway:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: api/api-gateway/Dockerfile
@@ -331,6 +333,7 @@ services:
   # `docker compose` chạy core-api thật nên 4 portal mặc định DATA_SOURCE=api.
   # Deploy tĩnh (Vercel Hobby) đặt NEXT_PUBLIC_DATA_SOURCE=mock lúc build.
   tenant-portal:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: frontend/reporting/tenant-portal/Dockerfile
@@ -351,6 +354,7 @@ services:
       - smartlogi-net
 
   admin-portal:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: frontend/feature-test/admin-portal/Dockerfile
@@ -370,6 +374,7 @@ services:
       - smartlogi-net
 
   customer-portal:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: frontend/reporting/customer-portal/Dockerfile
@@ -389,6 +394,7 @@ services:
       - smartlogi-net
 
   pack-station-web:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: frontend/reporting/pack-station-web/Dockerfile
@@ -412,6 +418,7 @@ services:
   # Mỗi container tự phục vụ tĩnh + proxy `/api/` sang rust-api, nên đường chạy
   # không cần Node/Next/api-gateway. Portal Next ở trên giữ để rollback.
   tenant-web:
+    image: slgtest-web-tenant:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
@@ -428,6 +435,7 @@ services:
       - smartlogi-net
 
   customer-web:
+    image: slgtest-web-customer:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
@@ -444,6 +452,7 @@ services:
       - smartlogi-net
 
   pack-web:
+    image: slgtest-web-pack:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
@@ -460,6 +469,7 @@ services:
       - smartlogi-net
 
   admin-web:
+    image: slgtest-web-admin:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
@@ -477,6 +487,7 @@ services:
 
   # Ứng dụng tài xế (PWA) — bản Expo/React Native cũ đã xoá.
   driver-app:
+    image: slgtest-web-driver:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
@@ -493,6 +504,7 @@ services:
       - smartlogi-net
 
   portals-proxy:
+    profiles: ["legacy"]
     build:
       context: ./infra/nginx
       dockerfile: Dockerfile

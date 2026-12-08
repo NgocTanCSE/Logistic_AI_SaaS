@@ -39,14 +39,15 @@ packages/ui-components                  bảng, form, modal, toast, trạng thá
 packages/wms-engine                     FIFO / LIFO / FEFO, putaway, wave
 ```
 
-- Backend production là **`backend/rust-api`** (một workspace, nhiều crate). Gateway mặc định
-  đẩy **100% `/api/v1` sang Rust** (`RUST_PREFIXES=/api/v1`, `RUST_CANARY_PERCENT=100` trong
-  `docker-compose.yml`). Không tạo lại `services/*` hay `apps/*`.
-- `backend/core-api` (Nest) chỉ còn vai trò **legacy/rollback**: baseline parity và đường lùi
-  tạm thời khi `RUST_CANARY_PERCENT=0`. Mọi tính năng mới viết bằng Rust, không thêm vào Nest.
-- Hợp đồng API chuẩn là `/api/v1/*`, hiện do **rust-api** phục vụ (gateway 3000 chỉ còn là
-  cửa ngõ chuyển tiếp). Mọi mock phải phản chiếu đúng hợp đồng này; đổi backend không được
-  buộc sửa UI.
+- Backend production là **`backend/rust-api`** (một workspace, nhiều crate), phục vụ trực tiếp
+  `/api/v1/*` qua chính nó — không qua gateway Node. 4 portal Rust (`frontend/rust-web`) tự
+  proxy `/api/` sang `rust-api`. Không tạo lại `services/*` hay `apps/*`.
+- `api-gateway` (Nest) và 4 portal Next nằm trong compose profile **`legacy`**, không dựng
+  theo mặc định. `backend/core-api` (Nest) chỉ còn vai trò **legacy/rollback**: baseline parity
+  và đường lùi tạm thời. Mọi tính năng mới viết bằng Rust, không thêm vào Nest.
+- Hợp đồng API chuẩn là `/api/v1/*`, hiện do **rust-api** phục vụ trực tiếp trên cổng 8082
+  (và qua nginx của từng portal). Mọi mock phải phản chiếu đúng hợp đồng này; đổi backend
+  không được buộc sửa UI.
 
 ## 3. Frontend-first, mock là mặc định
 

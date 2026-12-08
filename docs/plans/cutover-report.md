@@ -327,3 +327,22 @@ Ba nguyên nhân xếp chồng, không phải một:
 Log soak hiện có: **2026-12-07T18:01Z → 2026-12-08T15:22Z** (~21 h, 250 event,
 0 lỗi). Còn thiếu ~6 ngày; mốc đủ 7 ngày là **2026-12-14T18:01Z**. Chỉ sau mốc
 đó mới xoá `backend/core-api`.
+
+### 12.1. Bỏ hẳn gateway khỏi đường chạy (09/12/2026)
+
+Yêu cầu "chuyển đổi tất cả, không cầu nối/cộng sinh" được thực hiện bằng cấu hình,
+không phải bằng tuyên bố:
+
+- `core-api`, `api-gateway`, 4 portal Next và `portals-proxy` được đưa vào compose
+  profile **`legacy`**; `docker compose up` mặc định **không dựng** chúng.
+- Stack mặc định còn: `postgres`, `redis`, `kafka`, `s3`, `rust-api`, `tenant-web`,
+  `admin-web`, `customer-web`, `pack-web`, `driver-app`.
+- Container `slgtest-core-api-1` và `slgtest-api-gateway-1` đã dừng/xoá khỏi môi trường
+  staging. Không còn process Nest nào phục vụ request.
+- 5 portal wasm proxy `/api/` trực tiếp sang `rust-api:8080`; đăng nhập thật qua cả 4
+  portal (tenant/customer/pack/driver) đều 200 sau khi bỏ gateway.
+- `docker-compose.yml` gắn `image: slgtest-web-<portal>:latest` cho 5 portal để
+  `up -d --no-build` không đòi toolchain Rust.
+
+Rollback (nếu soak phát hiện lỗi): `docker compose --profile legacy up -d` — vẫn giữ
+được nhưng **không còn là đường chạy mặc định**.
