@@ -197,6 +197,18 @@ pub fn camelize(value: Value) -> Value {
     }
 }
 
+/// Dựng danh sách literal SQL an toàn từ một mảng hằng: `'A','B'`.
+///
+/// Chỉ dùng cho hằng trong code (không bao giờ từ input); vẫn trích dấu nháy lại
+/// để không vỡ SQL nếu một giá trị chứa `'`.
+pub fn sql_list(values: &[&str]) -> String {
+    values
+        .iter()
+        .map(|value| format!("'{}'", value.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// `product_id` → `productId`. Dùng khi cần tra khoá camelCase trong JSON do
 /// `camelize` sinh ra nhưng lại đang có tên cột snake_case của DB.
 pub fn camel_key(key: &str) -> String {

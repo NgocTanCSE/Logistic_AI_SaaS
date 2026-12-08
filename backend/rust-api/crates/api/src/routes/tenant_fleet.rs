@@ -452,6 +452,24 @@ type DriverRow = (
 /// (`id, name, phone, licenseNumber, status, vehicleAssigned, currentLocation`).
 /// Rust trước đây thêm `fullName`/`licenseClass`/`licenseExpiry` — keys thừa làm
 /// parity lệch và portal Next không đọc.
+/// Đọc `last_known_location` (cột `geometry`) thành GeoJSON như Nest.
+///
+/// Prisma không select được cột PostGIS nên Nest đọc riêng bằng `ST_AsGeoJSON`;
+/// thiếu bước này thì mọi tài xế trả `currentLocation: null` dù GPS đã ghi, và
+/// bản đồ điều phối trống.
+async fn load_location(
+    tx: &mut Transaction<'static, Postgres>,
+    driver_id: &str,
+) -> Result<Option<Value>, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT ST_AsGeoJSON(last_known_location)::json FROM drivers \
+         WHERE id = $1 AND last_known_location IS NOT NULL LIMIT 1",
+    )
+    .bind(driver_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
 fn driver_view(row: &DriverRow, vehicle: Option<String>, location: Option<Value>) -> Value {
     let phone = row
         .2
@@ -509,7 +527,11 @@ async fn list_drivers(
         .bind(&row.0)
         .fetch_optional(&mut **tx)
         .await?;
-        items.push(driver_view(row, vehicle, None));
+        // `last_known_location` là `geometry` mà Prisma không select được, nên
+        // Nest đọc riêng bằng `ST_AsGeoJSON`. Trước đây Rust luôn trả `null` ⇒
+        // bản đồ điều phối không thấy tài xế dù GPS đã ghi.
+        let location = load_location(tx, &row.0).await?;
+        items.push(driver_view(row, vehicle, location));
     }
 
     Ok(Json(Value::Array(items)))
@@ -535,7 +557,8 @@ async fn driver_detail(
     .await?;
     let row = row.ok_or(ApiError::NotFound)?;
 
-    let mut value = driver_view(&row, None, None);
+    let location = load_location(tx, &row.0).await?;
+    let mut value = driver_view(&row, None, location);
     let trips: Vec<(String, String, Option<DbTime>)> = sqlx::query_as(
         "SELECT id, trip_code, departure_time FROM trips WHERE driver_id = $1 \
          ORDER BY created_at DESC LIMIT 10",

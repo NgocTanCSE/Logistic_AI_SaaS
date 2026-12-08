@@ -237,6 +237,31 @@ pub async fn find_tenant_for(
             }
         };
 
+    // Tra tenant **phải** bật `bypass_rls`: đây là truy vấn trên danh sách schema
+    // mà ta chưa biết tenant nào, nên không thể đặt `app.tenant_id` trước. Role
+    // ứng dụng (`smartlogi_app`) là NOBYPASSRLS còn bảng nghiệp vụ `FORCE ROW
+    // LEVEL SECURITY`, nên nếu để trống GUC thì `tenant_id = NULL` và **mọi**
+    // schema trả 0 dòng — GPS và webhook lặng lẽ bỏ toàn bộ dữ liệu.
+    //
+    // Bản Go cũ tra tenant trong `withPlatform` (bypass) đúng như vậy. Cờ đặt
+    // transaction-local nên không rò sang request khác qua pool.
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            tracing::error!(error = %error, "service: không mở được transaction tra tenant");
+            return None;
+        }
+    };
+    if let Err(error) = sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
+        .execute(&mut *tx)
+        .await
+    {
+        tracing::error!(error = %error, "service: không bật được bypass_rls");
+        let _ = tx.rollback().await;
+        return None;
+    }
+
+    let mut found = None;
     for (schema,) in schemas {
         let Ok(schema) = infra::safe_schema_name(&schema) else {
             tracing::warn!(raw = %schema, "gps: bỏ qua schema không hợp lệ");
@@ -245,22 +270,30 @@ pub async fn find_tenant_for(
 
         let query =
             format!("SELECT tenant_id::text FROM \"{schema}\".{table} WHERE {column} = $1 LIMIT 1");
-        match sqlx::query(&query).bind(value).fetch_optional(pool).await {
+        match sqlx::query(&query)
+            .bind(value)
+            .fetch_optional(&mut *tx)
+            .await
+        {
             Ok(Some(row)) => {
                 let tenant_id: String = row
                     .try_get::<String, _>("tenant_id")
                     .unwrap_or_else(|_| String::new());
-                return Some(TenantTarget { tenant_id, schema });
+                found = Some(TenantTarget { tenant_id, schema });
+                break;
             }
             Ok(None) => continue,
             Err(error) => {
-                tracing::debug!(%schema, error = %error, "gps: bỏ qua schema không đọc được");
+                // Schema chưa có bảng này (tenant mới provision một phần) là bình
+                // thường; nhưng lỗi quyền/quá tải cần thấy được, không chỉ debug.
+                tracing::warn!(%schema, error = %error, "gps: bỏ qua schema không đọc được");
                 continue;
             }
         }
     }
 
-    None
+    let _ = tx.rollback().await;
+    found
 }
 
 /// Mở transaction đã ghim `search_path` + `app.tenant_id` cho một tenant.
@@ -313,10 +346,20 @@ async fn touch_driver_location(
     driver_id: &str,
     point: &GpsPoint,
 ) -> Result<(), sqlx::Error> {
+    // Chỉ cập nhật khi mốc thời gian **mới hơn** mốc đang lưu.
+    //
+    // App tài xế flush bộ đệm offline: điểm cũ có thể tới sau điểm mới. Không có
+    // điều kiện này thì `last_known_location` và `location_updated_at` nhảy về vị
+    // trí cũ, bản đồ điều phối hiển thị sai và bộ lọc "gần nhất" tính sai.
     sqlx::query(
+        // `last_known_location` là cột **geometry** (không phải geography), đúng
+        // như gps.controller.ts của Nest dùng `ST_MakePoint` trần. Cast
+        // `::geography` làm Postgres báo "column is of type geometry but
+        // expression is of type geography" ⇒ mọi điểm GPS mất, `skipped` tăng.
         "UPDATE drivers SET last_known_location = \
-           ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, \
-           location_updated_at = $4, updated_at = now() WHERE id = $1",
+           ST_SetSRID(ST_MakePoint($2, $3), 4326), \
+           location_updated_at = $4, updated_at = now() \
+         WHERE id = $1 AND (location_updated_at IS NULL OR location_updated_at < $4)",
     )
     .bind(driver_id)
     .bind(point.lng)
@@ -341,7 +384,35 @@ pub async fn run_udp_listener(state: AppState, port: u16) {
     };
     tracing::info!(%port, "gps udp listener ready");
 
+    // Kênh có trần + worker cố định thay vì `tokio::spawn` mỗi gói.
+    //
+    // UDP **không xác thực** (ai cũng gửi tới :8091, còn spoof được nguồn), và
+    // mỗi gói lại quét toàn bộ schema tenant + mở transaction DB. Spawn vô hạn
+    // thì flood 50k gói/giây sinh 50k task tranh pool `max_connections = 10`,
+    // RAM tăng không giới hạn và API HTTP của mọi tenant bị treo. Bản Go dùng
+    // worker pool `NumCPU` + channel 4096 (back-pressure); ở đây làm tương tự và
+    // **bỏ gói khi hàng đợi đầy** — GPS chấp nhận mất mẫu hơn là sập hệ thống.
+    const QUEUE_DEPTH: usize = 4096;
+    const WORKERS: usize = 4;
+    let (sender, receiver) = tokio::sync::mpsc::channel::<GpsPoint>(QUEUE_DEPTH);
+    let receiver = std::sync::Arc::new(tokio::sync::Mutex::new(receiver));
+    for _ in 0..WORKERS {
+        let state = state.clone();
+        let receiver = std::sync::Arc::clone(&receiver);
+        tokio::spawn(async move {
+            loop {
+                let point = {
+                    let mut guard = receiver.lock().await;
+                    guard.recv().await
+                };
+                let Some(point) = point else { break };
+                ingest_single(state.clone(), point).await;
+            }
+        });
+    }
+
     let mut buffer = vec![0_u8; 4096];
+    let mut dropped: u64 = 0;
     loop {
         let (size, _peer) = match socket.recv_from(&mut buffer).await {
             Ok(received) => received,
@@ -360,7 +431,13 @@ pub async fn run_udp_listener(state: AppState, port: u16) {
         }
 
         // Gói UDP không mang JWT: chỉ ghi sau khi tra được tenant của driver.
-        tokio::spawn(ingest_single(state.clone(), point));
+        if sender.try_send(point).is_err() {
+            dropped += 1;
+            // Log thưa (mỗi 1000 gói bỏ) để không tự tạo lũ log.
+            if dropped % 1000 == 1 {
+                tracing::warn!(dropped, "gps udp: hàng đợi đầy, bỏ gói");
+            }
+        }
     }
 }
 

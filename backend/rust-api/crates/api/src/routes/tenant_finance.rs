@@ -16,7 +16,7 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{camelize, guard, iso, opt_iso, page, tx_of, PageQuery},
+    routes::support::{camelize, guard, iso, opt_iso, page, sql_list, tx_of, PageQuery},
     state::AppState,
     storage,
 };
@@ -1688,6 +1688,14 @@ async fn upload_pod(
 
     // 3. Upload S3 ngoài transaction: transaction giữ connection DB, không được
     //    chờ HTTP ra ngoài (Nest cũng bỏ transaction tenant cho route này).
+    //
+    //    `drop(guard)` chỉ nhả MutexGuard, **không** nhả Transaction — connection
+    //    vẫn bị ghim suốt 30 s chờ S3. `rollback` rồi `take()` mới thật sự trả
+    //    connection về pool: 10 tài xế upload đồng thời từng chiếm hết pool của
+    //    mọi tenant. Không còn gì để commit ở bước đọc này nên rollback là đúng.
+    if let Some(tx) = guard.take() {
+        let _ = tx.rollback().await;
+    }
     drop(guard);
     let folder = if kind == "SIGNATURE" {
         "signatures"
@@ -1701,24 +1709,46 @@ async fn upload_pod(
     let mut guard = ctx(&tenant_tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    if kind == "SIGNATURE" {
-        sqlx::query(
-            "UPDATE deliveries SET pod_signature_url = $2, status = 'DELIVERED', updated_at = now() \
+    // Chỉ đánh dấu DELIVERED khi delivery còn ở trạng thái trước khi giao.
+    //
+    // Nest đặt `status = 'DELIVERED'` vô điều kiện: upload ảnh cho một delivery
+    // đã CANCELLED/FAILED (hoặc retry muộn của app) sẽ **lật** nó về DELIVERED
+    // ⇒ sai sổ, sai đối soát COD. Ảnh vẫn được lưu làm bằng chứng, nhưng trạng
+    // thái chỉ đổi từ PENDING/ARRIVED/IN_TRANSIT/OUT_FOR_DELIVERY.
+    const PRE_DELIVERY_STATUSES: &[&str] = &[
+        "PENDING",
+        "ARRIVED",
+        "IN_TRANSIT",
+        "OUT_FOR_DELIVERY",
+        "ASSIGNED",
+    ];
+    let affected = if kind == "SIGNATURE" {
+        sqlx::query(&format!(
+            "UPDATE deliveries SET pod_signature_url = $2, \
+               status = CASE WHEN status IN ({}) THEN 'DELIVERED' ELSE status END, \
+               updated_at = now() \
              WHERE id = $1",
-        )
+            sql_list(PRE_DELIVERY_STATUSES)
+        ))
         .bind(&delivery_id)
         .bind(&uploaded.url)
         .execute(&mut **tx)
-        .await?;
+        .await?
     } else {
-        sqlx::query(
-            "UPDATE deliveries SET pod_image_url = $2, status = 'DELIVERED', updated_at = now() \
+        sqlx::query(&format!(
+            "UPDATE deliveries SET pod_image_url = $2, \
+               status = CASE WHEN status IN ({}) THEN 'DELIVERED' ELSE status END, \
+               updated_at = now() \
              WHERE id = $1",
-        )
+            sql_list(PRE_DELIVERY_STATUSES)
+        ))
         .bind(&delivery_id)
         .bind(&uploaded.url)
         .execute(&mut **tx)
-        .await?;
+        .await?
+    };
+    if affected.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
     }
 
     if let Some(cod) = cod_collected {

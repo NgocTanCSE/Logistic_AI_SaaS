@@ -204,6 +204,50 @@ async fn handle_event(
     };
 
     match topic {
+        // Stripe `payment_intent.succeeded`: khách đã bị trừ tiền, nên hoá đơn
+        // **phải** chuyển PAID. Trước đây topic này rơi vào nhánh `other` (chốt
+        // SENT mà không làm gì) ⇒ tiền đã thu nhưng `invoices.status` mãi
+        // PENDING, `paid_at` NULL. Nest cập nhật ngay trong controller.
+        "stripe.payment_intent.succeeded" => {
+            let invoice_id = payload
+                .get("data")
+                .and_then(|data| data.get("object"))
+                .and_then(|object| object.get("metadata"))
+                .and_then(|metadata| metadata.get("invoiceId"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let Some(invoice_id) = invoice_id else {
+                // Không gắn hoá đơn (PaymentIntent tạo ngoài luồng): không có gì
+                // để cập nhật, nhưng ghi log để đối soát biết.
+                tracing::warn!("outbox: stripe payment_intent.succeeded không có invoiceId");
+                return Ok(());
+            };
+            // `invoices` nằm trong schema tenant nên phải ghim search_path +
+            // app.tenant_id; event Stripe ghi `tenant_id = NULL`, nên tra ngược
+            // qua chính hoá đơn trên toàn schema (bypass, như tra tenant).
+            let schema = match find_schema_of_invoice(state, &invoice_id).await {
+                Ok(schema) => schema,
+                Err(message) => return Err(message),
+            };
+            let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
+            sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            let result = sqlx::query(&format!(
+                "UPDATE \"{schema}\".invoices SET status = 'PAID', paid_at = now(), \
+                 updated_at = now() WHERE id = $1 AND status <> 'PAID'"
+            ))
+            .bind(&invoice_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            tx.commit().await.map_err(|error| error.to_string())?;
+            if result.rows_affected() == 0 {
+                tracing::warn!(%invoice_id, "outbox: hoá đơn chưa đổi (không tồn tại hoặc đã PAID)");
+            }
+            Ok(())
+        }
         "order.created" => {
             let email = text("recipientEmail");
             if email.is_empty() {
@@ -332,6 +376,47 @@ async fn handle_event(
             Ok(())
         }
     }
+}
+
+/// Tìm schema tenant chứa một hoá đơn, để event Stripe (tenant_id NULL) cập
+/// nhật đúng chỗ. Duyệt schema như `gps::find_tenant_for` và bật bypass RLS vì
+/// chưa biết tenant trước khi đọc.
+async fn find_schema_of_invoice(state: &AppState, invoice_id: &str) -> Result<String, String> {
+    let schemas: Vec<(String,)> =
+        sqlx::query_as(r#"SELECT "db_schema_name" FROM "Tenant" WHERE "deleted_at" IS NULL"#)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|error| error.to_string())?;
+
+    let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
+    sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let mut found = None;
+    for (raw,) in schemas {
+        let Ok(schema) = infra::safe_schema_name(&raw) else {
+            continue;
+        };
+        let query = format!("SELECT 1 FROM \"{schema}\".invoices WHERE id = $1 LIMIT 1");
+        match sqlx::query_scalar::<_, i32>(&query)
+            .bind(invoice_id)
+            .fetch_optional(&mut *tx)
+            .await
+        {
+            Ok(Some(_)) => {
+                found = Some(schema);
+                break;
+            }
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%schema, error = %error, "outbox: bỏ qua schema khi tra hoá đơn");
+            }
+        }
+    }
+    let _ = tx.rollback().await;
+    found.ok_or_else(|| format!("không tìm thấy hoá đơn {invoice_id}"))
 }
 
 /// Tra email người dùng đầu tiên của client, trong đúng schema tenant.

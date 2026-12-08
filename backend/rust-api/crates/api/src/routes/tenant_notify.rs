@@ -255,19 +255,23 @@ type WebhookRow = (
     String,
     Option<String>,
     String,
-    Vec<String>,
+    // `client_webhooks.events` là `text` chứa JSON mảng (schema.prisma khai
+    // `events String`), **không** phải `text[]`. Decode thành `Vec<String>` làm
+    // mọi lần đọc danh sách webhook trả 500 ngay khi có dòng đầu tiên.
+    String,
     bool,
     DbTime,
     DbTime,
 );
 
 fn webhook_json(row: &WebhookRow) -> Value {
+    let events: Value = serde_json::from_str(&row.4).unwrap_or_else(|_| Value::Array(Vec::new()));
     json!({
         "id": row.0,
         "clientId": row.1,
         "clientName": row.2,
         "url": row.3,
-        "events": row.4,
+        "events": events,
         "isActive": row.5,
         "createdAt": iso(row.6),
         "updatedAt": iso(row.7),

@@ -1011,6 +1011,16 @@ async fn solve_routing_endpoint(
             "locations là bắt buộc và không được rỗng.".to_string(),
         ));
     }
+    // Chặn trước khi cấp phát ma trận n²: 60k điểm (một body ~2MB) sinh ma trận
+    // 60k² × 8 byte ≈ 28 GB ⇒ OOM cả tiến trình, chỉ cần 1 JWT hợp lệ. VRP trên
+    // hơn vài trăm điểm cũng không còn ý nghĩa thực tế cho một chuyến.
+    const MAX_ROUTING_POINTS: usize = 500;
+    if body.locations.len() > MAX_ROUTING_POINTS {
+        return Err(ApiError::BadRequest(format!(
+            "Tối đa {MAX_ROUTING_POINTS} điểm mỗi lần tối ưu, nhận {}.",
+            body.locations.len()
+        )));
+    }
 
     Ok(Json(solve_routing(
         &body.locations,
@@ -1042,11 +1052,36 @@ fn model_json(row: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
-async fn require_tenant_schema(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
-    let tenant = authorize(state, headers)?;
-    tenant_schema(state, &tenant).await.ok_or_else(|| {
+/// Transaction đã ghim `search_path` + `app.tenant_id` cho nhóm route AI.
+///
+/// Nhóm `/ai/v1/*` nằm ở `edge_public_router` nên **không** đi qua middleware
+/// `tenant_scope`: nếu handler query thẳng `state.db` thì không có `app.tenant_id`,
+/// và vì `ai_models`/`ai_feedbacks` bật `FORCE ROW LEVEL SECURITY`, mọi truy vấn
+/// trả 0 dòng (list im lặng `[]`) hoặc `INSERT` lỗi 500 "new row violates
+/// row-level security policy". Mở transaction riêng đúng như nhánh tenant.
+async fn tenant_tx(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(String, sqlx::Transaction<'static, sqlx::Postgres>), ApiError> {
+    let tenant_id = authorize(state, headers)?;
+    let schema = tenant_schema(state, &tenant_id).await.ok_or_else(|| {
         ApiError::Unavailable("tenant của phiên không có schema dữ liệu.".to_string())
-    })
+    })?;
+
+    let mut tx = state.db.begin().await.map_err(ApiError::Database)?;
+    sqlx::query(&format!("SET LOCAL search_path TO \"{schema}\", public"))
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::Database)?;
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::Database)?;
+
+    // Trả cả schema để câu SQL vẫn qualify tên bảng (an toàn hơn phụ thuộc
+    // search_path khi có bảng cùng tên ở `public`).
+    Ok((schema, tx))
 }
 
 async fn list_models(
@@ -1054,7 +1089,7 @@ async fn list_models(
     headers: HeaderMap,
     Query(query): Query<ModelQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let schema = require_tenant_schema(&state, &headers).await?;
+    let (schema, mut tx) = tenant_tx(&state, &headers).await?;
 
     let kind = query.model_type.trim().to_string();
     let sql = format!(
@@ -1065,9 +1100,10 @@ async fn list_models(
 
     let rows = sqlx::query(&sql)
         .bind(&kind)
-        .fetch_all(&state.db)
+        .fetch_all(&mut *tx)
         .await
         .map_err(ApiError::Database)?;
+    let _ = tx.rollback().await;
 
     Ok(Json(Value::Array(rows.iter().map(model_json).collect())))
 }
@@ -1083,7 +1119,7 @@ async fn delete_model(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let schema = require_tenant_schema(&state, &headers).await?;
+    let (schema, mut tx) = tenant_tx(&state, &headers).await?;
 
     let sql = format!(
         "UPDATE \"{schema}\".ai_models SET deleted_at = now(), updated_at = now() \
@@ -1091,13 +1127,15 @@ async fn delete_model(
     );
     let result = sqlx::query(&sql)
         .bind(&id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(ApiError::Database)?;
 
     if result.rows_affected() == 0 {
+        let _ = tx.rollback().await;
         return Err(ApiError::NotFound);
     }
+    tx.commit().await.map_err(ApiError::Database)?;
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 
@@ -1106,10 +1144,8 @@ async fn activate_model(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let schema = require_tenant_schema(&state, &headers).await?;
-
     // Chỉ một mô hình hiện hành mỗi loại — hạ cờ cũ trong cùng transaction.
-    let mut tx = state.db.begin().await.map_err(ApiError::Database)?;
+    let (schema, mut tx) = tenant_tx(&state, &headers).await?;
 
     let kind: Option<String> = sqlx::query_scalar(&format!(
         "SELECT \"type\" FROM \"{schema}\".ai_models WHERE id = $1 AND deleted_at IS NULL LIMIT 1"
@@ -1152,7 +1188,7 @@ async fn update_model(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let schema = require_tenant_schema(&state, &headers).await?;
+    let (schema, mut tx) = tenant_tx(&state, &headers).await?;
 
     let accuracy = body.get("accuracy").and_then(Value::as_f64);
     if let Some(accuracy) = accuracy {
@@ -1188,13 +1224,15 @@ async fn update_model(
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         )
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(ApiError::Database)?;
 
     let Some(row) = row else {
+        let _ = tx.rollback().await;
         return Err(ApiError::NotFound);
     };
+    tx.commit().await.map_err(ApiError::Database)?;
     Ok(Json(model_json(&row)))
 }
 
@@ -1229,7 +1267,7 @@ async fn create_feedback(
     headers: HeaderMap,
     Json(body): Json<FeedbackBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let schema = require_tenant_schema(&state, &headers).await?;
+    let (schema, mut tx) = tenant_tx(&state, &headers).await?;
 
     let model_id = body.model_id.or(body.model_id_camel).unwrap_or_default();
     let resource_type = body
@@ -1245,6 +1283,7 @@ async fn create_feedback(
         || resource_type.trim().is_empty()
         || resource_id.trim().is_empty()
     {
+        let _ = tx.rollback().await;
         return Err(ApiError::BadRequest(
             "modelId, resourceType và resourceId là bắt buộc.".to_string(),
         ));
@@ -1260,6 +1299,7 @@ async fn create_feedback(
         .unwrap_or(Value::Null);
     let confidence = body.confidence.unwrap_or(1.0);
     if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+        let _ = tx.rollback().await;
         return Err(ApiError::BadRequest(
             "confidence phải trong khoảng 0..1.".to_string(),
         ));
@@ -1281,9 +1321,10 @@ async fn create_feedback(
         .bind(serde_json::to_string(&ai_prediction).unwrap_or_else(|_| "null".to_string()))
         .bind(serde_json::to_string(&human_corrected).unwrap_or_else(|_| "null".to_string()))
         .bind(confidence)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(ApiError::Database)?;
+    tx.commit().await.map_err(ApiError::Database)?;
 
     Ok((
         StatusCode::CREATED,
@@ -1303,7 +1344,7 @@ async fn list_feedbacks(
     headers: HeaderMap,
     Query(query): Query<FeedbackQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let schema = require_tenant_schema(&state, &headers).await?;
+    let (schema, mut tx) = tenant_tx(&state, &headers).await?;
 
     let sql = format!(
         "SELECT id, model_id, resource_type, resource_id, ai_prediction, human_corrected, \
@@ -1317,9 +1358,10 @@ async fn list_feedbacks(
     let rows = sqlx::query(&sql)
         .bind(query.model_id.trim())
         .bind(query.is_used)
-        .fetch_all(&state.db)
+        .fetch_all(&mut *tx)
         .await
         .map_err(ApiError::Database)?;
+    let _ = tx.rollback().await;
 
     let items: Vec<Value> = rows
         .iter()
@@ -1355,18 +1397,20 @@ async fn delete_feedback(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let schema = require_tenant_schema(&state, &headers).await?;
+    let (schema, mut tx) = tenant_tx(&state, &headers).await?;
 
     let sql = format!("DELETE FROM \"{schema}\".ai_feedbacks WHERE id = $1");
     let result = sqlx::query(&sql)
         .bind(&id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(ApiError::Database)?;
 
     if result.rows_affected() == 0 {
+        let _ = tx.rollback().await;
         return Err(ApiError::NotFound);
     }
+    tx.commit().await.map_err(ApiError::Database)?;
     Ok(Json(json!({ "ok": true, "deleted": true })))
 }
 

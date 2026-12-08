@@ -13,7 +13,7 @@
 
 use axum::{
     body::Bytes,
-    extract::{Multipart, State},
+    extract::{DefaultBodyLimit, Multipart, State},
     http::HeaderMap,
     routing::post,
     Json, Router,
@@ -47,13 +47,80 @@ pub fn public_router() -> Router<AppState> {
 }
 
 pub fn protected_router() -> Router<AppState> {
+    // Axum mặc định giới hạn body **2 MB**, trong khi handler cho phép file 10 MB
+    // (và multipart thêm overhead). Không nâng trần thì upload 3 MB bị chặn
+    // trước khi vào handler với 413 `text/plain` ("Failed to buffer the request
+    // body"), nên thông báo "File vượt quá 10MB" không bao giờ chạy tới và UI
+    // hiểu nhầm là lỗi mạng. 12 MB để chừa biên multipart.
+    const UPLOAD_BODY_LIMIT: usize = 12 * 1024 * 1024;
     Router::new()
         .route("/orders/bulk/upload", post(upload_orders))
         .route("/logistics/finance/reconcile", post(reconcile_statement))
         .route("/tenant/billing/payment-intent", post(payment_intent))
+        .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT))
 }
 
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+
+/// Parse một ô tiền viết theo kiểu Việt Nam **hoặc** quốc tế.
+///
+/// `1.250.000` (ngăn nghìn bằng `.`), `1,250,000` (bằng `,`), `1.250.000,50`
+/// và `1,250,000.50` đều phải ra cùng một số. Cách cũ ở luồng upload đơn là
+/// `parse::<f64>()` trực tiếp ⇒ `1.250.000` lỗi ⇒ **âm thầm** ghi COD = 0;
+/// cách cũ ở luồng đối soát là `replace(['.', ','], "")` ⇒ `1500.50` thành
+/// `150050`. Hai lỗi ngược nhau, nên gom một hàm để hai đường xử lý tiền khớp.
+///
+/// Quy tắc: chỉ nhóm 3 chữ số mới là dấu ngăn nghìn; dấu phân cách cuối cùng
+/// đứng trước 1–2 chữ số là dấu thập phân.
+fn parse_money(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let negative = trimmed.starts_with('-');
+    let digits: String = trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == ',')
+        .collect();
+    if digits.is_empty() || !digits.chars().any(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+
+    let last_dot = digits.rfind('.');
+    let last_comma = digits.rfind(',');
+    let decimal_pos = match (last_dot, last_comma) {
+        (Some(dot), Some(comma)) => Some(dot.max(comma)),
+        (Some(dot), None) => Some(dot),
+        (None, Some(comma)) => Some(comma),
+        (None, None) => None,
+    };
+
+    // Chỉ coi là dấu thập phân khi phía sau có 1–2 chữ số; 3 chữ số là nhóm nghìn.
+    let decimal = decimal_pos.filter(|pos| {
+        let after = &digits[pos + 1..];
+        !after.is_empty() && after.len() <= 2 && after.chars().all(|ch| ch.is_ascii_digit())
+    });
+
+    let (integer_part, fraction_part) = match decimal {
+        Some(pos) => (&digits[..pos], &digits[pos + 1..]),
+        None => (&digits[..], ""),
+    };
+    let integer_digits: String = integer_part.chars().filter(char::is_ascii_digit).collect();
+    if integer_digits.is_empty() {
+        return None;
+    }
+
+    let mut assembled = integer_digits;
+    if !fraction_part.is_empty() {
+        assembled.push('.');
+        assembled.push_str(fraction_part);
+    }
+    let value: f64 = assembled.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(if negative { -value } else { value })
+}
 
 /// Đọc một file từ multipart, giới hạn 10MB (như Nest `MAX_FILE_SIZE`).
 async fn read_file(multipart: &mut Multipart, field: &str) -> Result<(String, Vec<u8>), ApiError> {
@@ -283,21 +350,32 @@ async fn upload_orders(
             continue;
         }
 
-        let cod = match cell(row, cod_idx).parse::<f64>() {
-            Ok(value) if value.is_finite() && value >= 0.0 => value,
-            Ok(_) => {
-                errors.push(json!({ "row": line, "message": "codAmount không hợp lệ." }));
-                continue;
+        // Ô rỗng ⇒ 0 (đơn không thu hộ). Ô **có nội dung** mà không đọc được số
+        // thì phải báo lỗi dòng, không được âm thầm ghi 0 — nếu không kế toán
+        // đối soát thiếu tiền mà không ai biết.
+        let cod_raw = cell(row, cod_idx);
+        let cod = if cod_raw.is_empty() {
+            0.0
+        } else {
+            match parse_money(cod_raw) {
+                Some(value) if value >= 0.0 => value,
+                _ => {
+                    errors.push(json!({ "row": line, "message": "codAmount không hợp lệ." }));
+                    continue;
+                }
             }
-            Err(_) => 0.0,
         };
-        let fee = match cell(row, fee_idx).parse::<f64>() {
-            Ok(value) if value.is_finite() && value >= 0.0 => value,
-            Ok(_) => {
-                errors.push(json!({ "row": line, "message": "shippingFee không hợp lệ." }));
-                continue;
+        let fee_raw = cell(row, fee_idx);
+        let fee = if fee_raw.is_empty() {
+            0.0
+        } else {
+            match parse_money(fee_raw) {
+                Some(value) if value >= 0.0 => value,
+                _ => {
+                    errors.push(json!({ "row": line, "message": "shippingFee không hợp lệ." }));
+                    continue;
+                }
             }
-            Err(_) => 0.0,
         };
 
         let reference = Some(cell(row, ref_idx).to_string()).filter(|value| !value.is_empty());
@@ -401,8 +479,8 @@ async fn reconcile_statement(
     for (index, row) in rows.iter().enumerate().skip(1) {
         let line = index + 1;
         let reference = cell(row, reference_idx);
-        let amount = match cell(row, amount_idx).replace(['.', ','], "").parse::<f64>() {
-            Ok(value) if value.is_finite() => value,
+        let amount = match parse_money(cell(row, amount_idx)) {
+            Some(value) if value.is_finite() => value,
             _ => {
                 unmatched.push(json!({ "row": line, "reference": reference, "reason": "Số tiền không hợp lệ." }));
                 continue;
@@ -643,6 +721,34 @@ async fn stripe_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hồi quy: hai đường xử lý tiền từng hiểu dấu phân cách khác nhau —
+    /// upload đơn `parse::<f64>()` biến `1.250.000` thành lỗi ⇒ COD = 0 âm thầm;
+    /// đối soát `replace(['.', ','])` biến `1500.50` thành `150050`. Cả hai đều
+    /// là tiền, nên phải cùng một hàm.
+    #[test]
+    fn parse_money_handles_vietnamese_and_international_grouping() {
+        // Ngăn nghìn kiểu VN và kiểu quốc tế, cùng giá trị.
+        assert_eq!(parse_money("1.250.000"), Some(1_250_000.0));
+        assert_eq!(parse_money("1,250,000"), Some(1_250_000.0));
+        assert_eq!(parse_money("1250000"), Some(1_250_000.0));
+
+        // Có phần thập phân: dấu cuối cùng + 1–2 chữ số mới là dấu thập phân.
+        assert_eq!(parse_money("1.250.000,50"), Some(1_250_000.5));
+        assert_eq!(parse_money("1,250,000.50"), Some(1_250_000.5));
+        assert_eq!(parse_money("1500.50"), Some(1500.5));
+        assert_eq!(parse_money("1500,50"), Some(1500.5));
+        // Nhóm 3 chữ số KHÔNG phải thập phân.
+        assert_eq!(parse_money("1.500"), Some(1500.0));
+
+        // Đơn giản / có khoảng trắng, dấu âm.
+        assert_eq!(parse_money(" 25000 "), Some(25_000.0));
+        assert_eq!(parse_money("-25000"), Some(-25_000.0));
+
+        // Không đọc được số.
+        assert_eq!(parse_money(""), None);
+        assert_eq!(parse_money("abc"), None);
+    }
 
     #[test]
     fn csv_handles_quotes_and_commas() {

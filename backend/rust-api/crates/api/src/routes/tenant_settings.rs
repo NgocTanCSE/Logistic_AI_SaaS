@@ -19,7 +19,7 @@ use sqlx::Postgres;
 
 use chrono::{Datelike, TimeZone, Utc};
 
-use crate::{auth::AuthUser, error::ApiError, state::AppState};
+use crate::{auth::AuthUser, error::ApiError, routes::support::sql_list, state::AppState};
 
 use infra::{DbTime, TenantTx};
 
@@ -732,18 +732,6 @@ async fn count(tx: &mut sqlx::Transaction<'static, Postgres>, sql: &str) -> Resu
 /// sách đặt ở đây để test và SQL dùng cùng một nguồn.
 const ACTIVE_VEHICLE_STATUSES: &[&str] = &["AVAILABLE", "IN_USE"];
 
-/// Dựng danh sách literal SQL an toàn từ một mảng hằng: `'A','B'`.
-///
-/// Chỉ dùng cho hằng trong code (không bao giờ từ input), và trích dẫn lại để
-/// không phụ thuộc nội dung chuỗi. Xem `sql_status_list_is_safe_for_constants`.
-fn sql_status_list(statuses: &[&str]) -> String {
-    statuses
-        .iter()
-        .map(|status| format!("'{}'", status.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 async fn dashboard_stats(
     _state: State<AppState>,
     user: AuthUser,
@@ -795,7 +783,7 @@ async fn dashboard_stats(
         tx,
         &format!(
             "SELECT count(*) FROM vehicles WHERE status IN ({}) AND deleted_at IS NULL",
-            sql_status_list(ACTIVE_VEHICLE_STATUSES)
+            sql_list(ACTIVE_VEHICLE_STATUSES)
         ),
     )
     .await?;
@@ -1651,10 +1639,7 @@ mod tests {
     /// nếu một ngày có trạng thái chứa `'`.
     #[test]
     fn sql_status_list_quotes_values() {
-        assert_eq!(
-            sql_status_list(&["AVAILABLE", "IN_USE"]),
-            "'AVAILABLE','IN_USE'"
-        );
-        assert_eq!(sql_status_list(&["a'b"]), "'a''b'");
+        assert_eq!(sql_list(&["AVAILABLE", "IN_USE"]), "'AVAILABLE','IN_USE'");
+        assert_eq!(sql_list(&["a'b"]), "'a''b'");
     }
 }

@@ -402,13 +402,24 @@ pub async fn send_now(
     }
 }
 
-async fn drain(response: reqwest::Response) -> String {
-    match response.bytes().await {
-        Ok(bytes) => {
-            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_RESPONSE_BODY)]).to_string()
+/// Đọc phần đầu body của response upstream, **dừng ở `MAX_RESPONSE_BODY`**.
+///
+/// Không dùng `response.bytes()`: nó tải **toàn bộ** body vào RAM rồi mới cắt,
+/// nên một upstream trả `Content-Length` lớn (hoặc stream vô hạn) với timeout
+/// 30s có thể nạp hàng GB và OOM cả tiến trình — làm chết API của mọi tenant.
+/// Bản Go dùng `io.LimitReader` đúng cách này.
+async fn drain(mut response: reqwest::Response) -> String {
+    let mut buffer: Vec<u8> = Vec::with_capacity(MAX_RESPONSE_BODY.min(8 * 1024));
+    // `Ok(None)` = hết body, `Err` = lỗi mạng giữa stream — cả hai dừng và trả
+    // phần đã đọc được (không cần phân biệt: body chỉ để ghi log/phản hồi).
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let room = MAX_RESPONSE_BODY.saturating_sub(buffer.len());
+        if room == 0 {
+            break;
         }
-        Err(_) => String::new(),
+        buffer.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
+    String::from_utf8_lossy(&buffer).to_string()
 }
 
 fn hmac_sha256_hex(secret: &str, payload: &[u8]) -> String {
@@ -582,6 +593,10 @@ async fn status(
     if query.id.trim().is_empty() {
         return Err(ApiError::BadRequest("thiếu tham số id.".to_string()));
     }
+    // `$1::uuid` với id không phải UUID làm Postgres trả 22P02 → 500. Kiểm trước
+    // để người gõ sai nhận 400 đúng nghĩa, không phải "lỗi máy chủ".
+    uuid::Uuid::parse_str(query.id.trim())
+        .map_err(|_| ApiError::BadRequest("id phải là UUID.".to_string()))?;
 
     let row = sqlx::query(
         "SELECT id, webhook_id, url, event, status, attempts, max_retries, \
@@ -642,15 +657,23 @@ async fn list_webhooks(
 ) -> Result<Json<Value>, ApiError> {
     require_service_token(&state, &headers)?;
 
-    // Danh sách xuyên tenant: `client_webhooks` nằm trong schema từng tenant nên
-    // đọc lần lượt từng schema đang hoạt động (như bản Go bypass RLS, nhưng ở
-    // đây vẫn đi qua `search_path` nên không tắt RLS cho cả phiên).
+    // Danh sách xuyên tenant: `client_webhooks` nằm trong schema từng tenant và
+    // bật `FORCE ROW LEVEL SECURITY`. Đọc trên pool trần (không `app.tenant_id`,
+    // không bypass) trả **0 dòng cho mọi schema** ⇒ danh sách luôn rỗng dù DB có
+    // dữ liệu. Bản Go cũ đọc trong `withPlatform` (bypass), nên làm tương tự:
+    // một transaction bypass cho cả vòng lặp.
     let schemas: Vec<(String,)> = sqlx::query_as(
         r#"SELECT "db_schema_name" FROM "Tenant" WHERE "deleted_at" IS NULL ORDER BY "created_at""#,
     )
     .fetch_all(&state.db)
     .await
     .map_err(ApiError::Database)?;
+
+    let mut tx = state.db.begin().await.map_err(ApiError::Database)?;
+    sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::Database)?;
 
     let mut items = Vec::new();
     for (schema,) in schemas {
@@ -660,12 +683,12 @@ async fn list_webhooks(
         };
         let query = format!(
             "SELECT id, client_id, url, events, secret_token, created_at, updated_at \
-             FROM \"{schema}\".client_webhooks ORDER BY created_at DESC"
+             FROM \"{schema}\".client_webhooks WHERE is_active ORDER BY created_at DESC"
         );
-        let rows = match sqlx::query(&query).fetch_all(&state.db).await {
+        let rows = match sqlx::query(&query).fetch_all(&mut *tx).await {
             Ok(rows) => rows,
             Err(error) => {
-                tracing::debug!(%schema, error = %error, "webhook: bỏ qua schema không đọc được");
+                tracing::warn!(%schema, error = %error, "webhook: bỏ qua schema không đọc được");
                 continue;
             }
         };
@@ -676,6 +699,7 @@ async fn list_webhooks(
             );
         }
     }
+    let _ = tx.rollback().await;
     Ok(Json(Value::Array(items)))
 }
 
@@ -800,7 +824,14 @@ async fn update_webhook(
     }
 
     let now = DbTime::now();
-    let events = serde_json::to_string(&body.events).unwrap_or_else(|_| "[]".to_string());
+    // Chỉ ghi đè `events` khi body thật sự gửi danh sách mới. PUT chỉ có `url`
+    // (patch từng phần như Nest cho phép) mà vẫn `events = $2` sẽ **xoá sạch**
+    // danh sách sự kiện ⇒ webhook chết im lặng.
+    let events = if body.events.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&body.events).unwrap_or_else(|_| "[]".to_string()))
+    };
 
     let target = crate::routes::gps::find_tenant_for(&state.db, "client_webhooks", "id", &id)
         .await
@@ -812,7 +843,7 @@ async fn update_webhook(
 
     let result = sqlx::query(
         "UPDATE client_webhooks SET \
-           url = COALESCE(NULLIF($1, ''), url), events = $2, \
+           url = COALESCE(NULLIF($1, ''), url), events = COALESCE($2, events), \
            secret_token = COALESCE($3, secret_token), updated_at = $4 \
          WHERE id = $5",
     )
