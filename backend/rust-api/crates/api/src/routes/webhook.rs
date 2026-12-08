@@ -107,16 +107,36 @@ async fn deliver(
     if request.event.trim().is_empty() {
         return Err(ApiError::BadRequest("event là bắt buộc.".to_string()));
     }
+    // Cột `webhook_deliveries.event` là `varchar(100)` và gửi lên header
+    // `X-Webhook-Event`; dài hơn hoặc chứa ký tự không ASCII làm INSERT lỗi
+    // hoặc `reqwest` từ chối header ⇒ retry vô ích mà không ai biết lý do.
+    if request.event.len() > 100 || !request.event.is_ascii() {
+        return Err(ApiError::BadRequest(
+            "event phải ≤ 100 ký tự ASCII.".to_string(),
+        ));
+    }
+    if request.idempotency_key.len() > 255 || !request.idempotency_key.is_ascii() {
+        return Err(ApiError::BadRequest(
+            "idempotencyKey phải ≤ 255 ký tự ASCII.".to_string(),
+        ));
+    }
 
     // Chặn SSRF trước khi đưa vào hàng đợi.
     validate_url(&state.config, &request.url).await?;
 
     if request.id.trim().is_empty() {
         request.id = uuid::Uuid::new_v4().to_string();
+    } else {
+        // `save_delivery` bind `id`/`webhook_id` dạng `::uuid`; id không phải UUID
+        // làm Postgres lỗi 22P02 ⇒ mất dòng trạng thái và caller vẫn thấy
+        // "queued". Kiểm trước để nhận 400 rõ ràng.
+        uuid::Uuid::parse_str(request.id.trim())
+            .map_err(|_| ApiError::BadRequest("id phải là UUID.".to_string()))?;
     }
     let delivery_id = request.id.clone();
 
-    if state.seen(&request.idempotency_key) {
+    // Giữ chỗ nguyên tử: hai request cùng key tới đồng thời chỉ một cái đi tiếp.
+    if !state.reserve(&request.idempotency_key) {
         tracing::info!(key = %request.idempotency_key, "webhook: bỏ qua trùng khoá idempotency");
         return Ok(Json(json!({
             "ok": true,
@@ -908,6 +928,10 @@ pub struct Idempotency {
 }
 
 impl Idempotency {
+    /// Kiểm một khoá đã thấy chưa — **không** giữ chỗ.
+    ///
+    /// Chỉ dùng để chẩn đoán/test; luồng gửi webhook phải dùng `reserve()`.
+    #[cfg(test)]
     pub fn check(&self, key: &str) -> bool {
         if key.is_empty() {
             return false;
@@ -928,6 +952,32 @@ impl Idempotency {
             guard.insert(key.to_string(), DbTime::now());
         }
     }
+
+    /// Giữ chỗ **nguyên tử** cho một `idempotencyKey`.
+    ///
+    /// `check()` rồi `mark()` sau khi gửi xong là check-then-act: hai request
+    /// cùng key tới cách nhau vài ms đều thấy `false` ⇒ gửi 2 lần (khách nhận
+    /// 2 webhook), và trong cửa sổ retry (~60 s) thì mọi lần gọi lại đều nhân
+    /// bản. `reserve()` kiểm và ghi trong **một** lần giữ khoá: trả `true` cho
+    /// lần đầu, `false` cho mọi lần sau. Key rỗng luôn trả `true` (không chặn).
+    pub fn reserve(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return true;
+        }
+        let Ok(mut guard) = self.seen.lock() else {
+            // Không giữ được khoá: thà chấp nhận gửi hơn là chặn nhầm webhook
+            // hợp lệ; đây là trạng thái lỗi hiếm (mutex poison).
+            return true;
+        };
+        let now = DbTime::now();
+        guard.retain(|_, at| (now - *at).num_hours() < 24);
+        if guard.contains_key(key) {
+            false
+        } else {
+            guard.insert(key.to_string(), now);
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -942,6 +992,25 @@ mod tests {
         store.mark("key-1");
         assert!(store.check("key-1"));
         assert!(!store.check("key-2"));
+    }
+
+    /// Hồi quy: check rồi mark sau khi gửi là check-then-act — hai request cùng
+    /// key đồng thời đều thấy "chưa có" và gửi 2 lần. `reserve` phải chặn ngay
+    /// lần thứ hai, không phụ thuộc thời điểm gửi xong.
+    #[test]
+    fn reserve_is_atomic_for_concurrent_keys() {
+        let store = Idempotency::default();
+        assert!(
+            store.reserve("order.created:1"),
+            "lần đầu phải được giữ chỗ"
+        );
+        assert!(
+            !store.reserve("order.created:1"),
+            "lần hai cùng khoá phải bị từ chối ngay"
+        );
+        assert!(store.reserve("order.created:2"), "khoá khác vẫn đi tiếp");
+        // Khoá rỗng không bị chặn (caller không gửi idempotencyKey).
+        assert!(store.reserve(""));
     }
 
     #[test]

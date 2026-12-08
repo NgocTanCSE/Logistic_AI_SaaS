@@ -80,11 +80,22 @@ struct BatchRequest {
 }
 
 /// Toạ độ hợp lệ và tốc độ không vô lý (>150 là nhiễu GPS, như bản Go).
+/// Một điểm GPS hợp lệ.
+///
+/// `speed` phải trong `0..=150` km/h: chỉ chặn `> 150` thì `-500` (thiết bị lỗi
+/// hoặc gói rác) vẫn được ghi và làm hỏng báo cáo quãng đường/tốc độ.
 fn point_is_valid(point: &GpsPoint) -> bool {
     !point.driver_id.trim().is_empty()
         && (-90.0..=90.0).contains(&point.lat)
         && (-180.0..=180.0).contains(&point.lng)
-        && point.speed.map(|speed| speed <= 150.0).unwrap_or(true)
+        && point
+            .speed
+            .map(|speed| (0.0..=150.0).contains(&speed))
+            .unwrap_or(true)
+        && point
+            .heading
+            .map(|heading| (0.0..=360.0).contains(&heading))
+            .unwrap_or(true)
 }
 
 async fn gps_batch(

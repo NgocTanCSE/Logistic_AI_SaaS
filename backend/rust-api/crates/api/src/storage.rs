@@ -154,7 +154,10 @@ pub fn put_authorization(
     canonical_uri: &str,
     payload: &[u8],
 ) -> String {
-    let datestamp = &amz_date[..8];
+    // Lấy 8 ký tự đầu làm datestamp (`YYYYMMDD`). Dùng `get` thay vì cắt trực
+    // tiếp: hàm `pub`, một chuỗi ngắn hơn 8 byte (gọi sai/test) sẽ panic **trong
+    // handler** thay vì lỗi rõ ràng.
+    let datestamp = amz_date.get(..8).unwrap_or(amz_date);
     let payload_hash = sha256_hex(payload);
     let host = cfg.host();
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";

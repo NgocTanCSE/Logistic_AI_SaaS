@@ -343,7 +343,14 @@ async fn chat(
     } else {
         match llm.complete(&system, &user_text).await {
             Ok(text) if !text.trim().is_empty() => text,
-            Ok(_) | Err(_) => rule_based_fallback(&user_text),
+            Ok(_) => rule_based_fallback(&user_text),
+            Err(error) => {
+                // LLM lỗi (timeout, 401, hết quota) phải để lại dấu vết: nuốt im
+                // lặng khiến "chat luôn trả lời chung chung" mà không ai biết
+                // khoá đã hết hạn.
+                tracing::warn!(%error, "ai: gọi LLM thất bại, dùng fallback");
+                rule_based_fallback(&user_text)
+            }
         }
     };
 
@@ -448,12 +455,20 @@ async fn latest_model_id(state: &AppState, tenant_id: &str, kind: &str) -> Optio
          WHERE \"type\" = $1 AND is_current = true AND deleted_at IS NULL \
          ORDER BY trained_at DESC LIMIT 1"
     );
-    sqlx::query_scalar(&query)
+    match sqlx::query_scalar(&query)
         .bind(kind)
         .fetch_optional(&state.db)
         .await
-        .ok()
-        .flatten()
+    {
+        Ok(id) => id,
+        Err(error) => {
+            // Phân biệt "không có model hiện hành" (None, bình thường) với lỗi
+            // DB (schema hỏng/quyền). Gộp cả hai thành None làm endpoint trả 503
+            // "không có model" sai nguyên nhân và mất dấu vết chẩn đoán.
+            tracing::warn!(%error, "ai: không đọc được model hiện hành");
+            None
+        }
+    }
 }
 
 async fn tenant_schema(state: &AppState, tenant_id: &str) -> Option<String> {

@@ -21,14 +21,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Khoá idempotency đã thấy chưa.
-    pub fn seen(&self, key: &str) -> bool {
-        self.idempotency.check(key)
-    }
-
     /// Đánh dấu đã xử lý xong một khoá idempotency.
     pub fn mark(&self, key: &str) {
         self.idempotency.mark(key);
+    }
+
+    /// Giữ chỗ nguyên tử cho một khoá idempotency (tránh check-then-act).
+    pub fn reserve(&self, key: &str) -> bool {
+        self.idempotency.reserve(key)
     }
 }
 
