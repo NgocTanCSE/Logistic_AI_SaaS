@@ -179,8 +179,8 @@ impl ListQuery {
 // COD remittance
 // ---------------------------------------------------------------------------
 
-/// `(id, driver_id, driver_name, plate, total_cod_collected, total_expenses_deducted,
-/// amount_remitted, status, created_at, updated_at)`.
+/// `(id, driver_id, total_cod_collected, total_expenses_deducted, amount_remitted,
+/// status, created_at, updated_at, tenant_id, qr_code_token, driver_json)`.
 #[allow(clippy::type_complexity)]
 type CodRow = (
     String,
@@ -316,8 +316,11 @@ async fn cod_detail(
 /// Chỉ cho chuyển trạng thái theo luồng quyết toán; không nhận giá trị lạ.
 fn cod_transition(current: &str, next: &str) -> bool {
     let targets: &[&str] = match current {
-        "PENDING" => &["SUBMITTED", "APPROVED", "REJECTED"],
-        "SUBMITTED" => &["APPROVED", "REJECTED", "RECONCILED"],
+        "PENDING" => &["SUBMITTED", "DISPUTED", "APPROVED", "REJECTED"],
+        "SUBMITTED" => &["DISPUTED", "APPROVED", "REJECTED", "RECONCILED"],
+        // `DISPUTED` là trạng thái thật sau khi tài xế nộp lệch; thiếu nó thì
+        // phiếu lệch không bao giờ được duyệt/đối soát tiếp và kẹt vĩnh viễn.
+        "DISPUTED" => &["SUBMITTED", "APPROVED", "REJECTED", "RECONCILED"],
         "RECONCILED" => &["APPROVED", "REJECTED"],
         // Đã chốt thì không đổi được nữa.
         _ => &[],
@@ -328,7 +331,7 @@ fn cod_transition(current: &str, next: &str) -> bool {
 fn is_cod_status(status: &str) -> bool {
     matches!(
         status,
-        "PENDING" | "SUBMITTED" | "APPROVED" | "REJECTED" | "RECONCILED" | "SETTLED"
+        "PENDING" | "SUBMITTED" | "DISPUTED" | "APPROVED" | "REJECTED" | "RECONCILED" | "SETTLED"
     )
 }
 
@@ -398,16 +401,106 @@ async fn cod_reconcile(
     )))
 }
 
+/// Kết quả một lần tài xế khai số tiền đã nộp.
+#[derive(Debug)]
+struct CodSubmission {
+    expected: f64,
+    variance: f64,
+    status: &'static str,
+}
+
+/// Quy tắc đối soát khi tài xế nộp tiền, giữ đúng `submitRemittance` của Nest.
+///
+/// `amount_remitted` là số **thực nộp**, số phải nộp là COD thu được trừ chi
+/// phí; gộp hai số làm một thì `variance` luôn bằng 0 và không phát hiện được
+/// thiếu tiền. Ngưỡng 1.000 ₫ là mức chấp nhận do làm tròn (Nest dùng `> 1000`).
+fn cod_submission(
+    submitted: f64,
+    total_cod_collected: f64,
+    total_expenses_deducted: f64,
+) -> Result<CodSubmission, ApiError> {
+    if !submitted.is_finite() || submitted <= 0.0 {
+        return Err(ApiError::BadRequest(
+            "submittedAmount phải lớn hơn 0".to_string(),
+        ));
+    }
+
+    let expected = total_cod_collected - total_expenses_deducted;
+    let variance = (submitted - expected).abs();
+    Ok(CodSubmission {
+        expected,
+        variance,
+        status: if variance > 1000.0 {
+            "DISPUTED"
+        } else {
+            "SUBMITTED"
+        },
+    })
+}
+
+/// Đọc `submittedAmount` chấp nhận cả số và chuỗi số: app tài xế cũ gửi chuỗi
+/// từ `FormData`, và Nest `Number(body.submittedAmount)` cũng nhận cả hai.
+fn submitted_amount(body: Option<&Value>) -> Result<f64, ApiError> {
+    let parsed = body
+        .and_then(|value| value.get("submittedAmount"))
+        .and_then(|value| match value {
+            Value::Number(number) => number.as_f64(),
+            Value::String(raw) => raw.trim().parse::<f64>().ok(),
+            _ => None,
+        });
+    parsed.ok_or_else(|| ApiError::BadRequest("submittedAmount phải lớn hơn 0".to_string()))
+}
+
+/// Trạng thái còn cho tài xế khai số đã nộp. Nest chỉ chặn
+/// `APPROVED|REJECTED`; Rust chặn thêm `RECONCILED`/`SETTLED` vì đó là trạng
+/// thái kế toán đã xác nhận số tiền, cho nộp lại sẽ ghi đè chứng từ đã chốt.
+const COD_SUBMITTABLE_STATUSES: &[&str] = &["PENDING", "SUBMITTED", "DISPUTED"];
+
 async fn cod_submit(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
     Path(id): Path<String>,
+    body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiError> {
+    // Nest dùng `OrdersCreate`; giữ `TripsDispatch` của Rust để không đổi quyền
+    // của các vai đang gọi route này trong lúc chuyển đổi backend.
     user.require(Permission::TripsDispatch)?;
+    let submitted = submitted_amount(body.as_ref().map(|Json(value)| value))?;
+
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    Ok(Json(cod_json(&set_cod_status(tx, &id, "SUBMITTED").await?)))
+
+    let current = cod_row(tx, &id).await?;
+    // Đã chốt thì `amount_remitted` là con số kế toán đã duyệt; cho nộp lại sẽ
+    // ghi đè chứng từ đã đối soát.
+    if !COD_SUBMITTABLE_STATUSES.contains(&current.5.as_str()) {
+        return Err(ApiError::BadRequest(format!(
+            "Phiếu đã ở trạng thái {}",
+            current.5
+        )));
+    }
+
+    let submission = cod_submission(submitted, current.2, current.3)?;
+
+    sqlx::query(
+        "UPDATE cod_remittances SET amount_remitted = $2, status = $3, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(submitted)
+    .bind(submission.status)
+    .execute(&mut **tx)
+    .await?;
+
+    let mut value = cod_json(&cod_row(tx, &id).await?);
+    if let Some(object) = value.as_object_mut() {
+        // Portal hiện "phải nộp / đã nộp / lệch"; suy lại từ `amountRemitted`
+        // luôn ra lệch 0 vì đó chính là số vừa ghi.
+        object.insert("expectedAmount".to_string(), json!(submission.expected));
+        object.insert("variance".to_string(), json!(submission.variance));
+    }
+    Ok(Json(value))
 }
 
 async fn cod_status(
@@ -978,11 +1071,16 @@ async fn confirm_pickup(
     )))
 }
 
+/// Trạng thái phiếu hoàn được phép đóng. `INSPECTED` là bước ngay trước khi
+/// đóng: Nest nhận cả hai, chỉ nhận `PICKED_UP` làm phiếu đã kiểm hàng kẹt.
+const RETURN_COMPLETE_STATUSES: &[&str] = &["PICKED_UP", "INSPECTED"];
+
 async fn complete_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
     Path(id): Path<String>,
+    body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::ReturnsApprove)?;
     let mut guard = ctx(&tx).await?;
@@ -990,23 +1088,79 @@ async fn complete_return(
 
     let row = logistics_return_row(tx, &id).await?;
     let status = return_status(&row);
-    if status != "PICKED_UP" {
+    if !RETURN_COMPLETE_STATUSES.contains(&status.as_str()) {
         return Err(ApiError::BadRequest(format!(
             "Chỉ nhận hàng hoàn đã lấy, hiện là {status}."
         )));
     }
+
+    let order_id = return_order_id(&row);
+    // `warehouseId` chỉ dùng cho mô tả timeline; client cũ không gửi body nên
+    // không được biến nó thành bắt buộc (trước đây route còn không nhận body).
+    let warehouse_id = body
+        .as_ref()
+        .and_then(|Json(value)| value.get("warehouseId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("không xác định");
+    let return_code = row
+        .0
+        .get("return_code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
 
     sqlx::query("UPDATE return_requests SET status = 'CLOSED', updated_at = now() WHERE id = $1")
         .bind(&id)
         .execute(&mut **tx)
         .await?;
 
+    // Số lượng đã trả phải vào `order_items.returned_quantity`, không thì phiếu
+    // CLOSED mà dòng hàng vẫn 0: báo cáo tồn/hoàn trả sai và lần trả sau lại
+    // cộng từ 0. Cộng dồn (không gán) vì một đơn có thể trả nhiều đợt.
+    //
+    // `order_items` **không có** cột `updated_at` (xem model OrderItem trong
+    // schema.prisma), nên câu UPDATE chỉ chạm `returned_quantity`.
+    let approved: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT product_id, quantity_approved FROM return_items \
+         WHERE return_request_id = $1 AND COALESCE(quantity_approved, 0) > 0",
+    )
+    .bind(&id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (product_id, quantity) in &approved {
+        sqlx::query(
+            "UPDATE order_items SET returned_quantity = returned_quantity + $2 \
+             WHERE order_id = $1 AND product_id = $3",
+        )
+        .bind(&order_id)
+        .bind(quantity)
+        .bind(product_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+
     // Đơn gốc cũng phải phản ánh việc đã trả, nếu không báo cáo doanh thu vẫn
     // tính đơn này là đã giao.
     sqlx::query("UPDATE orders SET return_status = 'RETURNED', updated_at = now() WHERE id = $1")
-        .bind(return_order_id(&row))
+        .bind(&order_id)
         .execute(&mut **tx)
         .await?;
+
+    // Timeline của đơn trống nếu không ghi sự kiện; khách tra mã vận đơn sẽ
+    // không thấy hàng đã về kho.
+    sqlx::query(
+        "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+         VALUES ($1, 'RETURNED', $2, $3, gen_random_uuid())",
+    )
+    .bind(&order_id)
+    .bind(warehouse_id)
+    .bind(format!(
+        "Return {return_code} completed at warehouse {warehouse_id}"
+    ))
+    .execute(&mut **tx)
+    .await?;
 
     Ok(Json(logistics_return_json(
         &logistics_return_row(tx, &id).await?,
@@ -1545,6 +1699,24 @@ async fn mobile_sync(
     })))
 }
 
+/// Trạng thái phiếu mà tiền đã thực sự về quỹ. Nest `mobile-wallet` cũng chỉ
+/// cộng `amountRemitted` cho đúng ba trạng thái này (mobile-wallet.controller.ts).
+const REMITTED_STATUSES: &[&str] = &["APPROVED", "COMPLETED", "SETTLED"];
+
+/// Số phải thu còn lại không được âm trên app.
+///
+/// Mỗi phiếu đóng góp `COD thu - chi phí bị trừ` (>= 0 trong dữ liệu thật), nên
+/// tổng âm chỉ có thể do sai số dấu phẩy động; cắt về 0 để tài xế không thấy
+/// "phải thu -x ₫". Không cắt từng phiếu vì như vậy sẽ nuốt mất phần lệch giữa
+/// các phiếu.
+fn clamp_outstanding(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 async fn mobile_wallet(
     _state: State<AppState>,
     user: AuthUser,
@@ -1561,21 +1733,32 @@ async fn mobile_wallet(
             .await?;
     let driver_id = driver_id.ok_or(ApiError::Forbidden)?;
 
-    let (collected, remitted, pending): (f64, f64, i64) = sqlx::query_as(
-        "SELECT COALESCE(sum(cod_amount_collected), 0)::float8, \
-                COALESCE((SELECT sum(amount_remitted) FROM cod_remittances WHERE driver_id = $1), 0)::float8, \
-                (SELECT count(*)::int8 FROM cod_remittances WHERE driver_id = $1 AND status = 'PENDING') \
-         FROM deliveries WHERE driver_id = $1 AND status = 'DELIVERED'",
-    )
-    .bind(&driver_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    // `codRemitted` chỉ cộng phiếu đã duyệt/đã tất toán: phiếu `REJECTED` (kế
+    // toán từ chối vì thiếu tiền) hay `PENDING`/`SUBMITTED`/`DISPUTED` **chưa**
+    // phải tiền đã nộp, cộng vào sẽ làm `codOutstanding` về 0 và tài xế thoát nợ
+    // sai trên app.
+    let remitted_filter = format!("status IN ({})", sql_list(REMITTED_STATUSES));
+    let (collected, remitted, outstanding, pending): (f64, f64, f64, i64) =
+        sqlx::query_as(&format!(
+            "SELECT COALESCE(sum(cod_amount_collected), 0)::float8, \
+                COALESCE((SELECT sum(amount_remitted) FROM cod_remittances \
+                          WHERE driver_id = $1 AND {remitted_filter}), 0)::float8, \
+                COALESCE((SELECT sum(total_cod_collected - total_expenses_deducted) \
+                          FROM cod_remittances \
+                          WHERE driver_id = $1 AND NOT ({remitted_filter})), 0)::float8, \
+                (SELECT count(*)::int8 FROM cod_remittances \
+                 WHERE driver_id = $1 AND status = 'PENDING') \
+         FROM deliveries WHERE driver_id = $1 AND status = 'DELIVERED'"
+        ))
+        .bind(&driver_id)
+        .fetch_one(&mut **tx)
+        .await?;
 
     Ok(Json(json!({
         "driverId": driver_id,
         "codCollected": collected,
         "codRemitted": remitted,
-        "codOutstanding": (collected - remitted).max(0.0),
+        "codOutstanding": clamp_outstanding(outstanding),
         "pendingRemittances": pending,
     })))
 }
@@ -2149,8 +2332,154 @@ mod tests {
     #[test]
     fn cod_rejects_unknown_status() {
         assert!(is_cod_status("APPROVED"));
+        assert!(is_cod_status("DISPUTED"));
         assert!(!is_cod_status("PAID"));
         assert!(!is_cod_status(""));
+    }
+
+    /// Hồi quy: `DISPUTED` từng không có trong máy trạng thái nên phiếu nộp lệch
+    /// không được duyệt/đối soát tiếp và kẹt vĩnh viễn.
+    #[test]
+    fn cod_disputed_can_still_be_processed() {
+        assert!(cod_transition("PENDING", "DISPUTED"));
+        assert!(cod_transition("DISPUTED", "APPROVED"));
+        assert!(cod_transition("DISPUTED", "RECONCILED"));
+        assert!(!cod_transition("APPROVED", "DISPUTED"));
+    }
+
+    /// Hồi quy `cod_submit` từng bỏ hẳn body: `amount_remitted` luôn 0 nên
+    /// mapper portal tính lệch bằng đúng số phải nộp và tài xế "nợ" mãi.
+    #[test]
+    fn cod_submission_records_amount_and_variances() {
+        // Thu 5.000.000, chi phí 1.000.000 ⇒ phải nộp 4.000.000.
+        let exact = cod_submission(4_000_000.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
+        assert_eq!(exact.expected, 4_000_000.0);
+        assert_eq!(exact.variance, 0.0);
+        assert_eq!(exact.status, "SUBMITTED");
+
+        // Lệch 500 ₫ nằm trong ngưỡng làm tròn.
+        let round = cod_submission(3_999_500.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
+        assert!(round.variance <= 1000.0);
+        assert_eq!(round.status, "SUBMITTED");
+
+        // Lệch 1.500 ₫ là thiếu tiền thật ⇒ DISPUTED, không được coi là đã nộp.
+        let short = cod_submission(3_998_500.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
+        assert!((short.variance - 1_500.0).abs() < f64::EPSILON);
+        assert_eq!(short.status, "DISPUTED");
+
+        // Nộp thừa cũng là lệch, không chỉ nộp thiếu.
+        let over = cod_submission(4_100_000.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
+        assert_eq!(over.status, "DISPUTED");
+    }
+
+    /// Trả nhiều đợt: mỗi đợt chỉ tính trên số còn lại của chính nó, không âm.
+    #[test]
+    fn cod_submission_handles_partial_rounds() {
+        // Đợt 1: nộp 1/3 số phải nộp ⇒ lệch lớn, phải DISPUTED chứ không im lặng.
+        let expected = 1_500_000.0;
+        let first = cod_submission(500_000.0, expected, 0.0).expect("số nộp hợp lệ");
+        assert_eq!(first.expected, expected);
+        assert_eq!(first.status, "DISPUTED");
+
+        // Đợt sau nộp đúng phần còn lại ⇒ khớp.
+        let rest = cod_submission(1_000_000.0, 1_000_000.0, 0.0).expect("số nộp hợp lệ");
+        assert_eq!(rest.variance, 0.0);
+        assert_eq!(rest.status, "SUBMITTED");
+    }
+
+    /// Chặn số nộp vô lý: 0, âm, NaN, Infinity đều phải là 400.
+    #[test]
+    fn cod_submission_rejects_non_positive_amount() {
+        for bad in [0.0, -1.0, -0.5, f64::NAN, f64::INFINITY] {
+            let error = cod_submission(bad, 5_000_000.0, 0.0).expect_err("phải bị từ chối");
+            assert!(
+                matches!(error, ApiError::BadRequest(_)),
+                "{bad} phải trả BadRequest"
+            );
+        }
+    }
+
+    /// Body của app: số, chuỗi số (FormData cũ) đều đọc được; thiếu/không phải
+    /// số thì 400 — trước đây handler bỏ qua body nên mọi giá trị đều "hợp lệ".
+    #[test]
+    fn submitted_amount_reads_number_and_numeric_string() {
+        assert_eq!(
+            submitted_amount(Some(&json!({ "submittedAmount": 250_000 }))).expect("số"),
+            250_000.0
+        );
+        assert_eq!(
+            submitted_amount(Some(&json!({ "submittedAmount": " 250000 " }))).expect("chuỗi số"),
+            250_000.0
+        );
+        // Không gửi body (client cũ) hoặc gửi rác đều phải 400, không được lặng
+        // lẽ ghi 0 vào `amount_remitted` như bản trước.
+        for bad in [
+            None,
+            Some(&json!({})),
+            Some(&json!({ "submittedAmount": "abc" })),
+            Some(&json!({ "submittedAmount": null })),
+        ] {
+            assert!(
+                matches!(submitted_amount(bad), Err(ApiError::BadRequest(_))),
+                "{bad:?} phải trả BadRequest"
+            );
+        }
+    }
+
+    /// Hồi quy `cod_submit`: chỉ phiếu chưa chốt mới được khai lại số nộp.
+    #[test]
+    fn cod_submit_blocks_settled_remittances() {
+        for open in ["PENDING", "SUBMITTED", "DISPUTED"] {
+            assert!(
+                COD_SUBMITTABLE_STATUSES.contains(&open),
+                "{open} phải nộp lại được"
+            );
+        }
+        // `APPROVED`/`REJECTED` Nest cũng chặn; `RECONCILED`/`SETTLED` là số đã
+        // được kế toán xác nhận, nộp đè sẽ làm sai sổ.
+        for closed in ["APPROVED", "REJECTED", "RECONCILED", "SETTLED"] {
+            assert!(
+                !COD_SUBMITTABLE_STATUSES.contains(&closed),
+                "{closed} không được khai lại"
+            );
+        }
+    }
+
+    /// Hồi quy `mobile_wallet`: `codOutstanding` là tiền phải thu của phiếu
+    /// **chưa chốt**, không phải `collected - remitted` trên mọi phiếu.
+    #[test]
+    fn wallet_outstanding_only_counts_open_remittances() {
+        assert!(REMITTED_STATUSES.contains(&"APPROVED"));
+        assert!(REMITTED_STATUSES.contains(&"COMPLETED"));
+        assert!(REMITTED_STATUSES.contains(&"SETTLED"));
+        // Phiếu bị từ chối / chưa duyệt không được coi là đã nộp.
+        for open in ["PENDING", "SUBMITTED", "DISPUTED", "REJECTED", "RECONCILED"] {
+            assert!(
+                !REMITTED_STATUSES.contains(&open),
+                "{open} chưa phải tiền đã về quỹ"
+            );
+        }
+
+        // 1 phiếu đã duyệt 4.000.000 + 1 phiếu bị từ chối phải thu 2.000.000
+        // ⇒ còn nợ 2.000.000, không phải 0.
+        let outstanding = clamp_outstanding(2_000_000.0);
+        assert_eq!(outstanding, 2_000_000.0);
+        // Âm chỉ do dấu phẩy động thì cắt về 0, không hiện số âm trên app.
+        assert_eq!(clamp_outstanding(-0.000_001), 0.0);
+        assert_eq!(clamp_outstanding(f64::NAN), 0.0);
+    }
+
+    /// Hồi quy `complete_return`: `INSPECTED` là trạng thái ngay trước khi đóng.
+    #[test]
+    fn complete_return_accepts_inspected_and_picked_up() {
+        assert!(RETURN_COMPLETE_STATUSES.contains(&"PICKED_UP"));
+        assert!(RETURN_COMPLETE_STATUSES.contains(&"INSPECTED"));
+        for blocked in ["PENDING", "APPROVED", "CLOSED", "REJECTED"] {
+            assert!(
+                !RETURN_COMPLETE_STATUSES.contains(&blocked),
+                "{blocked} không được đóng phiếu hoàn"
+            );
+        }
     }
 
     #[test]
