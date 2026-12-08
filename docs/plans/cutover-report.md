@@ -212,3 +212,70 @@ rồi chạy `layout-check.mjs` cho mỗi route × mỗi trạng thái, ở 4 b�
 | `next build` 4 portal Next | **lỗi có sẵn** | react 19.2.3 (workspace) vs 19.0.0 (portal) — lỗi cài `node_modules` cục bộ, không liên quan Rust; build trong Docker dùng pnpm riêng nên không bị |
 | Xoá Nest/Go/Worker | **chưa** | cố ý giữ để rollback; chỉ xoá sau khi soak xong |
 | core-api `multiSchema` | chưa sửa | ngoài phạm vi (AGENTS §1 cấm sửa `backend/core-api`); Rust có fallback + WARN |
+
+---
+
+## 11. Đợt rà soát chất lượng sau cutover (08/12/2026)
+
+Parity 100% chỉ chứng minh **hai backend trả giống nhau**, không chứng minh
+**đúng**. Đợt này rà từng module bằng bốn subagent song song, kiểm chứng từng
+phát hiện trên DB thật trước khi sửa.
+
+### Lỗi làm mất dữ liệu (RLS) — nghiêm trọng nhất
+
+`/gps`, `/inbound/webhooks`, `/ai` nằm ở `edge_public_router`, **không** đi qua
+middleware `tenant_scope`, nên handler không có `app.tenant_id`. Bảng nghiệp vụ
+bật `FORCE ROW LEVEL SECURITY` và role ứng dụng là NOBYPASSRLS, nên mọi truy vấn
+trên pool trần trả 0 dòng hoặc lỗi ghi:
+
+| Triệu chứng trước sửa | Sau sửa |
+|---|---|
+| GPS: `received: 0, skipped: 1`, log không tăng | `received: 1`, log 156 → 157 |
+| `last_known_location` cast `::geography` (cột là `geometry`) → mọi điểm bị bỏ | ghi được |
+| Webhook: `POST /webhooks` → 404 | 201 |
+| Webhook: `GET /webhooks` → `[]` dù vừa tạo | 1 webhook |
+| AI: `GET /ai/v1/models` → `[]` dù DB có 3 | 3 model |
+| AI: `POST /ai/v1/feedback` → 500 violates RLS | 201 |
+
+Toàn bộ test trước đó chạy dưới user `root` (superuser bỏ qua RLS) nên không
+lộ — đây là bài học: **phải chạy cổng kiểm bằng đúng role production**.
+
+### Lỗi nghiệp vụ (Nest cũng sai, parity không thấy)
+
+| Lỗi | Hệ quả | Đo trước → sau |
+|---|---|---|
+| `activeVehicles` lọc `status='ACTIVE'` | Dashboard "0/150 xe hoạt động" | 0 → 150, fleet 0% → 100% |
+| `SCHEDULED` không dispatch được | 9 chuyến trong DB kẹt | 400 → 200, DISPATCHED |
+| Hoá đơn trả góp (2 chỗ: client + tenant billing) | Trả 3×1/3 vẫn PENDING, công nợ sai | cộng dồn |
+| `codPending` cộng tiền **đã nộp** | Tài xế giữ 11.087.028 ₫ vẫn báo 0 | 0 → 11.087.028 |
+| `cod_submit` không nhận `submittedAmount` | `amount_remitted` luôn 0, không đối soát được | ghi thật + variance |
+| `mobile_wallet` cộng mọi trạng thái | Phiếu REJECTED vẫn "đã nộp" ⇒ thoát nợ sai | chỉ APPROVED/SETTLED |
+| `complete_return` không cộng `returned_quantity` | Trả 3/5 sản phẩm, dòng hàng vẫn 0 | cộng dồn + event |
+| `complete_return` chỉ nhận PICKED_UP | Phiếu INSPECTED không bao giờ đóng được | nhận cả INSPECTED |
+| `inspect` bỏ sót `RECEIVED` | Phiếu RECEIVED kẹt | nhận thêm |
+| `DISPUTED` thiếu trong state machine | Phiếu nộp lệch kẹt vĩnh viễn | thêm trạng thái + cạnh |
+| `update_driver` `RETURNING` sai khoá | UPDATE xong vẫn 500 | join đúng |
+| `payment-intent` hardcode `"usd"` | 1.250.000 ₫ → **1.250.000 USD** | tz/currency từ settings |
+| KPI "hôm nay" cắt ngày theo UTC | Sai 7 tiếng mỗi sáng | neo tz tenant |
+| `report/on-time` đếm trùng, nuốt đơn | Tổng > số đơn, đơn không xe mất tích | LEFT JOIN + gom theo đơn |
+| `?groupBy=`/`?actorEmail=` rơi mất | Mọi báo cáo theo xe trả nhóm kho | nhận camelCase |
+| `upload_pod` 500 sau khi đẩy S3 | File trên S3, DB không ghi | transaction mới |
+| `apply_routing_job` cast text→geometry | 500 hoặc luôn "thiếu toạ độ" | lấy `orders.lat/lng` |
+
+### Lỗi tài nguyên / đường biên
+
+Webhook đọc body upstream không giới hạn (OOM) → stream 64KB · routing matrix
+n² không trần (60k điểm ≈ 28 GB) → chặn 500 · body limit 2MB của axum chặn upload
+10MB → 12MB · xlsx zip-bomb → chặn 200k ô · reconcile không trần dòng → 5.000 ·
+UDP spawn vô hạn → channel 4096 + 4 worker · POD giữ connection DB khi chờ S3 →
+nhả transaction · `/webhooks` decode `events` sai kiểu (`text` ≠ `text[]`) ·
+parse tiền `1.250.000`→0 và `1500.50`→`150050` → gom `parse_money()` ·
+idempotency check-then-act → `reserve()` nguyên tử · GPS speed âm → chặn ·
+vị trí offline lùi thời gian → điều kiện timestamp.
+
+### Cổng kiểm
+
+`184 → 210+ test Rust`, parity 100% (25.237 key, 0/65 lệch), 113/113 route GET,
+19/19 bước ghi, security 12/12, fmt/clippy sạch, 3 guardrail SQL 0 lỗi.
+
+**Điều kiện cutover còn lại vẫn chỉ là soak 7 ngày** — không còn việc kỹ thuật.
