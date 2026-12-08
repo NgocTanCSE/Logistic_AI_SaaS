@@ -279,3 +279,51 @@ vị trí offline lùi thời gian → điều kiện timestamp.
 19/19 bước ghi, security 12/12, fmt/clippy sạch, 3 guardrail SQL 0 lỗi.
 
 **Điều kiện cutover còn lại vẫn chỉ là soak 7 ngày** — không còn việc kỹ thuật.
+
+## 12. Chốt backend mặc định + hai lỗi chặn người dùng kiểm thử (08/12/2026)
+
+### Vì sao vẫn tưởng "Rust chưa phải backend chính"
+
+Ba nguyên nhân xếp chồng, không phải một:
+
+1. `docker-compose.yml` để `RUST_PREFIXES=${RUST_PREFIXES:-}` và
+   `RUST_CANARY_PERCENT=${RUST_CANARY_PERCENT:-0}`. Dựng lại môi trường mà
+   không export biến ⇒ gateway đẩy **0%** sang Rust, mọi request về Nest, dù
+   Rust đã phủ 100% route.
+2. `AGENTS.md` và báo cáo cũ mô tả `backend/core-api` là backend chính; Rust
+   chỉ là "bản thay thế". Người đọc tài liệu kết luận đúng theo tài liệu.
+3. Image `frontend/rust-web` dựng từ `dist` nhưng Dockerfile/build.sh **không**
+   truyền `NEXT_PUBLIC_DATA_SOURCE`, nên wasm rơi về nhánh mock: giao diện chạy
+   bằng dữ liệu mô phỏng, không gọi Rust. Nhìn bên ngoài giống "Rust không có
+   dữ liệu thật".
+
+### Đã sửa
+
+- Compose (cả `docker-compose.yml` và `docker-compose.staging.yml`): mặc định
+  `RUST_PREFIXES=/api/v1`, `RUST_CANARY_PERCENT=100`; `core-api` được ghi rõ là
+  **legacy/rollback-only**.
+- `AGENTS.md` §2, §8, bảng phân làn: `backend/rust-api` là backend chính; Nest
+  chỉ còn để đối chiếu/rollback, không thêm feature.
+- `frontend/rust-web/Dockerfile` + `build.sh`: nhận `NEXT_PUBLIC_DATA_SOURCE`
+  (mặc định `api`, override `mock`); 5 service wasm trong compose truyền cờ này.
+- `crates/tenant/src/pages/login.rs`: slug hợp lệ nhận cả `-` (slug thật là
+  `demo-logistics-vn`); trước đó validate chỉ cho `_` nên **không thể đăng nhập
+  tenant thật** qua giao diện, và ô slug mặc định là slug mock.
+
+### Bằng chứng sau sửa
+
+| Kiểm | Kết quả |
+|---|---|
+| `GET :3001/api/v1/health` (gateway) | `service: smartlogi-rust-api` |
+| `GET :4202/api/v1/health` (portal → nginx proxy) | `service: smartlogi-rust-api` |
+| `POST :4202/api/v1/tenant/auth/login` + slug thật | 200, token 1.264 ký tự |
+| `GET /tenant/dashboard/stats` | `activeVehicles 150`, `fleetUtilization 100` (binary cũ: 0) |
+| `GET /orders` bằng token qua portal | 200, dữ liệu DB thật |
+| Parity đọc | 100% — 76.717 key, 0/79 route lệch |
+| Test | Rust 211 pass, frontend 122 pass (70 chạy trong workspace wasm), sweep 113/113, write-sweep 19/19 |
+
+### Trạng thái soak
+
+Log soak hiện có: **2026-12-07T18:01Z → 2026-12-08T15:22Z** (~21 h, 250 event,
+0 lỗi). Còn thiếu ~6 ngày; mốc đủ 7 ngày là **2026-12-14T18:01Z**. Chỉ sau mốc
+đó mới xoá `backend/core-api`.

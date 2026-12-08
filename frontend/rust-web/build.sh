@@ -20,6 +20,10 @@ if [ ! -d "$CRATE" ]; then
   exit 1
 fi
 
+# Nguồn dữ liệu đọc lúc biên dịch (wasm không có process.env). Mặc định API
+# đúng như compose của 4 portal Next; đặt mock để chạy demo tĩnh không backend.
+export NEXT_PUBLIC_DATA_SOURCE="${NEXT_PUBLIC_DATA_SOURCE:-api}"
+
 TAILWIND="$ROOT/../../node_modules/.bin/tailwindcss"
 # Luôn sinh lại CSS: nguồn quyết định nội dung là class trong *.rs, không phải
 # tw.css, nên so sánh mtime của tw.css là sai (class mới sẽ không được sinh).

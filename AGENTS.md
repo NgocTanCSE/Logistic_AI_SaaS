@@ -29,20 +29,24 @@ frontend/reporting/customer-portal      Customer Portal (Next 15) — B2B self-s
 frontend/reporting/pack-station-web     Pack Station (Next 15) — trạm đóng gói
 frontend/rust-web                       Lepton CSR: 4 portal web + app tài xế (PWA) thay bản Next/RN
                                         (app tài xế cũ Expo/RN đã xoá, xem frontend/rust-web/crates/driver)
-backend/core-api                        NestJS modular monolith, toàn bộ route /api/v1
-                                        (gps-ingestion-service và webhook-service Go đã xoá, nằm trong rust-api)
-backend/rust-api                        Rust workspace — backend thay thế (API + GPS + webhook + AI + outbox)
-                                        (workers/ai-worker đã xoá, nằm trong rust-api)
+backend/rust-api                        BACKEND CHÍNH — Rust workspace: API /api/v1 + GPS + webhook
+                                        + AI + outbox (axum; workers/ai-worker đã xoá, nằm trong đây)
+backend/core-api                        LEGACY / ROLLBACK ONLY — NestJS, giữ tạm để đối chiếu parity
+                                        và rollback (`RUST_CANARY_PERCENT=0`); xoá sau khi hết soak
 packages/ui-tokens                      token màu/font duy nhất
 packages/ui-kit                         shell + editorial primitives
 packages/ui-components                  bảng, form, modal, toast, trạng thái dữ liệu
 packages/wms-engine                     FIFO / LIFO / FEFO, putaway, wave
 ```
 
-- Backend hiện tại là **modular monolith** `backend/core-api`, không phải microservice như
-  báo cáo cũ. Không tạo lại `services/*` hay `apps/*`.
-- Hợp đồng API chuẩn là `/api/v1/*` (gateway 3000, prefix global trong core-api). Mọi mock
-  phải phản chiếu đúng hợp đồng này để sau này thay bằng Rust mà không sửa UI.
+- Backend production là **`backend/rust-api`** (một workspace, nhiều crate). Gateway mặc định
+  đẩy **100% `/api/v1` sang Rust** (`RUST_PREFIXES=/api/v1`, `RUST_CANARY_PERCENT=100` trong
+  `docker-compose.yml`). Không tạo lại `services/*` hay `apps/*`.
+- `backend/core-api` (Nest) chỉ còn vai trò **legacy/rollback**: baseline parity và đường lùi
+  tạm thời khi `RUST_CANARY_PERCENT=0`. Mọi tính năng mới viết bằng Rust, không thêm vào Nest.
+- Hợp đồng API chuẩn là `/api/v1/*`, hiện do **rust-api** phục vụ (gateway 3000 chỉ còn là
+  cửa ngõ chuyển tiếp). Mọi mock phải phản chiếu đúng hợp đồng này; đổi backend không được
+  buộc sửa UI.
 
 ## 3. Frontend-first, mock là mặc định
 
@@ -102,7 +106,7 @@ Nguồn chuẩn: `tasks/design-language.md` (màu lấy mẫu pixel từ ảnh t
 | A3 | Tài chính & quản trị tenant | `tenant-portal/src/app/finance/**`, `app/admin/**`, `app/roles/**`, `app/users/**`, `app/settings/**`, `app/branches/**`, `app/profile/**` | `src/lib/**`, `app/logistics/**`, `app/orders/**`, `app/inventory/**`, `app/wms/**`, `app/warehouses/**` |
 | A4 | Admin portal | toàn bộ `frontend/feature-test/admin-portal/**` | các portal khác, `packages/**` |
 | A5 | Customer + Pack Station | `frontend/reporting/customer-portal/**`, `frontend/reporting/pack-station-web/**` | tenant/admin portal, `packages/**`, lockfile |
-| A6 | Rust | `backend/rust-api/**` | frontend, backend hiện tại |
+| A6 | Rust (backend chính) | `backend/rust-api/**`, `frontend/rust-web/**` | frontend Next, `backend/core-api/**` |
 
 - Chỉ A0 sửa `src/lib/**` tenant portal. Lập bản đồ mà không sửa.
 - A1–A3 không sửa `src/lib/**` của tenant portal. Làn nào cần thêm hàm/kiểu mới thì báo
@@ -127,10 +131,14 @@ Một task chỉ được coi là xong khi:
 - Báo cáo cuối: file đã sửa, route đã thêm, lỗi/thiếu/sai sót phát hiện, phần chưa làm được.
   Không đưa ra đề xuất ngoài phạm vi.
 
-## 8. Backend Rust thay thế
+## 8. Backend Rust (backend chính)
 
 - Workspace: `backend/rust-api`, crate `api` (axum), `domain`, `infra`.
 - Route phải trùng `/api/v1/*` với core-api; response envelope giữ nguyên
   (`{ data, meta }` cho danh sách).
-- Không chạy `cargo`. Mã phải biên dịch được về mặt cú pháp/kiểu khi đọc tĩnh.
-- Không xoá `backend/core-api`; hai backend cùng tồn tại cho tới khi chuyển đổi xong.
+- Được chạy `cargo check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo fmt`, `trunk build`
+  trong `backend/rust-api/**` và `frontend/rust-web/**` (xem §1). Phải xanh trước khi báo xong.
+- Hành vi phải khớp Nest (đây là điều kiện thay thế): khi lệch, sửa Rust theo Nest, ghi rõ
+  trong báo cáo. Chỉ sửa Nest nếu lỗi đó cũng ảnh hưởng đường rollback.
+- `backend/core-api` là legacy/rollback-only: không thêm feature mới, không refactor.
+  Chỉ xoá khi soak 7 ngày đạt và có xác nhận của người dùng.

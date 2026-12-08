@@ -40,4 +40,5 @@ services:
       # tức thì về core-api (Nest) mà không cần build lại.
       - RUST_API_URL=http://rust-api:8080
       - RUST_PREFIXES=/api/v1
-      - RUST_CANARY_PERCENT=${RUST_CANARY_PERCENT:-0}
+      # Staging mặc định 100% Rust; rollback tạm = RUST_CANARY_PERCENT=0.
+      - RUST_CANARY_PERCENT=${RUST_CANARY_PERCENT:-100}

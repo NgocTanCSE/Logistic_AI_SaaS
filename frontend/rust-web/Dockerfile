@@ -26,12 +26,18 @@ RUN cargo install trunk --locked --version 0.22.2 \
 
 ARG PORTAL=tenant
 ARG PREBUILT=0
+# `api` = gọi backend thật qua `/api/v1`; `mock` = dữ liệu mô phỏng trong wasm.
+# Đây là biến biên dịch (`option_env!`), không đổi được lúc chạy container.
+ARG NEXT_PUBLIC_DATA_SOURCE=api
 # 1 = tải trước wasm-opt (chậm hơn nhưng wasm nhỏ hơn).
 # 0 = bỏ qua wasm-opt (không cần mạng; dùng khi mạng build yếu).
 ARG WASM_OPT=1
 ARG WASM_OPT_VERSION=version_131
 
 WORKDIR /app
+
+# `trunk` truyền môi trường của tiến trình build vào `option_env!`.
+ENV NEXT_PUBLIC_DATA_SOURCE=${NEXT_PUBLIC_DATA_SOURCE}
 
 COPY frontend/rust-web/Cargo.toml frontend/rust-web/Cargo.lock ./frontend/rust-web/
 COPY frontend/rust-web/crates ./frontend/rust-web/crates

@@ -131,6 +131,9 @@ services:
   # --- Core API (modular monolith: IAM / WMS / Orders / Logistics / Customer) ---
   # Toàn bộ API NestJS nằm trong một ứng dụng duy nhất, global prefix `api/v1`;
   # api-gateway chuyển tiếp mọi route nghiệp vụ xuống đây qua CORE_API_URL.
+  # LEGACY / ROLLBACK ONLY. Backend production là `rust-api`; gateway mặc định
+  # đẩy 100% `/api/v1` sang Rust. Service này chỉ giữ cho rollback tạm thời
+  # (RUST_CANARY_PERCENT=0) trong thời gian soak, sẽ xoá khi chuyển đổi xong.
   core-api:
     build:
       context: .
@@ -296,8 +299,10 @@ services:
       # Rust phục vụ cả nghiệp vụ, GPS ingest, webhook nội bộ và AI.
       - RUST_API_URL=${RUST_API_URL:-http://rust-api:8080}
       # Bật canary theo tiền tố; để trống = 100% đi core-api (rollback nhanh).
-      - RUST_PREFIXES=${RUST_PREFIXES:-}
-      - RUST_CANARY_PERCENT=${RUST_CANARY_PERCENT:-0}
+      # Rust là backend production. Mặc định chuyển toàn bộ `/api/v1` sang
+      # rust-api; rollback về Nest = đặt RUST_CANARY_PERCENT=0 (không sửa code).
+      - RUST_PREFIXES=${RUST_PREFIXES:-/api/v1}
+      - RUST_CANARY_PERCENT=${RUST_CANARY_PERCENT:-100}
       - GPS_INGESTION_URL=${RUST_API_URL:-http://rust-api:8080}
       - WEBHOOK_SERVICE_URL=${RUST_API_URL:-http://rust-api:8080}
     extra_hosts:
@@ -415,6 +420,8 @@ services:
         # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
         # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
         PREBUILT: ${RUST_WEB_PREBUILT:-1}
+        # Bản wasm gọi rust-api thật; đặt mock nếu chỉ muốn xem giao diện.
+        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
     ports:
       - "4202:80"
     networks:
@@ -429,6 +436,8 @@ services:
         # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
         # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
         PREBUILT: ${RUST_WEB_PREBUILT:-1}
+        # Bản wasm gọi rust-api thật; đặt mock nếu chỉ muốn xem giao diện.
+        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
     ports:
       - "4203:80"
     networks:
@@ -443,6 +452,8 @@ services:
         # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
         # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
         PREBUILT: ${RUST_WEB_PREBUILT:-1}
+        # Bản wasm gọi rust-api thật; đặt mock nếu chỉ muốn xem giao diện.
+        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
     ports:
       - "4204:80"
     networks:
@@ -457,6 +468,8 @@ services:
         # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
         # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
         PREBUILT: ${RUST_WEB_PREBUILT:-1}
+        # Bản wasm gọi rust-api thật; đặt mock nếu chỉ muốn xem giao diện.
+        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
     ports:
       - "4201:80"
     networks:
@@ -472,6 +485,8 @@ services:
         # 1 = dùng `dist` đã build + commit trong repo (nhanh, không cần mạng).
         # 0 = biên dịch wasm trong image (cần toolchain khớp Cargo.lock).
         PREBUILT: ${RUST_WEB_PREBUILT:-1}
+        # Bản wasm gọi rust-api thật; đặt mock nếu chỉ muốn xem giao diện.
+        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
     ports:
       - "4100:80"
     networks:

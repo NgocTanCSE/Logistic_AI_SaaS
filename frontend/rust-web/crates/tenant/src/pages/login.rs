@@ -27,9 +27,9 @@ pub fn validate(
         Some("Vui lòng nhập mã doanh nghiệp.".to_string())
     } else if !slug
         .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
-        Some("Mã doanh nghiệp chỉ gồm chữ thường, số và dấu gạch dưới.".to_string())
+        Some("Mã doanh nghiệp chỉ gồm chữ thường, số, dấu gạch ngang hoặc gạch dưới.".to_string())
     } else {
         None
     };
@@ -56,7 +56,7 @@ pub fn validate(
 
 #[component]
 pub fn Login() -> impl IntoView {
-    let (slug, set_slug) = signal("demo_logistics_vn".to_string());
+    let (slug, set_slug) = signal("demo-logistics-vn".to_string());
     let (email, set_email) = signal(String::new());
     let (password, set_password) = signal(String::new());
     let (loading, set_loading) = signal(false);
@@ -162,7 +162,7 @@ pub fn Login() -> impl IntoView {
                         id="login-slug"
                         label="Mã doanh nghiệp"
                         value=slug.get()
-                        placeholder="demo_logistics_vn"
+                        placeholder="demo-logistics-vn"
                         disabled=loading.get()
                         on_input=Callback::new(move |value| set_slug.set(value))
                     />
