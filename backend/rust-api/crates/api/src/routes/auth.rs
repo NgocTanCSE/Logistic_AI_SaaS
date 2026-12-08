@@ -562,10 +562,11 @@ fn sign_session(
 /// Schema thực tế phải đọc cho tenant này.
 ///
 /// `schema.prisma` của core-api **không** khai `multiSchema`, nên Prisma luôn
-/// sinh SQL có tên schema `"public"` cứng. Khi `POST /admin/tenants` chạy DDL nó
-/// tạo bảng trong schema tenant, nhưng mọi `create` của role/user lại ghi vào
-/// `public` — tenant mới có bảng rỗng trong schema riêng và dữ liệu thật nằm ở
-/// `public` kèm `tenant_id`.
+/// sinh SQL có tên schema `"public"` cứng. Core-api cũng đã được sửa để provision
+/// vào `public` + `tenant_id` (xem `admin-tenants.controller.ts`), nhưng **tenant
+/// tạo trước bản sửa** vẫn còn `db_schema_name` trỏ một schema riêng để trống
+/// trong khi dữ liệu thật nằm ở `public`. Fallback dưới đây giữ các tenant di sản
+/// đó đăng nhập được; có thể xoá khi không còn tenant nào như vậy.
 ///
 /// Rust đọc theo schema khai trong `"Tenant"`, đúng thiết kế; nhưng dữ liệu
 /// provision bằng core-api sẽ không đăng nhập được. Fallback ở đây chỉ bật khi
