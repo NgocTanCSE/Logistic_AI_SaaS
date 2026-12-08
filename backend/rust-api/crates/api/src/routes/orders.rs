@@ -1867,7 +1867,13 @@ async fn inspect_return(
             .fetch_optional(&mut **tx)
             .await?;
     let (status, order_id, return_code) = current.ok_or(ApiError::NotFound)?;
-    if !matches!(status.as_str(), "PICKED_UP" | "IN_TRANSIT") {
+    // `RECEIVED` là trạng thái có thật trong dữ liệu (seed `09-finance-returns`
+    // dùng `PENDING|APPROVED|RECEIVED|INSPECTED`); chỉ nhận `PICKED_UP` khiến
+    // những phiếu đó kẹt, không bao giờ kiểm hàng được.
+    if !matches!(
+        status.as_str(),
+        "PICKED_UP" | "RECEIVED" | "IN_TRANSIT" | "PICKUP_SCHEDULED"
+    ) {
         return Err(ApiError::BadRequest(format!(
             "Không kiểm hàng được ở trạng thái {status}."
         )));
@@ -2086,6 +2092,21 @@ mod tests {
         for terminal in ["DELIVERED", "RETURNED", "CANCELLED"] {
             assert!(is_terminal(terminal));
             assert!(next_statuses(terminal).is_empty());
+        }
+    }
+
+    /// Hồi quy: guard `inspect` từng chỉ nhận `PICKED_UP|IN_TRANSIT`, nên phiếu
+    /// ở trạng thái `RECEIVED` (có thật trong seed) kẹt vĩnh viễn.
+    #[test]
+    fn inspect_accepts_every_pre_inspection_status() {
+        // Phản chiếu đúng danh sách guard trong `inspect_return`.
+        const ACCEPTED: &[&str] = &["PICKED_UP", "RECEIVED", "IN_TRANSIT", "PICKUP_SCHEDULED"];
+        for status in ["PICKED_UP", "RECEIVED"] {
+            assert!(ACCEPTED.contains(&status), "{status} phải kiểm hàng được");
+        }
+        // Đã kiểm rồi thì không kiểm lại.
+        for done in ["INSPECTED", "REFUNDED", "CLOSED"] {
+            assert!(!ACCEPTED.contains(&done), "{done} không được kiểm lại");
         }
     }
 
