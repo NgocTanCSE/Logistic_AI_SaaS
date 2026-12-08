@@ -82,11 +82,13 @@ async fn guard(
 struct Query0 {
     #[serde(default)]
     period: String,
-    #[serde(default)]
+    // Nest đọc `@Query("groupBy")`; thiếu `rename` thì serde tìm `group_by` và
+    // tham số `?groupBy=vehicle` rơi mất ⇒ mọi request âm thầm gom theo kho.
+    #[serde(default, rename = "groupBy", alias = "group_by")]
     group_by: String,
     #[serde(default)]
     action: String,
-    #[serde(default)]
+    #[serde(default, rename = "actorEmail", alias = "actor_email")]
     actor_email: String,
     #[serde(default = "default_page")]
     page: i64,
@@ -161,10 +163,16 @@ fn iso(value: DbTime) -> String {
     value.to_rfc3339()
 }
 
+/// Timezone dùng khi tenant chưa cấu hình (hoặc cấu hình hỏng).
+///
+/// VN không có DST nên một hằng số là đủ; mọi mốc "hôm nay" phải neo theo đây,
+/// không theo UTC của session Postgres.
+const DEFAULT_TIMEZONE: &str = "Asia/Ho_Chi_Minh";
+
 /// Cấu hình mặc định, khớp `DEFAULT_SETTINGS` trong Nest.
 fn default_settings() -> Map<String, Value> {
     json!({
-        "timezone": "Asia/Ho_Chi_Minh",
+        "timezone": DEFAULT_TIMEZONE,
         "currency": "VND",
         "locale": "vi-VN",
         "address": "",
@@ -210,6 +218,65 @@ fn parse_settings(raw: Option<&str>) -> Map<String, Value> {
     }
 
     settings
+}
+
+/// Timezone chỉ được chứa ký tự của tên IANA (`Asia/Ho_Chi_Minh`,
+/// `Etc/GMT+7`) và dấu `UTC`. Bind tham số vốn đã chống injection, nhưng chặn
+/// sớm để thông điệp lỗi rõ ràng thay vì lỗi SQL khó hiểu ở tầng driver.
+fn valid_timezone(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '+' || c == '-')
+}
+
+/// Mốc bắt đầu "hôm nay" **theo timezone của tenant**, bind vào `$1`.
+///
+/// `date_trunc('day', now())` cắt ngày theo timezone của session Postgres
+/// (UTC), nên từ 00:00–07:00 giờ VN nó vẫn trả ngày hôm qua ⇒ KPI "hôm nay"
+/// sai suốt 7 tiếng mỗi ngày. `now() AT TIME ZONE $1` đổi sang giờ tường (không
+/// kèm offset) tại tz tenant, `date_trunc` cắt ngày theo giờ tường đó, rồi
+/// `AT TIME ZONE $1` lần nữa quy về `timestamptz` để so với cột lưu UTC.
+const DAY_START_SQL: &str = "(date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $1)";
+
+/// Timezone của tenant, đã kiểm để bind được vào `DAY_START_SQL`.
+///
+/// Thiếu tenant/thiếu cấu hình hay giá trị rác đều rơi về mặc định thay vì
+/// làm hỏng cả dashboard — người dùng vẫn cần thấy số liệu.
+async fn tenant_timezone(
+    tx: &mut sqlx::Transaction<'static, Postgres>,
+    tenant_id: &str,
+) -> Result<String, ApiError> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as(r#"SELECT settings_json FROM "Tenant" WHERE id = $1 LIMIT 1"#)
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let settings = parse_settings(row.and_then(|(settings_json,)| settings_json).as_deref());
+    let candidate = settings
+        .get("timezone")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_TIMEZONE);
+
+    if !valid_timezone(candidate) {
+        return Ok(DEFAULT_TIMEZONE.to_string());
+    }
+
+    // Đúng bộ ký tự vẫn có thể là tên tz không tồn tại (`Asia/Ho_Chi_Minhh`);
+    // Postgres sẽ ném lỗi ở **mọi** câu count. Dò một lần để rơi về mặc định
+    // thay vì biến cả dashboard thành 500.
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+            .bind(candidate)
+            .fetch_one(&mut **tx)
+            .await?;
+
+    Ok(if known {
+        candidate.to_string()
+    } else {
+        DEFAULT_TIMEZONE.to_string()
+    })
 }
 
 fn settings_response(
@@ -725,12 +792,30 @@ async fn count(tx: &mut sqlx::Transaction<'static, Postgres>, sql: &str) -> Resu
         .await?)
 }
 
+/// Như `count` nhưng bind timezone tenant vào `$1` — dùng cho câu có
+/// `DAY_START_SQL`.
+async fn count_tz(
+    tx: &mut sqlx::Transaction<'static, Postgres>,
+    sql: &str,
+    timezone: &str,
+) -> Result<i64, ApiError> {
+    Ok(sqlx::query_scalar::<_, i64>(sql)
+        .bind(timezone)
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
 /// Trạng thái xe được tính là "đang hoạt động" trong dashboard.
 ///
 /// Bảng `vehicles` chỉ có `AVAILABLE|IN_USE|MAINTENANCE`; **không** có `ACTIVE`.
 /// Nest (và bản Rust cũ) lọc `status = 'ACTIVE'` nên con số luôn bằng 0. Danh
 /// sách đặt ở đây để test và SQL dùng cùng một nguồn.
 const ACTIVE_VEHICLE_STATUSES: &[&str] = &["AVAILABLE", "IN_USE"];
+
+/// Trạng thái wave đang mở. `wave_picking` chỉ có `ALLOCATING|READY` (wave tạo ở
+/// `ALLOCATING`, cấp phát xong đổi `READY` — xem `tenant_wms_ops.rs`), **không**
+/// có `ALLOCATED`/`PICKING`. Đặt ở đây để test và SQL dùng cùng một nguồn.
+const ACTIVE_WAVE_STATUSES: &[&str] = &["ALLOCATING", "READY"];
 
 async fn dashboard_stats(
     _state: State<AppState>,
@@ -744,6 +829,9 @@ async fn dashboard_stats(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
+    // Mọi mốc "hôm nay" neo theo timezone tenant, không theo UTC của session.
+    let timezone = tenant_timezone(tx, &user.0.tenant_id).await?;
+
     let total_orders = count(tx, "SELECT count(*) FROM orders WHERE deleted_at IS NULL").await?;
 
     let open_orders = count(
@@ -752,15 +840,19 @@ async fn dashboard_stats(
            ('NEW','UNASSIGNED','PENDING_PICKUP','PICKING','PACKED','IN_TRANSIT','OUT_FOR_DELIVERY')"#,
     )
     .await?;
-    let orders_today = count(
+    let orders_today = count_tz(
         tx,
-        "SELECT count(*) FROM orders WHERE created_at >= date_trunc('day', now()) AND deleted_at IS NULL",
+        &format!("SELECT count(*) FROM orders WHERE created_at >= {DAY_START_SQL} AND deleted_at IS NULL"),
+        &timezone,
     )
     .await?;
-    let delivered_today = count(
+    let delivered_today = count_tz(
         tx,
-        r#"SELECT count(*) FROM orders WHERE status = 'DELIVERED'
-           AND updated_at >= date_trunc('day', now()) AND deleted_at IS NULL"#,
+        &format!(
+            r#"SELECT count(*) FROM orders WHERE status = 'DELIVERED'
+           AND updated_at >= {DAY_START_SQL} AND deleted_at IS NULL"#
+        ),
+        &timezone,
     )
     .await?;
     let active_trips = count(
@@ -789,9 +881,16 @@ async fn dashboard_stats(
     .await?;
     let total_vehicles =
         count(tx, "SELECT count(*) FROM vehicles WHERE deleted_at IS NULL").await?;
+    // `wave_picking` chỉ có `ALLOCATING|READY` (`tenant_wms_ops.rs`: wave tạo ở
+    // `ALLOCATING`, cấp phát xong đổi `READY`). Lọc `ALLOCATED`/`PICKING` — hai
+    // trạng thái không tồn tại — khiến bộ lọc trông như đang đếm thêm nhóm
+    // nhưng thực tế không bao giờ khớp; bỏ đi để SQL nói đúng sự thật.
     let active_waves = count(
         tx,
-        r#"SELECT count(*) FROM wave_picking WHERE status IN ('ALLOCATED','READY','PICKING')"#,
+        &format!(
+            "SELECT count(*) FROM wave_picking WHERE status IN ({})",
+            sql_list(ACTIVE_WAVE_STATUSES)
+        ),
     )
     .await?;
     let sos_open = count(
@@ -848,11 +947,15 @@ async fn dashboard_stats(
     .await?;
 
     // Nest lọc chi phí **trong ngày** (`createdAt >= startOfDay`), không phải
-    // trong tháng; `revenueMonth` mới là tổng hoá đơn chưa PAID/VOID.
-    let cost_month: f64 = sqlx::query_scalar(
+    // trong tháng; `revenueMonth` mới là tổng hoá đơn chưa PAID/VOID. Tên
+    // `costMonth` giữ nguyên để không phá consumer, nhưng mốc ngày phải theo
+    // timezone tenant như các KPI "hôm nay" khác (Nest dùng `setHours`, tức giờ
+    // của process — Rust chọn tz tenant cho nhất quán).
+    let cost_month: f64 = sqlx::query_scalar(&format!(
         "SELECT COALESCE(sum(amount), 0)::float8 FROM driver_expenses \
-         WHERE created_at >= date_trunc('day', now())",
-    )
+         WHERE created_at >= {DAY_START_SQL}"
+    ))
+    .bind(&timezone)
     .fetch_one(&mut **tx)
     .await?;
 
@@ -998,6 +1101,45 @@ async fn report_summary(
     })))
 }
 
+/// Gom `(order_id, vehicle_id, late)` của nhóm `groupBy=vehicle` thành các dòng
+/// `(vehicle_id, late, count)`.
+///
+/// Tách khỏi SQL để test được: `deliveries` không unique trên `order_id`, và
+/// Nest (`TenantReportsController.onTime`) gom **theo đơn** — một đơn đi qua hai
+/// xe được tính ở cả hai nhóm (tổng nhóm có thể > số đơn, đúng ý đồ), còn đơn
+/// không chuyến nào có xe mới rơi vào nhóm "Chưa gán xe".
+fn bucket_vehicle_rows(
+    pairs: Vec<(String, Option<String>, bool)>,
+) -> Vec<(Option<String>, bool, i64)> {
+    let mut per_order: std::collections::BTreeMap<
+        String,
+        (bool, std::collections::BTreeSet<String>),
+    > = std::collections::BTreeMap::new();
+    for (order_id, vehicle_id, late) in pairs {
+        let entry = per_order
+            .entry(order_id)
+            .or_insert((late, Default::default()));
+        // Mọi dòng của cùng một đơn mang cùng cờ `late` (cùng hai cột thời gian),
+        // gán lại chỉ để kết quả không phụ thuộc thứ tự dòng trả về.
+        entry.0 = late;
+        if let Some(vehicle_id) = vehicle_id {
+            entry.1.insert(vehicle_id);
+        }
+    }
+
+    let mut rows: Vec<(Option<String>, bool, i64)> = Vec::new();
+    for (_, (late, vehicles)) in per_order {
+        if vehicles.is_empty() {
+            rows.push((None, late, 1));
+        } else {
+            for vehicle_id in vehicles {
+                rows.push((Some(vehicle_id), late, 1));
+            }
+        }
+    }
+    rows
+}
+
 async fn report_on_time(
     _state: State<AppState>,
     user: AuthUser,
@@ -1033,22 +1175,30 @@ async fn report_on_time(
         .fetch_all(&mut **tx)
         .await?
     } else if group == "vehicle" {
-        sqlx::query_as(
-            r#"SELECT t.vehicle_id,
+        // `deliveries` không unique trên `order_id`: đơn giao lại ở hai chuyến có
+        // hai bản ghi, nên `count(*)` trên JOIN thường đếm đơn đó hai lần (tổng
+        // nhóm > số đơn). Ở đây lấy cặp (đơn, xe) **distinct** rồi gom theo đơn
+        // trong Rust: mỗi đơn vào nhóm xe của mọi chuyến nó đi qua, và chỉ vào
+        // "Chưa gán xe" khi **không** chuyến nào có xe — đúng `onTime()` của Nest.
+        //
+        // `LEFT JOIN` là bắt buộc: đơn `DELIVERED` không có bản ghi `deliveries`
+        // (hoặc chuyến chưa gán xe) vẫn phải xuất hiện, trước đây bị loại hẳn.
+        let pairs: Vec<(String, Option<String>, bool)> = sqlx::query_as(
+            r#"SELECT DISTINCT o.id, t.vehicle_id,
                       (o.actual_delivery_time IS NOT NULL AND o.estimated_delivery_date IS NOT NULL
-                       AND o.actual_delivery_time > o.estimated_delivery_date) AS late,
-                      count(*)::int8
+                       AND o.actual_delivery_time > o.estimated_delivery_date) AS late
                FROM orders o
-               JOIN deliveries d ON d.order_id = o.id
-               JOIN trips t ON t.id = d.trip_id
+               LEFT JOIN deliveries d ON d.order_id = o.id
+               LEFT JOIN trips t ON t.id = d.trip_id
                WHERE o.status = 'DELIVERED' AND o.created_at >= $1 AND o.created_at < $2
-                 AND o.deleted_at IS NULL
-               GROUP BY 1, 2"#,
+                 AND o.deleted_at IS NULL"#,
         )
         .bind(start)
         .bind(end)
         .fetch_all(&mut **tx)
-        .await?
+        .await?;
+
+        bucket_vehicle_rows(pairs)
     } else {
         // Schema không có đường order → warehouse; gom một nhóm như Nest.
         let (total, late): (i64, i64) = sqlx::query_as(
@@ -1678,5 +1828,95 @@ mod tests {
     fn sql_status_list_quotes_values() {
         assert_eq!(sql_list(&["AVAILABLE", "IN_USE"]), "'AVAILABLE','IN_USE'");
         assert_eq!(sql_list(&["a'b"]), "'a''b'");
+    }
+
+    /// `wave_picking` chỉ có hai trạng thái (`ALLOCATING` khi tạo, `READY` sau khi
+    /// cấp phát). Hồi quy: bộ lọc từng chứa `ALLOCATED`/`PICKING` — không tồn tại
+    /// nên không bao giờ khớp, chỉ gây hiểu nhầm là đang đếm thêm nhóm.
+    #[test]
+    fn active_wave_statuses_are_the_ones_wms_ops_writes() {
+        assert_eq!(ACTIVE_WAVE_STATUSES, &["ALLOCATING", "READY"]);
+        for missing in ["ALLOCATED", "PICKING", "COMPLETED", "CANCELLED"] {
+            assert!(
+                !ACTIVE_WAVE_STATUSES.contains(&missing),
+                "{missing} không phải trạng thái wave_picking đang mở"
+            );
+        }
+        assert_eq!(sql_list(ACTIVE_WAVE_STATUSES), "'ALLOCATING','READY'",);
+    }
+
+    /// Timezone bind vào `DAY_START_SQL` phải là tên IANA hợp lệ; giá trị rác
+    /// hoặc chuỗi có ký tự lạ rơi về mặc định thay vì làm hỏng câu SQL.
+    #[test]
+    fn valid_timezone_accepts_iana_names_only() {
+        assert!(valid_timezone("Asia/Ho_Chi_Minh"));
+        assert!(valid_timezone("Etc/GMT+7"));
+        assert!(valid_timezone("UTC"));
+        assert!(!valid_timezone(""));
+        assert!(!valid_timezone("Asia/Ho Chi Minh"));
+        assert!(!valid_timezone("Asia/Ho_Chi_Minh'; DROP TABLE orders; --"));
+        assert!(!valid_timezone("Asia/../etc"));
+        assert!(!valid_timezone(&"a".repeat(65)));
+    }
+
+    /// Mốc "hôm nay" phải cắt ngày theo tz tenant, không theo UTC của session:
+    /// `now() AT TIME ZONE $1` → `date_trunc` → `AT TIME ZONE $1` quy lại
+    /// `timestamptz` để so được với cột lưu UTC.
+    #[test]
+    fn day_start_sql_anchors_on_tenant_timezone() {
+        assert_eq!(
+            DAY_START_SQL,
+            "(date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $1)"
+        );
+        // Timezone là **tham số** `$1`, không nhúng literal vào SQL — bind an toàn
+        // và Postgres còn kiểm được tên tz.
+        assert!(DAY_START_SQL.contains("now() AT TIME ZONE $1"));
+        // Không phải dạng cắt ngày theo UTC của session (lỗi cũ).
+        assert!(!DAY_START_SQL.contains("date_trunc('day', now())"));
+    }
+
+    /// Hồi quy `groupBy=vehicle`: đơn có hai bản ghi `deliveries` (giao lại hai
+    /// chuyến cùng xe) chỉ đếm **một** lần, đơn không có chuyến vẫn vào nhóm
+    /// "Chưa gán xe" thay vì biến mất, và đơn đi hai xe khác nhau được tính ở cả
+    /// hai nhóm như Nest.
+    #[test]
+    fn vehicle_buckets_dedupe_orders_and_keep_unassigned() {
+        let rows = bucket_vehicle_rows(vec![
+            // Cùng đơn, cùng xe, hai chuyến → đếm 1.
+            ("o1".into(), Some("v1".into()), false),
+            ("o1".into(), Some("v1".into()), false),
+            // Đơn không có bản ghi deliveries / chuyến chưa gán xe.
+            ("o2".into(), None, true),
+            // Đơn đi hai xe → có mặt ở cả hai nhóm.
+            ("o3".into(), Some("v1".into()), false),
+            ("o3".into(), Some("v2".into()), false),
+        ]);
+
+        let count = |rows: &[(Option<String>, bool, i64)], vehicle: Option<&str>, late: bool| {
+            rows.iter()
+                .filter(|(id, row_late, _)| id.as_deref() == vehicle && *row_late == late)
+                .map(|(_, _, value)| *value)
+                .sum::<i64>()
+        };
+
+        assert_eq!(count(&rows, Some("v1"), false), 2); // o1 + o3, không phải 3
+        assert_eq!(count(&rows, Some("v2"), false), 1);
+        assert_eq!(count(&rows, None, true), 1);
+        assert_eq!(count(&rows, None, false), 0);
+        // 3 đơn × (số xe của đơn) = 4 dòng, và không đơn nào bị mất.
+        assert_eq!(rows.len(), 4);
+    }
+
+    /// `?groupBy=` (camelCase, như Nest) phải được serde đọc — từng bị rơi vì
+    /// field khai `group_by` mà không có `rename`.
+    #[test]
+    fn query_reads_camel_case_params() {
+        let query: Query0 = serde_json::from_str(r#"{"groupBy":"vehicle","actorEmail":"a@b.vn"}"#)
+            .expect("query parse");
+        assert_eq!(query.group_by, "vehicle");
+        assert_eq!(query.actor_email, "a@b.vn");
+
+        let snake: Query0 = serde_json::from_str(r#"{"group_by":"driver"}"#).expect("query parse");
+        assert_eq!(snake.group_by, "driver");
     }
 }
