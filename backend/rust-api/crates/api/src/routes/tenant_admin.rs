@@ -512,7 +512,9 @@ async fn billing_overview(
         ("i.tenant_id = $1", Some(user.0.tenant_id.clone()))
     };
 
-    let limit = query.limit.clamp(1, 200);
+    // Nest `take = Number(limit || 20)` không clamp — clamp 200 lệch khi
+    // system_audit_logs > 200.
+    let limit = query.limit.max(1);
     let offset = (query.page.max(1) - 1) * limit;
 
     let total: i64 = sqlx::query_scalar(&format!(
@@ -1074,7 +1076,9 @@ async fn list_audit_logs(
     require_admin_or(&user, Permission::AuditLogsRead)?;
     let mut tx = public_tx(&state).await?;
 
-    let limit = query.limit.clamp(1, 200);
+    // Nest `take = Number(limit || 20)` không clamp — clamp 200 lệch khi
+    // system_audit_logs > 200.
+    let limit = query.limit.max(1);
     let offset = (query.page.max(1) - 1) * limit;
 
     let rows: Vec<AuditRow> = sqlx::query_as(
@@ -1101,14 +1105,16 @@ async fn list_audit_logs(
     .await?;
 
     let items: Vec<Value> = rows.iter().map(audit_json).collect();
-    Ok(page(
-        items,
-        total,
-        &PageQuery {
-            page: query.page,
-            limit,
+    // `meta` dùng limit không clamp cho khớp Nest.
+    Ok(Json(json!({
+        "data": items,
+        "meta": {
+            "total": total,
+            "page": query.page.max(1),
+            "limit": limit,
+            "totalPages": if total == 0 { 0 } else { (total + limit - 1) / limit },
         },
-    ))
+    })))
 }
 
 /// `GET /admin/audit-logs/actions`.

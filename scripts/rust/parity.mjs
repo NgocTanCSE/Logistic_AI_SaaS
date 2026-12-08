@@ -76,6 +76,9 @@ const GET_PATHS = [
   '/logistics/finance/expenses?limit=5000',
   '/logistics/ai/feedbacks?limit=5000',
   '/client/returns?limit=5000',
+  // Audit logs: Nest take không clamp, Rust từng clamp 200.
+  '/admin/audit-logs?limit=5000',
+  '/tenant/audit-logs?limit=5000',
   '/branches?limit=200',
   '/clients?limit=200',
   '/inventory?limit=20',

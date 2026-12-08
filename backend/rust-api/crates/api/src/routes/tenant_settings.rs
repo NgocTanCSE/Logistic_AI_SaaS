@@ -685,7 +685,8 @@ async fn list_audit_logs(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let limit = query.limit.clamp(1, 200);
+    // Nest `take = Number(limit || 20)` không clamp — tựa audit platform.
+    let limit = query.limit.max(1);
     let offset = (query.page.max(1) - 1) * limit;
 
     let rows: Vec<AuditRow> = sqlx::query_as(
