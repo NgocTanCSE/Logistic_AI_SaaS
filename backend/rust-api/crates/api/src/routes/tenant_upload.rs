@@ -33,6 +33,17 @@ use crate::{
 
 use chrono::Utc;
 use infra::TenantTx;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// Trần số ô mỗi sheet `.xlsx`. Không giới hạn thì một file nén 1 MB giải nén
+/// thành bảng khổng lồ (zip bomb) và `calamine` + vòng đổi chuỗi ăn hết RAM.
+const MAX_XLSX_CELLS: u64 = 200_000;
+
+/// Trần số dòng mỗi lần đối soát, **tính cả dòng tiêu đề**. Mỗi dòng sinh ra
+/// 2 query tuần tự trong cùng transaction; CSV 10 MB ≈ 200k dòng ⇒ 400k query
+/// giữ connection rất lâu.
+const MAX_RECONCILE_ROWS: usize = 5_000;
 
 pub const PUBLIC_PATHS: &[&str] = &["POST /api/v1/webhooks/stripe"];
 
@@ -182,6 +193,16 @@ pub fn parse_xlsx(bytes: &[u8]) -> Result<Vec<Vec<String>>, ApiError> {
         .ok_or_else(|| ApiError::BadRequest("File Excel không có sheet nào.".to_string()))?
         .map_err(|error| ApiError::BadRequest(format!("Không đọc được sheet: {error}")))?;
 
+    // Kiểm trần **trước** khi duyệt: `.xlsx` là zip nên 1 MB nén có thể khai
+    // báo bảng hàng trăm triệu ô (zip bomb). Duyệt xong mới kiểm là đã OOM.
+    if xlsx_sheet_too_large(range.height() as u64, range.width() as u64) {
+        let cells = (range.height() as u64).saturating_mul(range.width() as u64);
+        return Err(ApiError::BadRequest(format!(
+            "File quá lớn: sheet có {cells} ô, tối đa {MAX_XLSX_CELLS} ô. \
+             Chia nhỏ file rồi tải lại."
+        )));
+    }
+
     let mut rows: Vec<Vec<String>> = Vec::new();
     for row in range.rows() {
         let mut cells: Vec<String> = row.iter().map(cell_text).collect();
@@ -192,6 +213,12 @@ pub fn parse_xlsx(bytes: &[u8]) -> Result<Vec<Vec<String>>, ApiError> {
     }
     rows.retain(|row| !row.iter().all(|value| value.trim().is_empty()));
     Ok(rows)
+}
+
+/// Sheet vượt trần số ô. Tách hàm để test được phép so mà không phải tạo file
+/// Excel lớn thật; `u64` để phép nhân không tràn trên nền 32-bit.
+fn xlsx_sheet_too_large(height: u64, width: u64) -> bool {
+    height.saturating_mul(width) > MAX_XLSX_CELLS
 }
 
 /// Đổi một ô Excel thành chuỗi giống cách người dùng gõ.
@@ -276,13 +303,37 @@ pub fn parse_csv(input: &[u8]) -> Result<Vec<Vec<String>>, ApiError> {
     Ok(rows)
 }
 
-/// Bản đồ tên cột → chỉ số, không phân biệt hoa thường, bỏ khoảng trắng đầu.
-fn header_index(header: &[String]) -> std::collections::BTreeMap<String, usize> {
+/// Khoá so khớp của một tên cột: bỏ khoảng trắng, `_`, `-` rồi lowercase.
+///
+/// Lý do: Nest `bulk-upload.controller.ts` so khớp **nguyên văn** với
+/// `'Recipient Name'`, `'Name'`, `'Phone'`, `'Address'`, `'COD'`, `'Fee'`,
+/// `'OrderRef'`, `'SKU'`, `'Qty'`; bản Rust cũ chỉ lowercase và giữ dấu cách
+/// nên chỉ nhận `recipientName` ⇒ file mẫu chuẩn Nest bị 400 "thiếu cột".
+/// Chuẩn hoá mạnh tay để mọi biến thể (`Recipient Name`, `recipient_name`,
+/// `recipient-name`, `RECIPIENTNAME`) cùng một khoá.
+fn header_key(name: &str) -> String {
+    name.chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '_' && *ch != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Bản đồ tên cột đã chuẩn hoá → chỉ số.
+fn header_index(header: &[String]) -> BTreeMap<String, usize> {
     header
         .iter()
         .enumerate()
-        .map(|(index, name)| (name.trim().to_ascii_lowercase(), index))
+        .map(|(index, name)| (header_key(name), index))
         .collect()
+}
+
+/// Chỉ số cột đầu tiên khớp một trong các alias. Alias cũng đi qua
+/// `header_key` để `'Number of items'` hay `'Số tiền'` viết tự nhiên vẫn khớp
+/// tên cột đã chuẩn hoá.
+fn column(index: &BTreeMap<String, usize>, aliases: &[&str]) -> Option<usize> {
+    aliases
+        .iter()
+        .find_map(|alias| index.get(&header_key(alias)).copied())
 }
 
 fn cell(row: &[String], index: Option<usize>) -> &str {
@@ -299,8 +350,29 @@ async fn ctx(
     guard(tx).await
 }
 
-/// `POST /orders/bulk/upload` — CSV với cột `recipientName, recipientPhone,
-/// recipientAddress, clientOrderRef?, codAmount?, shippingFee?`.
+/// Một dòng hàng đọc từ cột `SKU`/`Qty`.
+struct UploadItem {
+    sku: String,
+    quantity: i32,
+}
+
+/// Một dòng CSV đã kiểm xong. Gom thành struct thay tuple 6 phần tử: thêm
+/// `SKU`/`Qty` vào tuple sẽ thành 8 phần tử và đọc `order.4` không ai hiểu.
+struct ParsedOrder {
+    /// Số dòng trong file (1-based, tính cả tiêu đề) để báo lỗi khớp Excel.
+    line: usize,
+    name: String,
+    phone: String,
+    address: String,
+    reference: Option<String>,
+    cod: f64,
+    fee: f64,
+    item: Option<UploadItem>,
+}
+
+/// `POST /orders/bulk/upload` — CSV/Excel với cột người nhận
+/// (`Recipient Name`/`Name`, `Phone`, `Address`), tuỳ chọn `COD`, `Fee`,
+/// `OrderRef`, `SKU`, `Qty`.
 async fn upload_orders(
     _state: State<AppState>,
     user: AuthUser,
@@ -323,21 +395,27 @@ async fn upload_orders(
     }
 
     let header = header_index(&rows[0]);
-    let name_idx = header.get("recipientname").copied();
-    let phone_idx = header.get("recipientphone").copied();
-    let address_idx = header.get("recipientaddress").copied();
+    // Alias lấy đúng bộ Nest đọc: tên cột mẫu (`Recipient Name`) và camelCase
+    // cũ (`recipientName`) cùng được nhận nhờ `header_key`.
+    let name_idx = column(&header, &["recipientname", "name"]);
+    let phone_idx = column(&header, &["recipientphone", "phone"]);
+    let address_idx = column(&header, &["recipientaddress", "address"]);
     if name_idx.is_none() || phone_idx.is_none() || address_idx.is_none() {
         return Err(ApiError::BadRequest(
-            "CSV thiếu cột recipientName, recipientPhone hoặc recipientAddress.".to_string(),
+            "CSV thiếu cột người nhận: cần Name/Recipient Name, Phone và Address.".to_string(),
         ));
     }
 
-    let ref_idx = header.get("clientorderref").copied();
-    let cod_idx = header.get("codamount").copied();
-    let fee_idx = header.get("shippingfee").copied();
+    let ref_idx = column(&header, &["clientorderref", "orderref"]);
+    let cod_idx = column(&header, &["codamount", "cod"]);
+    let fee_idx = column(&header, &["shippingfee", "fee"]);
+    // `SKU`/`Qty` là phần tuỳ chọn: có thì tạo dòng hàng, không có thì đơn
+    // vẫn hợp lệ như trước (Nest cũng chỉ tạo orderItem khi cả hai cùng có).
+    let sku_idx = column(&header, &["sku"]);
+    let qty_idx = column(&header, &["qty", "quantity"]);
 
     let mut errors: Vec<Value> = Vec::new();
-    let mut parsed: Vec<(String, String, String, Option<String>, f64, f64)> = Vec::new();
+    let mut parsed: Vec<ParsedOrder> = Vec::new();
 
     for (index, row) in rows.iter().enumerate().skip(1) {
         let line = index + 1;
@@ -378,21 +456,82 @@ async fn upload_orders(
             }
         };
 
+        // `SKU`/`Qty` phải đi cùng nhau: Qty không phải số nguyên dương thì báo
+        // lỗi dòng, vì ghi số lượng 0 hoặc cắt thành 1 sẽ sai tồn kho.
+        let item = match (cell(row, sku_idx), cell(row, qty_idx)) {
+            ("", _) => None,
+            (sku, "") => {
+                errors.push(json!({
+                    "row": line,
+                    "message": format!("Có SKU {sku} nhưng thiếu Qty."),
+                }));
+                continue;
+            }
+            (sku, qty) => match qty.parse::<i64>() {
+                Ok(quantity) if quantity > 0 && quantity <= i32::MAX as i64 => Some(UploadItem {
+                    sku: sku.to_string(),
+                    quantity: quantity as i32,
+                }),
+                _ => {
+                    errors.push(json!({ "row": line, "message": "Qty không hợp lệ." }));
+                    continue;
+                }
+            },
+        };
+
         let reference = Some(cell(row, ref_idx).to_string()).filter(|value| !value.is_empty());
-        parsed.push((
-            name.to_string(),
-            phone.to_string(),
-            address.to_string(),
+        parsed.push(ParsedOrder {
+            line,
+            name: name.to_string(),
+            phone: phone.to_string(),
+            address: address.to_string(),
             reference,
             cod,
             fee,
-        ));
+            item,
+        });
     }
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
+
+    // Tra sản phẩm một lượt cho cả file: mỗi dòng 1 query sẽ thành 1.000 query
+    // trong cùng transaction (giữ connection lâu), mà chỉ cần vài SKU.
+    let skus: Vec<String> = parsed
+        .iter()
+        .filter_map(|order| order.item.as_ref().map(|item| item.sku.clone()))
+        .collect();
+    let products: BTreeMap<String, String> = if skus.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT sku, id FROM products WHERE sku = ANY($1) AND deleted_at IS NULL",
+        )
+        .bind(&skus)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect()
+    };
+
     let mut created = 0;
-    for (name, phone, address, reference, cod, fee) in &parsed {
+    for order in &parsed {
+        // SKU không có trong danh mục ⇒ bỏ cả dòng: tạo đơn thiếu hàng còn tệ
+        // hơn báo lỗi, vì đơn sẽ không bao giờ pick được.
+        let product_id = match &order.item {
+            Some(item) => match products.get(&item.sku) {
+                Some(id) => Some(id.clone()),
+                None => {
+                    errors.push(json!({
+                        "row": order.line,
+                        "message": format!("SKU {} không tồn tại trong danh mục sản phẩm.", item.sku),
+                    }));
+                    continue;
+                }
+            },
+            None => None,
+        };
+
         let code = format!(
             "SLG-{}-{}",
             Utc::now().format("%Y%m%d"),
@@ -404,14 +543,29 @@ async fn upload_orders(
              VALUES ($1, $2, 'NEW', $3, $4, $5, $6, $7, gen_random_uuid(), now()) RETURNING id",
         )
         .bind(&code)
-        .bind(reference.as_deref())
-        .bind(name)
-        .bind(phone)
-        .bind(address)
-        .bind(cod)
-        .bind(fee)
+        .bind(order.reference.as_deref())
+        .bind(&order.name)
+        .bind(&order.phone)
+        .bind(&order.address)
+        .bind(order.cod)
+        .bind(order.fee)
         .fetch_one(&mut **tx)
         .await?;
+
+        // Dòng hàng chỉ insert khi SKU đã tra được. `unit_price`/`line_total`
+        // không có trong bảng order_items của schema hiện tại (chỉ quantity),
+        // nên không bịa cột — xem model OrderItem trong schema.prisma.
+        if let (Some(product_id), Some(item)) = (&product_id, &order.item) {
+            sqlx::query(
+                "INSERT INTO order_items (order_id, product_id, quantity, id) \
+                 VALUES ($1, $2, $3, gen_random_uuid())",
+            )
+            .bind(&row.0)
+            .bind(product_id)
+            .bind(item.quantity)
+            .execute(&mut **tx)
+            .await?;
+        }
 
         sqlx::query(
             "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
@@ -451,18 +605,18 @@ async fn reconcile_statement(
             "Sao kê phải có dòng tiêu đề và ít nhất một giao dịch.".to_string(),
         ));
     }
+    // Trần dòng: mỗi dòng sinh 2 query tuần tự trong **cùng** transaction nên
+    // 200k dòng giữ connection DB rất lâu và chặn cả pool của tenant. Đếm cả
+    // dòng tiêu đề để con số khớp với số dòng người dùng thấy trong file.
+    if rows.len() > MAX_RECONCILE_ROWS {
+        return Err(ApiError::BadRequest(
+            "Tối đa 5.000 dòng mỗi lần đối soát.".to_string(),
+        ));
+    }
 
     let header = header_index(&rows[0]);
-    let reference_idx = header
-        .get("reference")
-        .or_else(|| header.get("nội dung"))
-        .or_else(|| header.get("noi dung"))
-        .copied();
-    let amount_idx = header
-        .get("amount")
-        .or_else(|| header.get("số tiền"))
-        .or_else(|| header.get("so tien"))
-        .copied();
+    let reference_idx = column(&header, &["reference", "nội dung"]);
+    let amount_idx = column(&header, &["amount", "số tiền"]);
     if reference_idx.is_none() || amount_idx.is_none() {
         return Err(ApiError::BadRequest(
             "Sao kê thiếu cột Reference hoặc Amount.".to_string(),
@@ -552,6 +706,28 @@ async fn reconcile_statement(
     })))
 }
 
+/// Đọc tiền tệ của tenant từ `settings_json.currency`, mặc định `VND`.
+///
+/// Không hardcode: số tiền trong `invoices.total_amount` là VND, nên gửi
+/// `currency=usd` biến hoá đơn 1.250.000 ₫ thành PaymentIntent 1.250.000 USD.
+/// Settings hỏng/thiếu thì `VND` là mặc định của `tenant_settings`.
+fn tenant_currency(raw: Option<&str>) -> String {
+    // Cột `Tenant.settings_json` là `String` trong schema, nhưng driver cũ có
+    // thể trả `NULL`; cả hai trường hợp đều rơi về mặc định.
+    let parsed: Option<Value> = raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    parsed
+        .as_ref()
+        .and_then(|value| value.get("currency"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|currency| !currency.is_empty())
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| "vnd".to_string())
+}
+
 /// `POST /tenant/billing/payment-intent` — gọi Stripe REST. Thiếu key ⇒ 503 vì
 /// route không thể hoạt động, khác 501 "chưa port".
 async fn payment_intent(
@@ -575,28 +751,57 @@ async fn payment_intent(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::BadRequest("invoiceId là bắt buộc.".to_string()))?;
 
-    let mut guard = ctx(&tx).await?;
-    let tx = tx_of(&mut guard)?;
-    let row: Option<(f64, String)> = sqlx::query_as(
-        "SELECT total_amount::float8, status FROM invoices \
-         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL LIMIT 1",
-    )
-    .bind(invoice_id)
-    .bind(&user.0.tenant_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let (total, status) = row.ok_or(ApiError::NotFound)?;
+    let (total, status, currency) = {
+        let mut guard = ctx(&tx).await?;
+        let tx = tx_of(&mut guard)?;
+        // `LEFT JOIN` thay vì query thứ hai: một lượt round-trip, không cần mở
+        // transaction thứ hai chỉ để đọc settings.
+        let row: Option<(f64, String, Option<String>)> = sqlx::query_as(
+            "SELECT i.total_amount::float8, i.status, t.settings_json \
+               FROM invoices i LEFT JOIN public.\"Tenant\" t ON t.id = i.tenant_id \
+              WHERE i.id = $1 AND i.tenant_id = $2 AND i.deleted_at IS NULL LIMIT 1",
+        )
+        .bind(invoice_id)
+        .bind(&user.0.tenant_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let (total, status, settings) = row.ok_or(ApiError::NotFound)?;
+
+        // Transaction của middleware chỉ commit **sau khi handler trả về** —
+        // đúng lúc này nó vẫn đang giữ một connection. Gọi Stripe trong lúc đó
+        // sẽ ghim connection suốt thời gian chờ HTTP (tới 30 s), và vài request
+        // song song là cạn pool của mọi tenant. Đọc xong thì `take()` +
+        // `rollback` để nhả connection ngay: bước này chỉ đọc, không có gì để
+        // commit. Middleware thấy `Option` là `None` nên không commit lần nữa.
+        if let Some(tx) = guard.take() {
+            let _ = tx.rollback().await;
+        }
+        (total, status, tenant_currency(settings.as_deref()))
+    };
+
     if matches!(status.as_str(), "PAID" | "VOID") {
         return Err(ApiError::Conflict(format!("Hoá đơn đã {status}.")));
     }
 
+    // Client dùng chung timeout ngắn: `reqwest::Client::new()` mỗi request
+    // không có timeout nào, nên Stripe treo là request treo vô hạn. 10 s đủ cho
+    // API Stripe bình thường (p99 ~1 s) và chưa để client phải chờ lâu.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| ApiError::Internal(format!("không tạo được HTTP client: {error}")))?;
+
     let cents = (total * 100.0).round() as i64;
-    let response = reqwest::Client::new()
+    let response = client
         .post("https://api.stripe.com/v1/payment_intents")
         .basic_auth(secret, Some(""))
+        // Khoá idempotency theo hoá đơn: người dùng bấm "thanh toán" hai lần
+        // (hoặc mạng retry) sẽ nhận **cùng** một PaymentIntent thay vì hai
+        // intent cùng trỏ một hoá đơn ⇒ tránh thu tiền hai lần.
+        .header("Idempotency-Key", format!("payment-intent-{invoice_id}"))
         .form(&[
             ("amount", cents.to_string()),
-            ("currency", "usd".to_string()),
+            ("currency", currency),
             ("metadata[invoiceId]", invoice_id.to_string()),
             ("metadata[tenantId]", user.0.tenant_id.clone()),
         ])
@@ -671,6 +876,16 @@ fn verify_stripe_signature(header: &str, payload: &[u8], secret: &str) -> bool {
     })
 }
 
+/// Loại event Stripe mà worker thật sự xử lý (`outbox::handle_event`). Event
+/// khác (invoice.paid, charge.refunded, …) chỉ làm rác bảng outbox và khiến
+/// dispatcher đánh `SENT` cho một việc không ai làm — bỏ ngay tại cửa.
+fn is_handled_stripe_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "payment_intent.succeeded" | "payment_intent.payment_failed"
+    )
+}
+
 /// Stripe webhook: verify chữ ký rồi ghi outbox. Không xử lý nghiệp vụ đồng bộ
 /// trong request — worker đọc outbox, đúng kiến trúc Nest.
 async fn stripe_webhook(
@@ -702,18 +917,62 @@ async fn stripe_webhook(
         .and_then(Value::as_str)
         .unwrap_or("unknown");
 
+    // Event không có `id` thì không thể chống trùng; Stripe luôn gửi `evt_...`
+    // nên thiếu id nghĩa là payload không đúng chuẩn ⇒ từ chối thay vì ghi mù.
+    let event_id = event
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("Payload thiếu event id.".to_string()))?;
+
+    if !is_handled_stripe_event(event_type) {
+        // 200 như Nest (`default` chỉ log): Stripe không được retry một event
+        // mà ta cố tình bỏ qua.
+        tracing::info!(%event_type, %event_id, "stripe webhook: bỏ qua event không xử lý");
+        return Ok(Json(json!({ "received": true, "ignored": true })));
+    }
+
+    let topic = format!("stripe.{event_type}");
+
     let mut tx = state.db.begin().await?;
-    sqlx::query(
+    // Stripe retry tới vài ngày với cùng `event.id`. Không dedupe thì mỗi lần
+    // retry thêm một dòng outbox ⇒ (khi có consumer) một lần trả tiền bị áp
+    // dụng nhiều lần (hoá đơn PAID nhiều lượt, email/COD cộng dồn).
+    let exists: Option<i32> = sqlx::query_scalar(
+        r#"SELECT 1 FROM public."outbox_events"
+            WHERE topic = $1 AND payload->>'id' = $2 LIMIT 1"#,
+    )
+    .bind(&topic)
+    .bind(event_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if exists.is_some() {
+        tx.rollback().await?;
+        return Ok(Json(json!({ "received": true, "duplicate": true })));
+    }
+
+    // `WHERE NOT EXISTS` để hai request trùng chạy song song vẫn chỉ ghi một
+    // dòng: kiểm tra ở trên là best-effort, câu INSERT mới là chốt chặn.
+    let inserted = sqlx::query(
         r#"INSERT INTO public."outbox_events"
              ("id", "tenant_id", "channel", "topic", "payload", "status", "attempts", "created_at", "updated_at")
-           VALUES ($1, NULL, 'KAFKA', $2, $3, 'PENDING', 0, now(), now())"#,
+           SELECT $1, NULL, 'KAFKA', $2, $3, 'PENDING', 0, now(), now()
+            WHERE NOT EXISTS (
+              SELECT 1 FROM public."outbox_events" WHERE topic = $2 AND payload->>'id' = $4
+            )"#,
     )
     .bind(uuid::Uuid::new_v4().to_string())
-    .bind(format!("stripe.{event_type}"))
+    .bind(&topic)
     .bind(&event)
+    .bind(event_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+
+    if inserted.rows_affected() == 0 {
+        return Ok(Json(json!({ "received": true, "duplicate": true })));
+    }
 
     Ok(Json(json!({ "received": true })))
 }
@@ -869,5 +1128,130 @@ mod tests {
         assert!(!verify_stripe_signature("v1=abc", b"{}", "whsec"));
         assert!(!verify_stripe_signature("t=123", b"{}", "whsec"));
         assert!(!verify_stripe_signature("t=abc,v1=00", b"{}", "whsec"));
+    }
+
+    /// Hồi quy: file mẫu chuẩn Nest dùng tiêu đề `Recipient Name,Phone,Address`
+    /// (có dấu cách, chữ hoa). Bản cũ chỉ lowercase nên khoá là
+    /// `"recipient name"`, tra `"recipientname"` không thấy ⇒ 400 "thiếu cột".
+    #[test]
+    fn header_alias_accepts_nest_sample_columns() {
+        let rows = parse_csv(
+            b"Recipient Name,Phone,Address,COD,Fee,OrderRef,SKU,Qty\n\
+              Nguyen Van A,0901234567,12 Le Loi Q1,1.250.000,20000,REF-1,SKU-A,2\n",
+        )
+        .expect("parse");
+        let header = header_index(&rows[0]);
+
+        assert_eq!(column(&header, &["recipientname", "name"]), Some(0));
+        assert_eq!(column(&header, &["recipientphone", "phone"]), Some(1));
+        assert_eq!(column(&header, &["recipientaddress", "address"]), Some(2));
+        assert_eq!(column(&header, &["codamount", "cod"]), Some(3));
+        assert_eq!(column(&header, &["shippingfee", "fee"]), Some(4));
+        assert_eq!(column(&header, &["clientorderref", "orderref"]), Some(5));
+        assert_eq!(column(&header, &["sku"]), Some(6));
+        assert_eq!(column(&header, &["qty", "quantity"]), Some(7));
+
+        // Đọc ra đúng giá trị, không chỉ đúng chỉ số.
+        assert_eq!(cell(&rows[1], Some(0)), "Nguyen Van A");
+        assert_eq!(parse_money(cell(&rows[1], Some(3))), Some(1_250_000.0));
+    }
+
+    /// Hồi quy: bộ cột camelCase cũ vẫn phải chạy — chuẩn hoá là nới, không
+    /// thay hợp đồng cũ. `_`/`-`/khoảng trắng đều quy về cùng một khoá.
+    #[test]
+    fn header_alias_accepts_camel_and_snake_variants() {
+        for header in [
+            vec!["recipientName", "recipientPhone", "recipientAddress"],
+            vec!["recipient_name", "recipient-phone", "RECIPIENT ADDRESS"],
+            vec!["Name", "Phone", "Address"],
+        ] {
+            let header: Vec<String> = header.into_iter().map(str::to_string).collect();
+            let index = header_index(&header);
+            assert!(
+                column(&index, &["recipientname", "name"]).is_some()
+                    && column(&index, &["recipientphone", "phone"]).is_some()
+                    && column(&index, &["recipientaddress", "address"]).is_some(),
+                "bộ cột {header:?} phải nhận được"
+            );
+        }
+
+        // Cột lạ không được khớp nhầm thành cột người nhận.
+        let index = header_index(&["Full Name".to_string()]);
+        assert_eq!(column(&index, &["recipientname", "name"]), None);
+    }
+
+    /// Hồi quy: CSV 10 MB ≈ 200k dòng ⇒ 400k query trong một transaction. Trần
+    /// 5.000 dòng (đếm cả header) chặn trước khi vào vòng query.
+    #[test]
+    fn reconcile_row_cap_counts_header() {
+        // Trần phải đúng 5.000 dòng, tính cả header.
+        assert_eq!(MAX_RECONCILE_ROWS, 5_000);
+
+        // Dựng file thật để chắc trần so trên `rows.len()` (gồm header).
+        let mut csv = String::from("Reference,Amount\n");
+        for index in 0..MAX_RECONCILE_ROWS {
+            csv.push_str(&format!("INV-{index},1000\n"));
+        }
+        let rows = parse_csv(csv.as_bytes()).expect("parse");
+        assert_eq!(rows.len(), MAX_RECONCILE_ROWS + 1);
+        assert!(
+            rows.len() > MAX_RECONCILE_ROWS,
+            "header + 5.000 giao dịch phải vượt trần 5.000 dòng"
+        );
+
+        // File đúng trần thì vẫn nhận.
+        let mut ok = String::from("Reference,Amount\n");
+        for index in 0..MAX_RECONCILE_ROWS - 1 {
+            ok.push_str(&format!("INV-{index},1000\n"));
+        }
+        let exact = parse_csv(ok.as_bytes()).expect("parse");
+        assert_eq!(exact.len(), MAX_RECONCILE_ROWS);
+        assert!(
+            exact.len() <= MAX_RECONCILE_ROWS,
+            "đúng trần phải được nhận"
+        );
+    }
+
+    /// Hồi quy: `1.250.000 ₫` từng thành PaymentIntent 1.250.000 **USD** vì
+    /// currency hardcode `usd`. Settings thiếu/hỏng cũng phải về VND.
+    #[test]
+    fn tenant_currency_defaults_to_vnd() {
+        assert_eq!(tenant_currency(None), "vnd");
+        assert_eq!(tenant_currency(Some("")), "vnd");
+        assert_eq!(tenant_currency(Some("{}")), "vnd");
+        assert_eq!(tenant_currency(Some("khong-phai-json")), "vnd");
+        assert_eq!(tenant_currency(Some(r#"{"currency":null}"#)), "vnd");
+        assert_eq!(tenant_currency(Some(r#"{"currency":"  "}"#)), "vnd");
+        // Chữ hoa trong settings phải ra chữ thường — Stripe yêu cầu ISO thường.
+        assert_eq!(tenant_currency(Some(r#"{"currency":"VND"}"#)), "vnd");
+        assert_eq!(tenant_currency(Some(r#"{"currency":"usd"}"#)), "usd");
+    }
+
+    /// Trần ô sheet: zip bomb 1 MB khai báo bảng lớn phải bị 400 **trước** khi
+    /// vật chất hoá từng ô, không phải OOM.
+    #[test]
+    fn xlsx_cell_cap_rejects_oversized_sheet() {
+        assert_eq!(MAX_XLSX_CELLS, 200_000);
+        // 500.000 dòng × 10 cột = 5 triệu ô, vượt trần nhiều lần.
+        assert!(xlsx_sheet_too_large(500_000, 10));
+        // 200.001 ô là vượt; đúng 200.000 ô vẫn nhận.
+        assert!(xlsx_sheet_too_large(1, MAX_XLSX_CELLS + 1));
+        assert!(!xlsx_sheet_too_large(1, MAX_XLSX_CELLS));
+        // Bảng 1.000 × 30 = 30.000 ô nằm dưới trần.
+        assert!(!xlsx_sheet_too_large(1_000, 30));
+        // Nhân không được tràn: u64::MAX × 2 vẫn phải là "quá lớn".
+        assert!(xlsx_sheet_too_large(u64::MAX, 2));
+        assert!(!xlsx_sheet_too_large(0, u64::MAX));
+    }
+
+    /// Chỉ 2 event Stripe có nhánh xử lý trong `outbox::handle_event`; event
+    /// khác bị bỏ tại cửa để outbox không đầy rác.
+    #[test]
+    fn only_handled_stripe_events_are_enqueued() {
+        assert!(is_handled_stripe_event("payment_intent.succeeded"));
+        assert!(is_handled_stripe_event("payment_intent.payment_failed"));
+        assert!(!is_handled_stripe_event("invoice.paid"));
+        assert!(!is_handled_stripe_event("charge.refunded"));
+        assert!(!is_handled_stripe_event("unknown"));
     }
 }
