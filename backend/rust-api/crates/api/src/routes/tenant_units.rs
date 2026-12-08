@@ -1018,18 +1018,27 @@ async fn soft_delete_warehouse(
 }
 
 /// `(id, code, type, created_at, updated_at)`.
-type ZoneRow = (String, String, String, DbTime, DbTime);
+/// `(zone_json, warehouse_json)` — Nest `zone.findMany({ include: { warehouse: true } })`
+/// trả **toàn bộ** cột `zones` (có `tenantId`) kèm `warehouse` full row; liệt kê
+/// tay từng cột làm thiếu field mỗi khi schema thêm cột.
+type ZoneRow = (Value, Option<Value>);
 
-fn zone_json(row: ZoneRow) -> Value {
-    let (id, code, zone_type, created_at, updated_at) = row;
-    json!({
-        "id": id,
-        "code": code,
-        "type": zone_type,
-        "createdAt": created_at.to_rfc3339(),
-        "updatedAt": updated_at.to_rfc3339(),
-    })
+fn zone_json(tx_warehouse: Option<Value>, row: ZoneRow) -> Value {
+    let (zone, _) = row;
+    let mut value = camelize(zone);
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "warehouse".to_string(),
+            tx_warehouse.map_or(Value::Null, camelize),
+        );
+    }
+    value
 }
+
+/// Quan hệ lồng của zone (Nest `include: { warehouse: true }`).
+const ZONE_RELATIONS: Relations = Relations {
+    items: &[relation("warehouse", "warehouses", "warehouse_id")],
+};
 
 async fn list_zones(
     _state: State<AppState>,
@@ -1043,22 +1052,24 @@ async fn list_zones(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let rows: Vec<ZoneRow> = sqlx::query_as(
-        "SELECT id, code, \"type\", created_at, updated_at FROM zones \
-         WHERE ($1 = '' OR warehouse_id = $1) ORDER BY code ASC LIMIT $2 OFFSET $3",
+    // Nest `zone.findMany({ include: { warehouse: true } })` **không** phân trang.
+    // Áp `query.limit` (mặc định 20) làm Rust chỉ trả 20/25 zone — chỉ lộ khi
+    // tenant có hơn 20 zone. Dùng trần chung `MAX_UNPAGED_ROWS`.
+    let rows: Vec<(Value,)> = sqlx::query_as(
+        "SELECT to_jsonb(z) FROM zones z \
+         WHERE ($1 = '' OR z.warehouse_id = $1) ORDER BY z.code ASC LIMIT $2",
     )
     .bind(query.warehouse_id.trim())
-    .bind(query.limit.clamp(1, 500))
-    .bind(query.offset())
+    .bind(MAX_UNPAGED_ROWS)
     .fetch_all(&mut **tx)
     .await?;
 
-    let items: Vec<Value> = rows.into_iter().map(zone_json).collect();
-    let total = items.len() as i64;
-
-    Ok(Json(
-        json!({ "data": items, "meta": page_meta(&query, total) }),
-    ))
+    let mut items: Vec<Value> = rows.into_iter().map(|(zone,)| camelize(zone)).collect();
+    enrich_relations(tx, &mut items, ZONE_RELATIONS).await?;
+    // Nest trả **mảng trần** (`zone.findMany` không bọc `{data, meta}`), nên
+    // bọc envelope ở đây làm hai backend lệch shape ngay khi client xin nhiều
+    // dòng — harness chỉ so được khi hai bên cùng dạng.
+    Ok(Json(Value::Array(items)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1088,9 +1099,9 @@ async fn create_zone(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let row: ZoneRow = sqlx::query_as(
-        "INSERT INTO zones (warehouse_id, code, \"type\", id, updated_at) VALUES ($1, $2, $3, gen_random_uuid(), now()) \
-         RETURNING id, code, \"type\", created_at, updated_at",
+    let row: (Value,) = sqlx::query_as(
+        "INSERT INTO zones (warehouse_id, code, \"type\", id, updated_at) \
+         VALUES ($1, $2, $3, gen_random_uuid(), now()) RETURNING to_jsonb(zones)",
     )
     .bind(body.warehouse_id.trim())
     .bind(body.code.trim())
@@ -1103,7 +1114,7 @@ async fn create_zone(
     .await
     .map_err(map_fk_violation)?;
 
-    Ok(Json(zone_json(row)))
+    Ok(Json(zone_json(None, (row.0, None))))
 }
 
 /// `(id, barcode, rack_id, warehouse_id, row_index, level_index, max_weight_kg,
@@ -1125,21 +1136,16 @@ type BinRow = (
 );
 
 /// `(id, zone_id, code, aisle, rows, levels, created_at, updated_at)`.
-type RackRow = (String, String, String, String, i32, i32, DbTime, DbTime);
-
-fn rack_json(row: RackRow) -> Value {
-    let (id, zone_id, code, aisle, rows, levels, created_at, updated_at) = row;
-    json!({
-        "id": id,
-        "zoneId": zone_id,
-        "code": code,
-        "aisle": aisle,
-        "rows": rows,
-        "levels": levels,
-        "createdAt": created_at.to_rfc3339(),
-        "updatedAt": updated_at.to_rfc3339(),
-    })
+/// `(rack_json, zone_json)` — Nest `rack.findMany({ include: { zone: true } })`.
+///
+/// `rows`/`levels` được giữ nguyên tên vì chúng là cột, không phải method.
+fn rack_json(row: (Value,)) -> Value {
+    camelize(row.0)
 }
+
+const RACK_RELATIONS: Relations = Relations {
+    items: &[relation("zone", "zones", "zone_id")],
+};
 
 async fn list_racks(
     _state: State<AppState>,
@@ -1153,22 +1159,21 @@ async fn list_racks(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    let rows: Vec<RackRow> = sqlx::query_as(
-        "SELECT id, zone_id, code, aisle, rows, levels, created_at, updated_at FROM racks \
-         WHERE ($1 = '' OR zone_id = $1) ORDER BY code ASC LIMIT $2 OFFSET $3",
+    // Nest `rack.findMany({ include: { zone: true } })` không phân trang: trả
+    // đủ 100 rack, không phải 20 của trang đầu.
+    let rows: Vec<(Value,)> = sqlx::query_as(
+        "SELECT to_jsonb(r) FROM racks r \
+         WHERE ($1 = '' OR r.zone_id = $1) ORDER BY r.code ASC LIMIT $2",
     )
     .bind(query.zone_id.trim())
-    .bind(query.limit.clamp(1, 500))
-    .bind(query.offset())
+    .bind(MAX_UNPAGED_ROWS)
     .fetch_all(&mut **tx)
     .await?;
 
-    let items: Vec<Value> = rows.into_iter().map(rack_json).collect();
-    let total = items.len() as i64;
-
-    Ok(Json(
-        json!({ "data": items, "meta": page_meta(&query, total) }),
-    ))
+    let mut items: Vec<Value> = rows.into_iter().map(rack_json).collect();
+    enrich_relations(tx, &mut items, RACK_RELATIONS).await?;
+    // Nest trả mảng trần (`rack.findMany`), không envelope.
+    Ok(Json(Value::Array(items)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1210,9 +1215,9 @@ async fn create_rack(
         body.zone_id.trim().to_string()
     };
 
-    let row: RackRow = sqlx::query_as(
-        "INSERT INTO racks (zone_id, code, aisle, rows, levels, id, updated_at) VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), now()) \
-         RETURNING id, zone_id, code, aisle, rows, levels, created_at, updated_at",
+    let row: (Value,) = sqlx::query_as(
+        "INSERT INTO racks (zone_id, code, aisle, rows, levels, id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), now()) RETURNING to_jsonb(racks)",
     )
     .bind(&zone_id)
     .bind(body.code.trim())

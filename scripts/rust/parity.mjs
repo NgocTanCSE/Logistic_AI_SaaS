@@ -59,6 +59,15 @@ const GET_PATHS = [
   '/return-reasons',
   '/products?limit=20',
   '/warehouses?limit=20',
+  // Gọi số dòng lớn: Nest `findMany` không phân trang trả hết, Rust từng cắt về
+  // `limit` (mặc định 20) nên chỉ lộ khi dữ liệu vượt 20 — bug đã gặp ở
+  // `/warehouses` (22 kho) và `/locations/racks` (100 rack). Corpus phải có ít
+  // nhất một lần gọi với limit lớn cho các bảng hay vượt 20.
+  '/warehouses?limit=200',
+  '/locations/zones?limit=200',
+  '/locations/racks?limit=200',
+  '/branches?limit=200',
+  '/clients?limit=200',
   '/inventory?limit=20',
   '/inventory/summary',
   '/inventory/adjustments?limit=20',
