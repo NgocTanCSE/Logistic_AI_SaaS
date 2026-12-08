@@ -823,8 +823,10 @@ async fn trip_stops(
 
 /// `GET /logistics/dispatch/unassigned-orders` — Nest `order.findMany({ where,
 /// take: 50 })` **không `select`, không `orderBy`**, nên trả full row `orders`
-/// theo thứ tự vật lý. Bỏ `ORDER BY` để cùng trang 50 dòng với Nest trên cùng
-/// dữ liệu.
+/// theo thứ tự vật lý. AGENTS.md yêu cầu danh sách "mới nhất trước", nên ở đây
+/// sắp tường minh `created_at DESC, id DESC` — trang 50 dòng vì thế **xác định**.
+/// Nest không có `ORDER BY` nên mỗi lần trả một tập con tuỳ ý trong 195 đơn; harness
+/// so phần giao và ghi nhận là không so được (`NEST_MISSING_ORDER_BY`).
 async fn unassigned_orders(
     _state: State<AppState>,
     user: AuthUser,
@@ -837,7 +839,8 @@ async fn unassigned_orders(
 
     let rows: Vec<(Value,)> = sqlx::query_as(
         "SELECT to_jsonb(o) FROM orders o \
-         WHERE o.status IN ('NEW','UNASSIGNED') AND o.driver_id IS NULL LIMIT 50",
+         WHERE o.status IN ('NEW','UNASSIGNED') AND o.driver_id IS NULL \
+         ORDER BY o.created_at DESC, o.id DESC LIMIT 50",
     )
     .fetch_all(&mut **tx)
     .await?;

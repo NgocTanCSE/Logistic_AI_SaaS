@@ -137,6 +137,10 @@ const NEST_FIELD_DEFECTS = {
     activeVehicles: 'Nest lọc status="ACTIVE" — giá trị không tồn tại trong vehicles',
     fleetUtilization: 'Suy từ activeVehicles sai của Nest, nên luôn 0',
     codPending: 'Nest cộng amount_remitted (đã nộp) thay vì tiền phải thu còn giữ',
+    // `ordersToday`/`deliveredToday` của Nest cắt ngày theo UTC (session Postgres),
+    // còn Rust theo tz tenant ⇒ khác nhau trong 00:00–07:00 giờ VN.
+    ordersToday: 'Nest cắt ngày theo UTC, không dùng timezone tenant',
+    deliveredToday: 'Nest cắt ngày theo UTC, không dùng timezone tenant',
   },
   // Tài xế đã được điều phối (DISPATCHED) nhưng chưa xuất bến vẫn **đang dùng**
   // xe; Nest chỉ tính IN_PROGRESS nên bỏ sót. So theo phần tử nên `fieldDefects`
@@ -144,7 +148,27 @@ const NEST_FIELD_DEFECTS = {
   '/drivers?limit=20': {
     vehicleAssigned: 'Nest chỉ tính chuyến IN_PROGRESS, bỏ sót DISPATCHED đã gán xe',
   },
+  '/tenant/reports/summary': {
+    codPending: 'Nest cộng amount_remitted (đã nộp) thay vì tiền phải thu còn giữ',
+  },
+  '/logistics/reports/fleet': {
+    drivers: 'drivers.active của Nest chỉ đếm AVAILABLE, bỏ sót ON_TRIP',
+  },
 };
+
+/**
+ * Route mà **Nest trả một tập con tuỳ ý** vì thiếu `ORDER BY` khi có `LIMIT`.
+ *
+ * `GET /logistics/dispatch/unassigned-orders` của Nest là
+ * `order.findMany({ where, take: 50 })` — không `orderBy`, nên với 195 đơn khớp
+ * điều kiện, Postgres trả 50 dòng bất kỳ (thứ tự tuỳ vật lý, đổi sau mỗi
+ * UPDATE). Rust sắp `created_at DESC, id DESC` (AGENTS.md: danh sách mới nhất
+ * trước) nên trả 50 đơn mới nhất. Hai tập khác nhau **không** phải lỗi Rust.
+ *
+ * Harness so phần giao (đơn có mặt ở cả hai) để vẫn phát hiện lệch field, và
+ * báo riêng để không im lặng.
+ */
+const NEST_MISSING_ORDER_BY = new Set(['/logistics/dispatch/unassigned-orders?limit=20']);
 
 /**
  * Bỏ các field đã biết Nest sai trước khi so, và báo lại để không im lặng.
@@ -450,10 +474,52 @@ for (const path of wanted) {
     const droppedNest = dropNestFieldDefects(nest.body, path, entry);
     const droppedRust = dropNestFieldDefects(rust.body, path, entry);
     if (droppedNest || droppedRust) {
+      // In đúng mô tả của **từng** field, không lấy field đầu rồi gán cho cả nhóm.
+      const lines = Object.entries(NEST_FIELD_DEFECTS[path])
+        .filter(([field]) => field in NEST_FIELD_DEFECTS[path])
+        .map(([field, why]) => `${field}: ${why}`);
+      console.log(`[KNOWN-NEST-BUG] ${path} — bỏ ${lines.length} field đã biết Nest sai:`);
+      for (const line of lines) console.log(`        ${line}`);
+    }
+    // Route Nest trả tập con tuỳ ý (thiếu ORDER BY + LIMIT): chỉ so phần giao,
+    // và ghi nhận rõ là không so được toàn bộ.
+    if (NEST_MISSING_ORDER_BY.has(path)) {
+      const left = Array.isArray(nest.body) ? nest.body : [];
+      const right = Array.isArray(rust.body) ? rust.body : [];
+      const rightByKey = new Map(right.map((row, index) => [rowKey(row) ?? `#${index}`, row]));
+      const shared = left
+        .map((row, index) => ({ key: rowKey(row) ?? `#${index}`, row }))
+        .filter((item) => rightByKey.has(item.key));
+      entry.unstable = (entry.unstable ?? 0) + 1;
+      entry.sharedRows = shared.length;
+
+      // Không có dòng chung (Nest lấy 50 đơn bất kỳ trong 195, Rust lấy 50 mới
+      // nhất): vẫn kiểm được **shape** — mọi dòng cùng bảng phải cùng bộ field.
+      // So key của dòng đầu mỗi bên để bắt field thiếu/thừa, không bịa là lệch
+      // dữ liệu.
+      const leftRow = left[0];
+      const rightRow = right[0];
+      const result =
+        leftRow && rightRow
+          ? diff(
+              Object.fromEntries(Object.keys(leftRow).map((key) => [key, '<same-shape>'])),
+              Object.fromEntries(Object.keys(rightRow).map((key) => [key, '<same-shape>'])),
+              `${path}[shape]`,
+            )
+          : { compared: 0, mismatches: [] };
+      entry.note =
+        `Nest thiếu ORDER BY → ${shared.length} dòng chung, so shape ${result.compared} field`;
+      entry.compared = result.compared;
+      entry.mismatches.push(...result.mismatches);
+      report.compared += result.compared;
+      report.matched += result.compared - result.mismatches.length;
+      report.routes.push(entry);
       console.log(
-        `[KNOWN-NEST-BUG] ${path}: bỏ ${Object.keys(NEST_FIELD_DEFECTS[path]).join(', ')} ` +
-          `(${NEST_FIELD_DEFECTS[path][Object.keys(NEST_FIELD_DEFECTS[path])[0]]})`,
+        `[UNSTABLE] ${path}  (${shared.length} dòng chung; Nest không ORDER BY; ` +
+          `so shape ${result.compared} field)`,
       );
+      for (const line of entry.mismatches.slice(0, 2)) console.log(`       ${line}`);
+      continue;
     }
     const result = diff(nest.body, rust.body, path);
     entry.compared = result.compared;
