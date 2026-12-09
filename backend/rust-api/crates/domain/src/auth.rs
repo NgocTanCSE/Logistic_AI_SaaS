@@ -27,6 +27,20 @@ impl Role {
         Role::TenantUser,
     ];
 
+    /// Tên role đúng như `from_claim` nhận và như Nest ghi trong JWT/DB.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SuperAdmin => "SUPER_ADMIN",
+            Self::TenantAdmin => "TENANT_ADMIN",
+            Self::WarehouseManager => "WAREHOUSE_MANAGER",
+            Self::WarehouseStaff => "WAREHOUSE_STAFF",
+            Self::LogisticsManager => "LOGISTICS_MANAGER",
+            Self::Driver => "DRIVER",
+            Self::CustomerClient => "CUSTOMER_CLIENT",
+            Self::TenantUser => "TENANT_USER",
+        }
+    }
+
     pub fn from_claim(value: &str) -> Option<Self> {
         match value {
             "SUPER_ADMIN" => Some(Self::SuperAdmin),
@@ -41,10 +55,14 @@ impl Role {
         }
     }
 
-    /// Permissions are also embedded in the JWT by the IAM module. This mapping
-    /// is only the fallback used when a token was issued before scopes existed.
-    /// Strings match `packages/shared-types/src/role-permission-map.ts` exactly;
-    /// `SUPER_ADMIN` is handled separately there (not a `CustomRole`).
+    /// Quyền mặc định của từng vai trò — **nguồn chuẩn duy nhất**.
+    ///
+    /// Trước đây bảng này phải khớp một file TypeScript và có test parity đọc
+    /// file đó. Gói Node ấy đã bị loại; từ nay đây là định nghĩa gốc, `seed.rs`
+    /// ghi thẳng vào `custom_roles`/`role_permissions`.
+    ///
+    /// `SUPER_ADMIN` xử lý riêng (`system_admins`, không phải `CustomRole`) nên
+    /// giữ `&["*"]`.
     pub fn default_permissions(self) -> &'static [&'static str] {
         match self {
             Self::SuperAdmin => &["*"],
@@ -177,10 +195,9 @@ impl Role {
     }
 }
 
-/// Every permission string issued by the NestJS IAM module. The variant names
-/// and `as_str` values must match `packages/shared-types/src/permissions.ts`
-/// exactly — a drift here turns into 403 for every real user after cutover.
-/// `tests/permissions_parity.rs` fails the build if the two disagree.
+/// Mọi quyền hệ thống dùng. Đây là nguồn chuẩn: `Role::default_permissions`
+/// và `seed.rs` lấy đúng các chuỗi này, và `Permission::ALL` là danh sách để
+/// test độ phủ bắt lỗi gõ sai.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
     InventoryRead,
@@ -445,6 +462,56 @@ mod tests {
         assert!(staff.allows(Permission::PackStationScan));
         assert!(!staff.allows(Permission::InventoryAdjust));
         assert!(!staff.allows(Permission::TripsDispatch));
+    }
+
+    /// Mọi chuỗi trong `default_permissions` phải là một `Permission` thật.
+    ///
+    /// Thay test parity với TS đã bị xoá: trước đây gõ sai một chuỗi thì test
+    /// parity đỏ; nay Rust là nguồn chuẩn nên phải tự kiểm chuỗi thuộc enum,
+    /// nếu không role sẽ có quyền "ma" không bao giờ khớp `permission.as_str()`.
+    #[test]
+    fn default_permissions_only_use_known_permissions() {
+        let known: std::collections::BTreeSet<&str> =
+            Permission::ALL.iter().map(|item| item.as_str()).collect();
+
+        for role in Role::ALL {
+            let permissions = role.default_permissions();
+            if role == Role::SuperAdmin {
+                assert_eq!(permissions, &["*"], "SUPER_ADMIN phải là wildcard");
+                continue;
+            }
+            for permission in permissions {
+                assert!(
+                    known.contains(permission),
+                    "role {role:?} khai quyền không có trong Permission::ALL: {permission}"
+                );
+            }
+        }
+    }
+
+    /// Mỗi quyền thuộc phạm vi tenant phải được cấp cho ít nhất một vai trò —
+    /// nếu không thì không ai dùng được route tương ứng (403 cho mọi người).
+    #[test]
+    fn tenant_permissions_are_granted_to_someone() {
+        let granted: std::collections::BTreeSet<&str> = Role::ALL
+            .iter()
+            .filter(|role| **role != Role::SuperAdmin)
+            .flat_map(|role| role.default_permissions().iter().copied())
+            .collect();
+
+        // Ba quyền platform chỉ SUPER_ADMIN dùng (qua `*`), không cấp cho tenant.
+        let platform_only = ["tenants:manage", "plans:manage", "feature-flags:manage"];
+
+        for permission in Permission::ALL {
+            let name = permission.as_str();
+            if platform_only.contains(&name) {
+                continue;
+            }
+            assert!(
+                granted.contains(name),
+                "quyền {name} không được cấp cho vai trò tenant nào"
+            );
+        }
     }
 
     /// A driver reads trips but cannot dispatch or manage billing.

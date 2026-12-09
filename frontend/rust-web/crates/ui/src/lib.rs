@@ -1,6 +1,6 @@
 //! Editorial primitives dùng chung cho 4 portal.
 //!
-//! Port từ `packages/ui-kit` + `packages/ui-components`, giữ nguyên chuỗi class
+//! Port từ UI kit của bản Next cũ (đã xoá), giữ nguyên chuỗi class
 //! Tailwind. Bố cục và màu theo `tasks/design-language.md`:
 //! paper `#f6f9f6` · ink `#0c0f0e` · teal `#3f6f63`, tỉ lệ 60/30/10.
 

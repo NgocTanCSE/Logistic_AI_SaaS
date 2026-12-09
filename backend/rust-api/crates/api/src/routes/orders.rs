@@ -1,6 +1,6 @@
 //! Đơn hàng + trả hàng.
 //!
-//! Bám `backend/core-api/src/modules/orders/controllers/{orders,returns}.controller.ts`:
+//! Bám controller `orders` + `returns` của bản Nest cũ:
 //! - chỉ cho chuyển trạng thái tiến, không lùi, dừng ở trạng thái kết thúc;
 //! - mỗi lần đổi trạng thái ghi một `order_tracking_events` để timeline có dữ liệu thật;
 //! - ghi outbox **trong cùng transaction** (bảng platform `public.outbox_events`)

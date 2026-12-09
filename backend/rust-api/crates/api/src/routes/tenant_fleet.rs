@@ -477,7 +477,7 @@ async fn fleet_utilization(
 /// `(id, user_full_name, phone, license_class, status, license_expiry, email)`.
 ///
 /// Tên tài xế nằm ở `tenant_users.full_name`; bảng `drivers` chỉ có `user_id`
-/// (xem `packages/prisma-schemas/prisma/schema.prisma → model Driver`).
+/// (xem `backend/rust-api/migrations/20240615000000_init_full_schema.sql`).
 /// `email` cần cho fallback `phone` giống Nest
 /// (`phone = user.phone || user.email || 'N/A'`).
 type DriverRow = (

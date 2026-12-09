@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Kiểm tra tĩnh: cột mà câu SQL Rust tham chiếu phải tồn tại trong
- * `packages/prisma-schemas/prisma/schema.prisma`.
+ * Kiểm tra tĩnh: cột mà câu SQL Rust tham chiếu phải tồn tại trong migration
+ * (`backend/rust-api/migrations/*.sql`).
  *
  * Vì sao cần: thêm `t.deleted_at` vào SELECT của `trips` không làm `cargo check`
  * đỏ (đó chỉ là chuỗi), nhưng DB thật trả
@@ -21,51 +21,17 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { schemaTables } from './schema.mjs';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '../..');
 const ROUTES = join(REPO, 'backend/rust-api/crates/api/src');
-const SCHEMA = join(REPO, 'packages/prisma-schemas/prisma/schema.prisma');
 
-/** table → Set(cột snake_case). */
+/** table → Set(cột) đọc từ migration SQL (nguồn chuẩn schema). */
 function schemaColumns() {
   const tables = new Map();
-  let model = null;
-  let table = null;
-  let columns = [];
-
-  const flush = () => {
-    if (model === null) return;
-    tables.set(table || model, new Set(columns));
-  };
-
-  for (const line of readFileSync(SCHEMA, 'utf8').split('\n')) {
-    const trimmed = line.trim();
-    if (model === null) {
-      const start = /^model\s+(\w+)\s*\{/.exec(trimmed);
-      if (start) {
-        model = start[1];
-        table = null;
-        columns = [];
-      }
-      continue;
-    }
-    if (trimmed === '}') {
-      flush();
-      model = null;
-      continue;
-    }
-    const mapped = /@@map\("([^"]+)"\)/.exec(trimmed);
-    if (mapped) {
-      table = mapped[1];
-      continue;
-    }
-    if (!trimmed || trimmed.startsWith('@@') || trimmed.startsWith('///') || trimmed.startsWith('//')) {
-      continue;
-    }
-    const name = /^(\w+)\s+/.exec(trimmed);
-    if (!name) continue;
-    const mapped_col = /@map\("([^"]+)"\)/.exec(trimmed);
-    columns.push(mapped_col ? mapped_col[1] : name[1]);
+  for (const [table, columns] of schemaTables()) {
+    tables.set(table, new Set(columns));
   }
   return tables;
 }
@@ -79,6 +45,11 @@ const SKIP = new Set([
   'filter', 'over', 'partition', 'row_number', 'rank', 'dense_rank',
   'gen_random_uuid', 'st_setsrid', 'st_makepoint', 'st_geomfromtext', 'st_contains',
   'st_asgeojson', 'cast', 'float8', 'int8', 'int4', 'text', 'double', 'precision',
+  // Hàm SQL dùng trong biểu thức của INSERT ... SELECT (seed). Không phải cột.
+  'lpad', 'rpad', 'hashtext', 'ceil', 'floor', 'round', 'abs', 'substring',
+  'generate_series', 'concat', 'replace', 'lower', 'upper', 'trim', 'length',
+  'to_char', 'to_date', 'date_trunc', 'make_interval', 'row_number',
+  'coalesce', 'greatest', 'least', 'nullif', 'md5', 'encode', 'decode',
 ]);
 
 const tables = schemaColumns();

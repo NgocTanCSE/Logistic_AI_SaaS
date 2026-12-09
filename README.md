@@ -1,36 +1,22 @@
 # SmartLogi
 
 SmartLogi là nền tảng quản lý kho (WMS) và điều vận (TMS) nhiều khách thuê: mỗi doanh
-nghiệp logistics có một tenant riêng, dùng chung backend nhưng dữ liệu tách theo schema
-và row-level-security. Repo gồm 4 portal Next.js, một app Expo cho tài xế, gateway
-NestJS, backend nghiệp vụ NestJS, hai service Go, một Cloudflare Worker, một workspace
-Rust đang port dần và các package UI dùng chung.
+nghiệp logistics có một tenant riêng, dùng chung backend nhưng dữ liệu tách theo
+row-level-security. Repo gồm một backend Rust (axum) duy nhất, năm portal Leptos (wasm, CSR)
+gồm 4 portal web và app tài xế PWA. Schema/migration và seed cũng chạy bằng chính binary
+Rust — không còn Node, Prisma, ts-node hay gateway Nest trên đường chạy.
 
 ## Cấu trúc thư mục
 
 ```
-frontend/feature-test/admin-portal   Admin Portal — quản trị nền tảng (Next 15)
-frontend/reporting/tenant-portal     Tenant Portal — WMS/TMS/back-office (Next 15)
-frontend/reporting/customer-portal   Customer Portal — B2B self-service (Next 15)
-frontend/reporting/pack-station-web  Pack Station — trạm đóng gói (Next 15)
-frontend/mobile/driver-app           Driver App cũ — Expo / React Native (đã thay bằng crates/driver)
-
-api/api-gateway                      Gateway NestJS :3000 (JWT edge, rate limit, proxy)
-backend/core-api                     NestJS modular monolith :8081, route /api/v1
-backend/gps-ingestion-service        Go, UDP :8091 (đã gộp vào rust-api, profile `legacy`)
-backend/webhook-service              Go, webhook ra ngoài (đã gộp vào rust-api, profile `legacy`)
-backend/rust-api                     Workspace axum: 287 route + GPS ingest + webhook + outbox dispatcher
-workers/ai-worker                    Cloudflare Worker (VRP heuristic + LLM)
-
-packages/ui-tokens                   token màu/font
-packages/ui-kit                      shell + editorial primitives
-packages/ui-components               bảng, form, modal, toast
-packages/wms-engine                  FIFO/LIFO/FEFO, putaway, wave
-packages/prisma-schemas              Prisma schema, migration, seed
-packages/map-components              component bản đồ Leaflet
-packages/offline-sync-engine         engine đồng bộ offline
-packages/hardware-bridge             cầu nối cân/máy quét
-packages/mobile-ui-kit               component cho app di động
+frontend/rust-web                    Lepton CSR: 4 portal web + app tài xế (PWA)
+                                     crates/{tenant,customer,pack,admin,driver}
+backend/rust-api                     BACKEND DUY NHẤT — Rust workspace (axum):
+                                     API /api/v1 + GPS ingest + webhook + AI + outbox
+backend/rust-api/migrations          migration SQL (sqlx) — nguồn chuẩn schema
+backend/rust-api/crates/domain       vai trò + quyền (nguồn chuẩn), trạng thái đơn
+backend/rust-api/tests               test RLS đọc/ghi chéo tenant
+packages/ui-tokens                   token màu/font + preset Tailwind cho rust-web
 ```
 
 ## Chạy bằng Docker Compose
@@ -44,84 +30,86 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Gateway chuyển tiếp xuống core-api qua `CORE_API_URL` (mặc định `http://core-api:8081`);
-đổi địa chỉ này thì sửa `environment:` của service `api-gateway`, không phải sửa `src/`.
-
-Cổng truy cập:
+Stack mặc định:
 
 | Cổng | Thành phần |
 |---|---|
-| 3000 | api-gateway (toàn bộ API `/api/v1`) |
-| 4001 | admin-portal |
-| 4002 | tenant-portal |
-| 4003 | customer-portal |
-| 4004 | pack-station-web |
-| 8080 | portals-proxy (một host cho mỗi portal: `admin.localhost:8080`, `tenant.localhost:8080`, ...) |
-| 8090 / 8091 | gps-ingestion (HTTP health / UDP) |
+| 8082 (HTTP) / 8091 (UDP) | rust-api — toàn bộ `/api/v1` + GPS ingest |
+| 4201 | admin-web |
+| 4202 | tenant-web |
+| 4203 | customer-web |
+| 4204 | pack-web |
+| 4100 | driver-app (PWA) |
+| 5434 | postgres (PostGIS) |
+| 4566 | s3 (LocalStack) |
 
-Seed **không** chạy mặc định (`SEED_ON_START=false`). Muốn có dữ liệu mẫu, đặt
-`SEED_ON_START=true` và cấp `SEED_SUPER_ADMIN_PASSWORD`, `SEED_TENANT_PASSWORD`
-(production sẽ lỗi nếu thiếu). Không còn mật khẩu seed hardcode trong mã.
+Mỗi portal là container tĩnh tự đủ: nginx phục vụ wasm và proxy `/api/` sang `rust-api:8080`,
+nên API cùng origin (không CORS) và không cần gateway.
 
-## Chế độ dữ liệu của portal
+Redis và Kafka/Zookeeper là **tuỳ chọn**: mặc định chỉ dựng `rust-api` + 5 portal +
+Postgres + S3. Khi chạy nhiều replica thì bật Redis (idempotency/khoá cron dùng chung);
+khi cần consumer ngoài đọc topic thật thì bật `docker compose --profile events-bus up -d`.
 
-`NEXT_PUBLIC_DATA_SOURCE=mock|api`.
+CSS của portal sinh bằng binary Tailwind tĩnh (`frontend/rust-web/scripts/tailwind.sh`); không
+cần npm/pnpm. `styles/app.css` được commit nên image build không phải tải gì thêm.
 
-Hai chế độ:
+`db-migrator` dùng chính image `rust-api` với `smartlogi-api --migrate` (và `--seed` khi
+`SEED_ON_START=true`). Không còn Node/Prisma/ts-node. DB đã tạo bởi Prisma được **adopt** tự
+động: version trong `_prisma_migrations` được ghi sang `_sqlx_migrations`, nên baseline không
+chạy lại.
 
-- `api` (mặc định của `docker compose`, vì compose có core-api thật): adapter REST trỏ
-  `/api/v1` qua gateway.
-- `mock` (mặc định của deploy tĩnh như Vercel Hobby, không có backend thường trú): dùng
-  `src/lib/mock/` của portal, lưu localStorage, có reset và giả lập lỗi. Không gọi mạng.
+Seed **không** chạy mặc định. Muốn có dữ liệu mẫu, đặt `SEED_ON_START=true` và cấp
+`SEED_SUPER_ADMIN_PASSWORD`, `SEED_TENANT_PASSWORD` (production sẽ lỗi nếu thiếu). Không có
+mật khẩu seed hardcode trong mã.
 
-Biến này được Next.js nhúng vào bundle **lúc build**: nó là `ARG`/`ENV` trong từng
-`Dockerfile` và được truyền qua `build.args` của `docker-compose.yml`. Đổi chế độ phải
-build lại image (`docker compose build --no-cache tenant-portal`); thêm biến vào
-`environment:` lúc chạy container **không có tác dụng** với bundle trình duyệt.
+## Nguồn dữ liệu của portal
 
-Riêng admin portal đọc dữ liệu từ `src/lib/local-store.ts` (mock localStorage) và chỉ gọi
-gateway ở vài màn AI; cờ `NEXT_PUBLIC_DATA_SOURCE` đã truyền vào build nhưng mã chưa dùng.
-Admin portal hiện là demo tĩnh — nối core-api thật cần viết adapter REST riêng (chưa có).
+`NEXT_PUBLIC_DATA_SOURCE=api|mock`.
 
-## Thật / Mock / Chưa có
+- `api` (mặc định): gọi `/api/v1` qua chính origin của portal (nginx proxy sang rust-api).
+- `mock`: dữ liệu mô phỏng nhúng trong wasm, cho bản demo tĩnh không backend.
 
-Không có Kong, OR-Tools, OSRM hay service Python trong repo: gateway là NestJS viết
-tay, VRP là heuristic JS, khoảng cách là haversine × 1.41. Bảng dưới đây là mô tả
-trạng thái mã nguồn, không phải số liệu đo.
+Biến được `trunk build` đọc qua `option_env!` và nhúng vào wasm **lúc build**; đổi chế độ phải
+build lại image (`docker compose build --no-cache tenant-web`). Đặt ở `environment:` lúc chạy
+container **không có tác dụng**.
+
+## Thật / Mock / Giới hạn
+
+Không có Kong, OR-Tools, OSRM, Redis, Kafka hay service Python trong đường chạy. Bảng dưới đây
+mô tả trạng thái mã nguồn, không phải số liệu đo.
 
 | Hạng mục | Loại | Trạng thái |
 |---|---|---|
-| RLS + schema-per-tenant | Thật | `search_path` + `app.tenant_id`, role app `NOBYPASSRLS` |
-| Outbox sự kiện | Thật | Bảng `OutboxEvent` + dispatcher, retry khi Kafka không nối được |
+| RLS + schema `public` theo tenant | Thật | `search_path` + `app.tenant_id`, role app `NOBYPASSRLS` |
+| Outbox sự kiện | Thật | Bảng `OutboxEvent` + dispatcher trong tiến trình, retry backoff |
 | Optimistic lock | Thật | Cột `version` khi trừ tồn kho (waves) |
-| Gateway route table | Thật | `ROUTE_RULES` khớp longest-prefix theo ranh giới segment; bảng path đã đối chiếu tĩnh với toàn bộ `@Controller` của core-api (kể cả RMA `/return-requests`, `/return-reasons` khai báo bằng `@Controller()` rỗng). `/auth/refresh-token` là public ở edge vì được gọi khi access token đã hết hạn |
-| Mock layer 4 portal | Mock | Seed tiếng Việt, ghi, reset, giả lập lỗi (admin portal dùng `local-store.ts`, chưa đọc cờ `DATA_SOURCE`) |
-| VRP | Một phần | Heuristic JS (nearest-neighbour + chèn theo sức chứa + 2-opt), khoảng cách haversine × 1.41, **không có time window**, capacity tính theo `demand` chứ không phải kg/m³ |
-| Dự báo | Một phần | Gọi LLM qua Workers AI; nếu thiếu binding thì thử OpenAI (`OPENAI_API_KEY`), cuối cùng là hàm tất định. Không có model tự huấn luyện |
-| Kafka | Một phần | Producer tuỳ chọn trong core-api (`KAFKA_BROKERS`); không đặt thì outbox giữ event và retry, không có consumer/event mesh đầy đủ |
+| rust-api route | Đủ chức năng | `/api/v1` route nghiệp vụ + GPS ingest + webhook + AI; route chưa port trả 501 |
+| 5 portal Leptos | Thật | wasm tĩnh, gọi API cùng origin; chế độ `mock` cho demo tĩnh |
+| VRP | Một phần | Heuristic nearest-neighbour + chèn theo sức chứa + 2-opt, haversine × 1.41, **không có time window**, capacity theo `demand` chứ không phải kg/m³ |
+| Dự báo / AI | Một phần | Gọi LLM khi có key, cuối cùng là hàm tất định. Không có model tự huấn luyện |
 | Email / SMS / push | Một phần | Provider `console` (chỉ log) nếu không cấu hình SendGrid/Twilio/FCM |
-| Định tuyến / bản đồ | Một phần | Leaflet với toạ độ thật; khoảng cách VRP là haversine × 1.41, không có OSRM hay ma trận đường thật |
-| Đóng gói (pack station) | Mock | Core-api chỉ có `GET/POST /api/v1/inventory/ops/pack-log`; không có bảng phiên đóng gói, không đối chiếu trọng lượng. Phần phiên chỉ chạy ở mock |
-| Geocoding | Một phần | Nominatim (OpenStreetMap) trước, Google Geocoding nếu có `GOOGLE_GEOCODING_API_KEY`; không có service nội bộ |
-| rust-api | Đủ chức năng | 287/287 route `/api/v1` có handler thật; phục vụ thêm `/gps/ingest` (UDP 8091), `/inbound/webhooks/*`, outbox dispatcher. Còn chờ C1/C2 parity trên staging trước khi bật canary 100% |
-| Webhook ra ngoài | Đã port sang Rust | `routes/webhook.rs`: chặn SSRF, HMAC, retry backoff, idempotency; chưa có test đầu-cuối với hệ thống thật |
+| Định tuyến / bản đồ | Một phần | Toạ độ thật; khoảng cách VRP là haversine × 1.41, không có OSRM hay ma trận đường thật |
+| Geocoding | Một phần | Nominatim (OpenStreetMap) trước, Google Geocoding nếu có key; không có service nội bộ |
+| Scale ngang | Chưa có | Rate limit + idempotency trong RAM của tiến trình; nhiều replica cần store dùng chung |
 
 ## Kiểm thử
 
-Trước đây gần như không có lưới an toàn: chỉ `packages/wms-engine/src/index.spec.ts`,
-`api/api-gateway/src/**/*.spec.ts`, `workers/ai-worker/tests/*.test.ts`.
-
-Nay có thêm test tĩnh chạy được bằng Node 20 thuần (không cần `node_modules`, không cần DB):
-
 ```bash
-node --test backend/core-api/test/*.cjs
+# Rust backend
+cargo fmt    --manifest-path backend/rust-api/Cargo.toml --all -- --check
+cargo clippy --manifest-path backend/rust-api/Cargo.toml --all-targets -- -D warnings
+cargo test   --manifest-path backend/rust-api/Cargo.toml
+
+# Cổng tĩnh SQL ↔ schema.prisma (không cần DB)
+node scripts/rust/sql-columns-exist.mjs
+node scripts/rust/sql-insert-columns.mjs
+node scripts/rust/sql-returning-alias.mjs
+
+# Portal wasm (một portal)
+cd frontend/rust-web && ./build.sh tenant
 ```
 
-Nó kiểm ba thứ từng hỏng trong im lặng: mọi path adapter frontend phải khớp
-`@Controller` thật, ba nguồn phân quyền phải khớp nhau, và mọi `Permissions.X` phải tồn
-tại trong enum. Xem `backend/core-api/test/README.md`.
-
-`.github/workflows/verify.yml` chạy test tĩnh này, `tsc --noEmit` cho `core-api` và
-`api-gateway`, và test RLS thật trên PostGIS
-(`packages/prisma-schemas/prisma/tests/tenant-isolation.sql`, gồm cả đọc và ghi chéo
-tenant). Không có số liệu coverage và không có e2e.
+`.github/workflows/verify.yml` chạy các job Rust (fmt/clippy/test), build wasm cho 5 portal,
+cổng tĩnh SQL ↔ migration, và test RLS thật trên PostGIS
+(`backend/rust-api/tests/tenant-isolation.sql`, gồm cả đọc và ghi chéo tenant).
+Không có số liệu coverage và không có e2e.

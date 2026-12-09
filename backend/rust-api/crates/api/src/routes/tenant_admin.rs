@@ -4,7 +4,7 @@
 //! super admin đọc `"Tenant"`, `system_admins`, `subscription_plans`,
 //! `system_audit_logs`. Người gọi **phải** là `SUPER_ADMIN`; kiểm bằng
 //! `is_super_admin` chứ không chỉ dựa vào quyền `tenants:manage`, vì quyền đó
-//! cũng cấp cho TENANT_ADMIN trong shared-types.
+//! cũng cấp cho TENANT_ADMIN trong `domain::Role::default_permissions`.
 
 use axum::{
     extract::{Path, Query, State},

@@ -1,4 +1,4 @@
-//! AI service — thay `workers/ai-worker` (TypeScript trên Cloudflare).
+//! AI service — thay Cloudflare AI Worker (TypeScript) đã gỡ.
 //!
 //! Giữ nguyên đường dẫn mà FE/portal đang gọi qua gateway:
 //! - `POST /api/v1/ai/v1/chat` (chat phân tích, hỗ trợ ảnh base64)

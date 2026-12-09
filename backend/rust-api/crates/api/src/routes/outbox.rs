@@ -466,18 +466,50 @@ async fn log_notification(
            (id, tenant_id, user_id, type, title, body, is_read, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6, false, now())"
     );
-    let result = sqlx::query(&query)
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(tenant_id)
-        .bind(user_id)
-        .bind(kind.as_str())
-        .bind(&delivery.subject)
-        .bind(&delivery.body)
-        .execute(&state.db)
-        .await;
+    let id = uuid::Uuid::new_v4().to_string();
+    // Ghi trong transaction có ghim `app.tenant_id`: pool trần không có GUC
+    // này thì policy `tenant_isolation` chặn INSERT và thông báo mất âm thầm
+    // (lỗi chỉ ở mức debug nên rất dễ bỏ qua).
+    let result = async {
+        let mut tx = state.db.begin().await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(&query)
+            .bind(&id)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(kind.as_str())
+            .bind(&delivery.subject)
+            .bind(&delivery.body)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(result)
+    }
+    .await;
 
-    if let Err(error) = result {
-        tracing::debug!(error = %error, "outbox: không ghi được notification");
+    match result {
+        Ok(_) => {
+            // Đẩy realtime NGAY sau khi ghi DB: trình duyệt thấy thông báo mà
+            // không phải F5. Payload cùng shape với `GET /notifications`.
+            crate::routes::events::notify_user(
+                state,
+                tenant_id,
+                user_id,
+                json!({
+                    "data": {
+                        "id": id,
+                        "type": kind.as_str(),
+                        "title": delivery.subject,
+                        "body": delivery.body,
+                        "isRead": false,
+                    }
+                }),
+            );
+        }
+        Err(error) => tracing::debug!(error = %error, "outbox: không ghi được notification"),
     }
 }
 

@@ -10,6 +10,7 @@
 pub mod ai;
 pub mod auth;
 pub mod contract;
+pub mod events;
 pub mod google;
 pub mod gps;
 pub mod health;

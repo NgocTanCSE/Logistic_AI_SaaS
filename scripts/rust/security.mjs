@@ -2,7 +2,7 @@
 /**
  * C2 — Kiểm quyền và cách ly tenant trên Rust API.
  *
- * Chạy được **không cần Nest**, nhưng cần một Postgres có dữ liệu và ít nhất
+ * Cần một Postgres có dữ liệu và ít nhất
  * hai tenant để chứng minh cách ly thật. Không có thì dừng với mã 2 và nói rõ
  * thiếu gì — không báo "pass" trên dịch vụ chưa lên.
  *

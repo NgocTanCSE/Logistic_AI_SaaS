@@ -1,5 +1,5 @@
 //! DTOs cho nhóm auth (T2.1). Shape lấy từ
-//! `backend/core-api/src/modules/iam/controllers/tenant-auth.controller.ts`.
+//! bản NestJS cũ (`tenant-auth.controller.ts`) để frontend không phải sửa.
 
 use serde::{Deserialize, Serialize};
 

@@ -3,12 +3,14 @@ mod app;
 mod auth;
 mod bootstrap;
 mod config;
+mod cron;
 mod crud;
 mod error;
 mod jwt;
 mod notify_transport;
 mod ratelimit;
 mod routes;
+mod seed;
 mod state;
 mod storage;
 
@@ -30,6 +32,25 @@ async fn main() -> anyhow::Result<()> {
     // luôn khớp với định dạng `/api/v1/health` mà gateway cũng dùng để chờ.
     if std::env::args().nth(1).as_deref() == Some("--health") {
         return probe_health().await;
+    }
+
+    // `--migrate` / `--seed` thay container `db-migrator` (Node + Prisma) cũ:
+    // cùng binary, cùng DATABASE_URL, không cần toolchain Node.
+    let command = std::env::args().nth(1);
+    if matches!(command.as_deref(), Some("--migrate") | Some("--seed")) {
+        dotenvy::dotenv().ok();
+        let config = Config::from_env()?;
+        let pool = infra::connect(&config.database_url, config.db_max_connections).await?;
+        bootstrap::ensure_platform_tables(&pool).await?;
+        bootstrap::run_migrations(&pool).await?;
+        if command.as_deref() == Some("--seed") {
+            let force = std::env::var("FORCE_RESEED")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            seed::run(&pool, force).await?;
+        }
+        pool.close().await;
+        return Ok(());
     }
 
     tracing_subscriber::registry()
@@ -57,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         rate_limiter: std::sync::Arc::new(ratelimit::RateLimiter::new()),
         idempotency: std::sync::Arc::new(routes::webhook::Idempotency::default()),
+        events: routes::events::channel(),
     };
 
     let listener = tokio::net::TcpListener::bind(config.socket_addr()).await?;
@@ -64,6 +86,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Outbox: phát event nghiệp vụ (webhook + thông báo) như Nest.
     routes::outbox::spawn(shared.clone());
+
+    // Cron nền: dọn thông báo 00:00, tổng hợp giao hàng 06:00 (thay
+    // TasksService của Nest).
+    cron::spawn(shared.clone());
 
     // Thiết bị GPS: UDP listener chạy song song với HTTP (thay service Go).
     if config.gps_udp_port > 0 {

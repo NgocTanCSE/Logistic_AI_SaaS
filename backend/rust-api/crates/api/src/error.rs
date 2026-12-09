@@ -96,10 +96,7 @@ impl IntoResponse for ApiError {
                 tracing::error!(error = %error, "internal error");
                 "Lỗi máy chủ. Vui lòng thử lại sau.".to_string()
             }
-            Self::NotImplemented => {
-                "route chưa port sang rust-api; dùng core-api /api/v1 trong thời gian chuyển đổi"
-                    .to_string()
-            }
+            Self::NotImplemented => "route chưa có handler trong rust-api".to_string(),
             other => other.to_string(),
         };
 

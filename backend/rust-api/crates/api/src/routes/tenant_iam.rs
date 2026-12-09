@@ -1,9 +1,8 @@
 //! IAM tenant: người dùng, vai trò, chi nhánh.
 //!
 //! Ba nhóm này có quan hệ lồng nhau (`user.roles[].role`, `role.permissions`),
-//! nên không dùng `crud::Table` chung cho users/roles — trả đúng shape mà
-//! `tenant-portal/src/lib/mock/repository.ts` đang đọc. Branches là bảng phẳng
-//! nên dùng CRUD chung.
+//! nên không dùng `crud::Table` chung cho users/roles — trả đúng shape mà portal
+//! Leptos đang đọc. Branches là bảng phẳng nên dùng CRUD chung.
 //!
 //! Mọi truy vấn chạy trong transaction của `TenantTx` do middleware mở, nên
 //! `search_path` đã trỏ schema tenant và `app.tenant_id` đã đặt cho RLS.

@@ -3,12 +3,17 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
-use crate::{config::Config, ratelimit::RateLimiter};
+use tokio::sync::broadcast;
+
+use crate::{config::Config, ratelimit::RateLimiter, routes::events::TenantEvent};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
     pub config: Arc<Config>,
+    /// Kênh realtime (SSE) cho thông báo/biến động đơn. Thay socket.io của Nest.
+    /// Nằm trong RAM: nhiều replica cần bus dùng chung, hiện chưa có.
+    pub events: broadcast::Sender<TenantEvent>,
     /// Rate limit dạng cửa sổ cố định, theo IP — tương đương
     /// `@nestjs/throttler` khi chạy single-instance (storage mặc định của
     /// Nest cũng là in-memory). Giới hạn cụ thể (login 5/phút, refresh

@@ -3,7 +3,7 @@ name = "smartlogi-driver"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Driver app — Leptos CSR PWA (thay frontend/mobile/driver-app)"
+description = "Driver app — Leptos CSR PWA (thay app React Native/Expo cũ)"
 
 [dependencies]
 leptos.workspace = true

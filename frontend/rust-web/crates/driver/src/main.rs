@@ -1,6 +1,6 @@
 //! Ứng dụng tài xế — Leptos CSR/PWA.
 //!
-//! Thay `frontend/mobile/driver-app` (React Native/Expo) để toàn bộ frontend
+//! Thay app React Native/Expo cũ để toàn bộ frontend
 //! dùng một toolchain Rust. Chạy `./build.sh driver` ở `frontend/rust-web`.
 
 mod app;

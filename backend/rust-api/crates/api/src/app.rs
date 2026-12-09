@@ -100,6 +100,22 @@ pub fn router(state: AppState) -> Router {
             auth::authenticate,
         ));
 
+    // SSE (`/events`) chỉ đi qua `authenticate`, **không** qua `tenant_scope`:
+    // `tenant_scope` mở transaction cho cả request và chỉ commit khi handler
+    // trả về — stream sống hàng giờ sẽ giữ một connection + row lock vô hạn.
+    let events = Router::new()
+        .nest(
+            "/api/v1",
+            routes::events::protected_router().layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::authenticate,
+            )),
+        )
+        .with_state(state.clone());
+
+    // `events` được merge SAU khi `api` đã gắn `TimeoutLayer`: layer của axum chỉ
+    // áp cho route đăng ký trước nó, nên stream SSE không bị cắt ở 30 s (nếu bị
+    // cắt, trình duyệt mở lại liên tục và mỗi lần là một lượt xác thực).
     let api = Router::new()
         .nest("/api/v1", routes::public_router().merge(protected))
         .layer(PropagateRequestIdLayer::new(HeaderName::from_static(
@@ -112,6 +128,7 @@ pub fn router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::new(timeout))
         .layer(cors)
+        .merge(events)
         .with_state(state.clone());
 
     // Một binary phục vụ cả API và tĩnh: `STATIC_DIR` trỏ tới `crates/<portal>/dist`.
@@ -168,6 +185,7 @@ pub(crate) fn test_state() -> AppState {
         config: Arc::new(config),
         rate_limiter: Arc::new(RateLimiter::new()),
         idempotency: Arc::new(routes::webhook::Idempotency::default()),
+        events: routes::events::channel(),
     }
 }
 

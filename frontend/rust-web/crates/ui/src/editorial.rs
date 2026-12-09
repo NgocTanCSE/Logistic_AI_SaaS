@@ -1,4 +1,4 @@
-//! Nguyên thuỷ editorial. Port từ `packages/ui-kit/src/editorial.tsx`, giữ
+//! Nguyên thuỷ editorial. Port từ `packages/ui-kit` của bản Next cũ, giữ
 //! nguyên chuỗi class Tailwind để 4 portal nhìn giống nhau.
 //!
 //! Quy tắc (AGENTS.md §5, `tasks/design-language.md`):

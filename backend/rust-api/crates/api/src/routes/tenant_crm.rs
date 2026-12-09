@@ -1273,10 +1273,9 @@ fn round3(value: f64) -> f64 {
 
 /// Body của `optimize-async`.
 ///
-/// Portal gửi `{ orderIds }` (xem `tenant-portal/src/lib/mock/repository.ts →
-/// trips.optimize`: lấy `orderId` của các stop rồi gọi endpoint này), còn bản
-/// Rust cũ chỉ nhận `{ tripId }` — vì vậy mọi lần gọi từ portal đều 400 dù
-/// chuyến có điểm dừng. Nhận cả hai; `tripId` được ưu tiên khi có.
+/// Portal gửi `{ orderIds }` (lấy `orderId` của các stop rồi gọi endpoint này),
+/// còn bản Rust cũ chỉ nhận `{ tripId }` — vì vậy mọi lần gọi từ portal đều 400
+/// dù chuyến có điểm dừng. Nhận cả hai; `tripId` được ưu tiên khi có.
 #[derive(Debug, Deserialize, Default)]
 struct OptimizeBody {
     #[serde(rename = "tripId", default)]
@@ -1498,7 +1497,7 @@ async fn optimize_trip(
 /// Áp dụng kế hoạch tối ưu cho một hoặc nhiều chuyến.
 ///
 /// `tripId` là nguồn chính. Khi client chỉ gửi `orderIds` (portal luôn gửi dạng
-/// này — xem `trips.optimize` trong `repository.ts`), đơn được nhóm theo chuyến
+/// này — xem `trips.optimize` phía portal), đơn được nhóm theo chuyến
 /// đang chứa chúng; đơn chưa thuộc chuyến nào được gom vào một chuyến mới, vì
 /// nếu bỏ qua thì bấm "áp dụng tối ưu" từ portal không ghi được gì.
 async fn apply_plan(

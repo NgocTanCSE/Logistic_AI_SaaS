@@ -2,18 +2,28 @@
 #
 #   docker build -f frontend/rust-web/Dockerfile --build-arg PORTAL=tenant .
 #
-# Mặc định image **biên dịch wasm** tại chỗ nên build từ checkout sạch là đủ:
-# `dist/` bị `.gitignore`/`.dockerignore` loại nên không có sẵn trong repo.
+# Hai nhánh, chọn bằng stage đích:
 #
-# `--build-arg PREBUILT=1` chỉ là lối tắt cho máy dev đã chạy `./build.sh`:
-# dùng `crates/<portal>/dist` có sẵn thay vì biên dịch lại.
+#   prebuilt  (mặc định) — chỉ COPY `crates/<portal>/dist` đã build sẵn.
+#             Không cài Rust/trunk/wasm-opt: build vài giây, không cần mạng.
+#             Dùng cho `docker compose build` thường ngày.
 #
-# Ghi chú vận hành:
+#   built     — biên dịch wasm trong image (rust 1.96.1 + trunk 0.22.2).
+#             Cần khi `dist` không có trong context (checkout sạch) hoặc khi
+#             muốn tái lập hoàn toàn từ mã nguồn. Chậm và cần mạng.
+#
+# Compose chọn stage bằng `target:` (xem `docker-compose.yml`), mặc định
+# `prebuilt`, đổi bằng `RUST_WEB_TARGET=built`.
+#
+# Ghi chú biên dịch:
 # - `trunk 0.22.2` đòi rustc ≥ 1.96.1 (xem `frontend/rust-web/rust-toolchain.toml`).
 # - Trunk tự tải `wasm-bindgen` và `wasm-opt` từ GitHub ở lần build đầu. Mạng
 #   chậm/chặn làm bước `wasm-opt` timeout, nên image tải trước hai công cụ này
-#   bằng `curl` có retry. `WASM_OPT=0` để bỏ qua tối ưu hoá (build nhanh, không
-#   cần mạng) — kích thước wasm lớn hơn nhưng chức năng không đổi.
+#   bằng `curl` có retry. `WASM_OPT=0` để bỏ qua tối ưu hoá (build nhanh hơn).
+
+# ---------------------------------------------------------------------------
+# Nhánh biên dịch wasm (chỉ dùng khi target=built)
+# ---------------------------------------------------------------------------
 FROM rust:1.96.1-bookworm AS builder
 
 RUN apt-get update \
@@ -25,7 +35,6 @@ RUN cargo install trunk --locked --version 0.22.2 \
     && cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
 ARG PORTAL=tenant
-ARG PREBUILT=0
 # `api` = gọi backend thật qua `/api/v1`; `mock` = dữ liệu mô phỏng trong wasm.
 # Đây là biến biên dịch (`option_env!`), không đổi được lúc chạy container.
 ARG NEXT_PUBLIC_DATA_SOURCE=api
@@ -63,22 +72,43 @@ RUN if [ "${WASM_OPT}" = "1" ]; then \
       && rm -f /tmp/wasm-opt.tar.gz; \
     fi
 
-# Chỉ biên dịch khi không dùng dist có sẵn. `PREBUILT=1` vẫn kiểm tra thư mục
-# dist thật sự có index.html, không âm thầm phục vụ thư mục rỗng.
-RUN if [ "${PREBUILT}" = "1" ]; then \
-      test -f "frontend/rust-web/crates/${PORTAL}/dist/index.html" \
-        || (echo "PREBUILT=1 nhưng thiếu crates/${PORTAL}/dist/index.html — chạy ./build.sh ${PORTAL} trước" >&2; exit 1); \
-      echo "dùng dist có sẵn cho ${PORTAL}"; \
-    elif [ "${WASM_OPT}" = "1" ]; then \
+RUN if [ "${WASM_OPT}" = "1" ]; then \
       cd "frontend/rust-web/crates/${PORTAL}" && trunk build --release; \
     else \
       cd "frontend/rust-web/crates/${PORTAL}" && trunk build --release --no-default-features; \
     fi
 
+# ---------------------------------------------------------------------------
+# Nền runtime dùng chung
+# ---------------------------------------------------------------------------
 FROM nginx:1.27-alpine AS runtime
 
-ARG PORTAL=tenant
-COPY --from=builder /app/frontend/rust-web/crates/${PORTAL}/dist /usr/share/nginx/html
+# wasm và manifest phải đúng MIME; `/etc/nginx/mime.types` của image đã có wasm,
+# còn webmanifest thì không — nginx.conf gán riêng (`default_type`).
 COPY frontend/rust-web/nginx.conf /etc/nginx/conf.d/default.conf
 
 EXPOSE 80
+
+# ---------------------------------------------------------------------------
+# prebuilt (mặc định): dùng `dist` đã có trong repo, không cần toolchain
+# ---------------------------------------------------------------------------
+FROM runtime AS prebuilt
+
+ARG PORTAL=tenant
+
+# Kiểm tra `dist` thật sự có index.html: copy thư mục rỗng sẽ phục vụ 404 và
+# lỗi chỉ lộ ra khi mở trình duyệt.
+COPY frontend/rust-web/crates/${PORTAL}/dist /usr/share/nginx/html
+RUN test -f /usr/share/nginx/html/index.html \
+    || (echo "thiếu crates/${PORTAL}/dist/index.html — chạy frontend/rust-web/build.sh ${PORTAL}" >&2; exit 1)
+
+# ---------------------------------------------------------------------------
+# built: copy kết quả vừa biên dịch
+# ---------------------------------------------------------------------------
+FROM runtime AS built
+
+ARG PORTAL=tenant
+
+COPY --from=builder /app/frontend/rust-web/crates/${PORTAL}/dist /usr/share/nginx/html
+RUN test -f /usr/share/nginx/html/index.html \
+    || (echo "trunk không sinh index.html cho ${PORTAL}" >&2; exit 1)

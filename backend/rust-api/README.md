@@ -1,40 +1,43 @@
-# Rust API — backend thay thế tương lai
+# Rust API — backend duy nhất của SmartLogi
 
-> Trạng thái: **khung đã dựng, chưa chuyển module nào**. `backend/core-api` vẫn là backend
-> đang phục vụ. Mục tiêu của workspace này là để việc chuyển đổi sau này chỉ là thay
-> implementation, không đổi hợp đồng `/api/v1`.
+> Trạng thái: **production**. Backend Nest cũ đã gỡ; `rust-api` phục vụ toàn bộ
+> `/api/v1/*`, GPS ingest, webhook ra ngoài, AI và outbox dispatcher trong một binary axum.
 
-## Vì sao có hai backend
+## Phạm vi
 
-Báo cáo SmartLogi mô tả kiến trúc microservice cũ. Repo hiện tại đã gộp về modular
-monolith `backend/core-api` (NestJS) + 2 service Go. Rust API được dựng song song để:
+Một binary `smartlogi-api` gánh tất cả:
 
-- giữ nguyên route, payload, response envelope;
-- thay từng nhóm route bằng cờ môi trường ở gateway;
-- rollback bằng cách trỏ gateway về core-api.
+- `/api/v1/*` — route nghiệp vụ (IAM, WMS, orders, logistics, finance, customer, admin...).
+  `routes/contract.rs` là bảng route; `routes/meta.rs` báo `implemented`/`pending`.
+- `/api/v1/gps/ingest` + listener UDP `:8091` — nhận điểm GPS thiết bị.
+- `/api/v1/inbound/webhooks/*` — webhook nội bộ (SSRF guard, HMAC, idempotency).
+- `/api/v1/ai/v1/*` + `/api/v1/routing/solve` — VRP heuristic + dự báo/churn.
+- Outbox dispatcher nền — phát event nghiệp vụ (webhook + thông báo).
 
-Không xoá `backend/core-api` cho tới khi mọi route đã chuyển và có kiểm thử tương đương.
+Rate limit và idempotency webhook giữ trong RAM của tiến trình — đúng cho một instance.
+Scale nhiều replica cần store dùng chung (hiện chưa có).
 
 ## Cấu trúc
 
 ```
 backend/rust-api/
 ├── Cargo.toml                 # workspace
-├── rust-toolchain.toml        # pin 1.82
+├── rust-toolchain.toml        # pin toolchain
 ├── Dockerfile                 # multi-stage, chạy cổng 8080
 ├── .env.example
-├── migrations/                # nơi đặt SQL khi bắt đầu chuyển schema
+├── migrations/                # schema chuẩn (sqlx); áp bằng `smartlogi-api --migrate`
+├── tests/                     # test RLS đọc/ghi chéo tenant (SQL)
 └── crates/
-    ├── domain/                # kiểu thuần, không phụ thuộc framework/DB
-    │   └── src/{lib,models,auth}.rs
-    ├── infra/                 # pool Postgres, kiểm tra tên schema tenant
-    │   └── src/{lib,db,tenancy}.rs
+    ├── domain/                # kiểu thuần + Permission/Role (nguồn chuẩn quyền)
+    ├── dto/                   # DTO request/response
+    ├── infra/                 # pool Postgres, transaction theo tenant (RLS)
     └── api/                   # axum: config, state, auth extractor, routes
         └── src/
             ├── main.rs
-            ├── app.rs         # CORS, request-id, trace, timeout
+            ├── app.rs         # CORS, request-id, trace, timeout, phục vụ tĩnh tuỳ chọn
+            ├── bootstrap.rs   # DDL bảng platform idempotent
             ├── config.rs
-            ├── error.rs       # envelope lỗi giống NestJS
+            ├── error.rs       # envelope lỗi `{ error, message, statusCode }`
             ├── auth.rs        # JWT extractor + kiểm tra quyền
             └── routes/        # mỗi nhóm route một file
 ```
@@ -53,53 +56,51 @@ backend/rust-api/
 
 ## Trạng thái route
 
-`routes/meta.rs` liệt kê mọi route của `/api/v1`: `IMPLEMENTED` (11 route) là những
-path trả dữ liệu hữu ích, `PENDING` (295 path còn lại) trả `501 not_implemented`
-**sau khi** JWT được kiểm tra, để `repository.ts` luôn có danh sách đường dẫn đầy đủ
-cho dù module nào đó chưa chuyển về Rust. Danh sách đầy đủ trả qua
-`GET /api/v1/meta/routes`.
+`routes/meta.rs` liệt kê mọi route của `/api/v1`: route đã port trả dữ liệu thật,
+`PENDING` trả `501 not_implemented` **sau khi** JWT được kiểm tra. Danh sách đầy đủ
+(implemented / pending / theo module) trả qua `GET /api/v1/meta/routes`.
 
-- `GET /api/v1/health`, `GET /api/v1/meta/routes`
-- 9 AI endpoint (`ai.rs`): `POST /api/v1/logistics/trips/optimize`,
+- `GET /api/v1/health`, `GET /api/v1/health/ready`, `GET /api/v1/meta/routes`
+- AI (`ai.rs`): `POST /api/v1/logistics/trips/optimize`,
   `POST /api/v1/logistics/trips/:id/optimize`, `GET /api/v1/logistics/drivers/ranking`,
   `GET /api/v1/logistics/vehicles/fuel/predict`, `POST /api/v1/forecast`,
   `GET /api/v1/customers/scoring`, `GET /api/v1/anomalies`,
   `POST /api/v1/ai-insights/decide`, `POST /api/v1/admin/ai-insights/:id/decision`.
 
-Mọi path còn lại cũng đã khai báo — trả `501` phục vụ `ước tính tiến độ Migration`,
-không phải lỗi runtime. Khi một module được chuyển, đổi `PENDING` → `IMPLEMENTED`.
+Mọi path còn lại cũng đã khai báo — trả `501` phục vụ ước tính tiến độ chuyển đổi,
+không phải lỗi runtime. Khi một module được port xong, route rời khỏi `PENDING`.
 
 ## Chạy trên host
 
-Chỉ chạy trên host triển khai, không chạy local theo `AGENTS.md`.
+Backend và portal chạy bằng Docker Compose trên
+host triển khai.
 
 ```bash
-cp .env.example .env
-docker build -t smartlogi-rust-api .
-docker run --env-file .env -p 8080:8080 smartlogi-rust-api
+docker compose up -d --build rust-api
 ```
 
 Kiểm tra:
 
 ```bash
-curl -s localhost:8080/api/v1/health
-curl -s localhost:8080/api/v1/meta/routes
+curl -s localhost:8082/api/v1/health
+curl -s localhost:8082/api/v1/meta/routes
 ```
 
 ## Kiểm thử
 
-`domains` và `api` đều có unit test cho:
+`domain`, `dto`, `infra` và `api` đều có unit test cho:
 
 - tên schema tenant: `safe_schema_name` (XSS/vấn đề tên table);
 - map trạng thái đơn: `OrderStatus::can_move_to` + `STATUS_ORDER` tiến mỗi lần
   một trạng thái, không cho lùi;
 - phân quyền theo vai trò: `Claims::allows`, quyền ngắn nhất và wildcard scope;
+- quyền của mỗi vai trò đều thuộc `Permission::ALL` và mỗi quyền tenant được cấp
+  cho ít nhất một vai trò;
 - đối soát COD đúng/lệch;
 - cách ly tenant: token tenant A không đọc được dữ liệu tenant B.
 
 Khi thêm module, thêm test cho mỗi điều kiện trên. Unit test chạy bằng
-`cargo test --workspace`; PATH/BUILD không kiểm thử: `tmp_check.py` đảm bảo
-mọi route `/api/v1` đã được khai báo và mọi package route không trùng lặp.
+`cargo test --workspace`; cổng tĩnh SQL ↔ schema nằm trong `scripts/rust/sql-*.mjs`.
 
 ## Biến môi trường
 

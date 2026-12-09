@@ -2,7 +2,7 @@
 //! pack-log, shifts), tasks, waves, putaway suggestion, product import.
 //!
 //! Port gói B9a + B9b — các route còn 501 trong hợp đồng `contract.rs`.
-//! Hành vi map 1:1 controller/service NestJS (`backend/core-api`), bao gồm
+//! Hành vi map 1:1 controller/service NestJS của bản cũ, bao gồm
 //! optimistic locking bằng `version` và ghi `stock_movements`.
 
 use axum::{

@@ -1,10 +1,10 @@
 /**
  * SmartLogi — canonical UI tokens (single source of truth).
  *
- * Every portal imports this preset from its own tailwind.config.ts:
+ * The Rust portals import this preset from `frontend/rust-web/tailwind.config.js`:
  *
- *   const uiPreset = require('../../../packages/ui-tokens/tailwind-preset.cjs');
- *   const config: Config = { presets: [uiPreset], content: [...] };
+ *   const preset = require('../../packages/ui-tokens/tailwind-preset.cjs');
+ *   module.exports = { presets: [preset], content: [...] };
  *
  * Phase 2.5 visual language: "warm operational editorial".
  * Paper + ink + one sage accent. Dense tables, hairline rules, no decorative

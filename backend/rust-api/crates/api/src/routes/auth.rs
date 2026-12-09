@@ -1,7 +1,7 @@
 //! Xác thực: login tenant/mobile, refresh, quên/đổi mật khẩu, profile,
 //! danh sách tenant cho ô chọn ở trang đăng nhập, và verify API key.
 //!
-//! Bám sát `backend/core-api/src/modules/iam/auth/auth.service.ts`:
+//! Bám sát `auth.service.ts` của bản Nest cũ:
 //! - access token 1 ngày, refresh 7 ngày, cùng secret với Nest;
 //! - role phải nằm trong allow-list của portal;
 //! - quyền là hợp của mọi role;
@@ -561,7 +561,7 @@ fn sign_session(
 
 /// Schema thực tế phải đọc cho tenant này.
 ///
-/// `schema.prisma` của core-api **không** khai `multiSchema`, nên Prisma luôn
+/// Schema (xem `backend/rust-api/migrations`) **không** dùng nhiều schema, nên
 /// sinh SQL có tên schema `"public"` cứng. Core-api cũng đã được sửa để provision
 /// vào `public` + `tenant_id` (xem `admin-tenants.controller.ts`), nhưng **tenant
 /// tạo trước bản sửa** vẫn còn `db_schema_name` trỏ một schema riêng để trống

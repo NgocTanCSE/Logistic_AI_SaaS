@@ -84,9 +84,7 @@ pub fn order_status_tone(status: &str) -> StatusTone {
             StatusTone::Info
         }
         "PICKING" | "PACKED" | "PENDING_PICKUP" => StatusTone::Warning,
-        "PLANNED" | "SCHEDULED" | "DRAFT" | "PENDING" | "NEW" | "UNASSIGNED" => {
-            StatusTone::Neutral
-        }
+        "PLANNED" | "SCHEDULED" | "DRAFT" | "PENDING" | "NEW" | "UNASSIGNED" => StatusTone::Neutral,
         // Tài xế / phương tiện.
         "AVAILABLE" | "ACTIVE" => StatusTone::Success,
         "ON_TRIP" | "IN_USE" => StatusTone::Info,

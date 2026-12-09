@@ -10,7 +10,7 @@ pub struct Config {
     pub db_max_connections: u32,
     pub jwt_secret: String,
     /// Refresh tokens: Nest dùng `JWT_REFRESH_SECRET` nếu có, ngược lại dùng
-    /// `JWT_SECRET` (`jwtRefreshSecret()` trong shared-types).
+    /// `JWT_SECRET` (mặc định dùng chung access secret nếu không đặt riêng).
     /// Tách khỏi access secret đúng như Nest (`JWT_REFRESH_SECRET`);
     /// T2.1 dùng khi verify refresh token.
     #[allow(dead_code)]
@@ -46,7 +46,7 @@ pub struct Config {
     /// Cờ cho phép webhook đích dùng `http` thay vì `https` (chỉ môi trường nội bộ).
     pub allow_insecure_webhooks: bool,
     /// `AI_API_KEY` — token service nội bộ dùng cho nhóm route `/ai/v1/*`
-    /// (thay `workers/ai-worker`). Thiếu ⇒ chỉ JWT người dùng mới gọi được.
+    /// (thay Cloudflare AI Worker cũ). Thiếu ⇒ chỉ JWT người dùng mới gọi được.
     pub ai_api_key: Option<String>,
 }
 
@@ -81,8 +81,7 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let app_env = env::var("APP_ENV").unwrap_or_else(|_| "development".to_string());
 
-        let database_url = env::var("DATABASE_URL")
-            .context("DATABASE_URL is required (same value as backend/core-api)")?;
+        let database_url = env::var("DATABASE_URL").context("DATABASE_URL is required")?;
 
         let jwt_secret = env::var("JWT_SECRET")
             .unwrap_or_else(|_| "dev-only-change-me-smartlogi-secret-please-rotate".to_string());

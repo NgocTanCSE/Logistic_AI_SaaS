@@ -205,6 +205,7 @@ mod tests {
             }),
             rate_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new()),
             idempotency: std::sync::Arc::new(crate::routes::webhook::Idempotency::default()),
+            events: crate::routes::events::channel(),
         }
     }
 

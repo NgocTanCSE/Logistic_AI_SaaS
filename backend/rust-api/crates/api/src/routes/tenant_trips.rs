@@ -1,6 +1,6 @@
 //! Chuyến, POD, mobile trips, driver-app.
 //!
-//! Hành vi map 1:1 `backend/core-api/src/modules/logistics/{trips,fleet}` và
+//! Hành vi map 1:1 module logistics/trips + fleet của bản Nest cũ và
 //! `logistics.service.ts#dispatchTrip`:
 //! - chỉ trip `PLANNED|DRAFT|NEW` mới dispatch được;
 //! - tài xế phải `AVAILABLE`, bằng lái chưa hết hạn, không đang giữ trip khác;

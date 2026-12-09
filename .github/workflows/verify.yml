@@ -1,12 +1,14 @@
 name: verify
 
-# CI là cổng bắt buộc: AGENTS.md cấm chạy npm/pnpm/docker/prisma trên máy dev,
-# nên đây là nơi duy nhất chứng minh code biên dịch và RLS đúng.
+# CI là cổng bắt buộc: đây là nơi duy nhất chứng minh code biên dịch và RLS đúng.
+# Toàn bộ job chạy Rust + psql; không còn Node/pnpm/Prisma.
 #
-# Ba job độc lập để biết ngay cái nào hỏng:
-#   static-tests -> hợp đồng route + phân quyền (không cần cài gì)
-#   typecheck    -> build thật các package (đúng lệnh Dockerfile dùng)
-#   rls          -> PostgreSQL + PostGIS, chạy migration, seed, test đọc/ghi
+# Backend/frontend production là Rust (backend/rust-api, frontend/rust-web).
+# Các job:
+#   rust     -> fmt + clippy + test (cargo)
+#   rust-web -> trunk build wasm cho 5 portal
+#   rls      -> PostgreSQL + PostGIS, chạy migration Prisma, seed, test đọc/ghi
+#   schema   -> kiểm tra tĩnh SQL Rust ↔ migration
 
 on:
   pull_request:
@@ -15,100 +17,66 @@ on:
       - main
 
 jobs:
-  static-tests:
-    name: Hợp đồng route + phân quyền
+  rust:
+    name: Rust API
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend/rust-api
+      - name: fmt
+        run: cargo fmt --manifest-path backend/rust-api/Cargo.toml --all -- --check
+      - name: clippy
+        run: cargo clippy --manifest-path backend/rust-api/Cargo.toml --all-targets -- -D warnings
+      - name: test
+        run: cargo test --manifest-path backend/rust-api/Cargo.toml
+
+  rust-web:
+    name: 5 portal Leptos (trunk build)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        portal: [tenant, customer, pack, admin, driver]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend/rust-web
+      # `dist/` bị dockerignore/gitignore loại nên CI luôn biên dịch wasm thật.
+      - name: Cài trunk
+        run: cargo install trunk --locked --version 0.22.2
+      # CSS được commit; nếu lệch nguồn thì class mới mất style. Binary
+      # Tailwind tĩnh, không cần Node.
+      - name: app.css khớp nguồn
+        run: frontend/rust-web/scripts/tailwind.sh --check
+      - name: Build portal ${{ matrix.portal }}
+        working-directory: frontend/rust-web/crates/${{ matrix.portal }}
+        run: trunk build --release --no-default-features
+
+  # Câu SQL Rust tham chiếu tên bảng/cột; `cargo check` không thấy lỗi đó.
+  schema:
+    name: SQL ↔ schema
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      # Không cần cài dependency: test chỉ đọc file nguồn bằng node:fs.
-      - name: Chạy test tĩnh
-        run: node --test backend/core-api/test/*.cjs
-
-  typecheck:
-    name: Build + typecheck
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      # Không truyền `version`: action-setup@v4 đọc `packageManager` trong
-      # package.json. Khai cả hai chỗ làm action báo xung đột phiên bản và fail.
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: pnpm
-
-      - name: Cài dependency
-        run: pnpm install --no-frozen-lockfile
-
-      # Thứ tự bắt buộc: package nội bộ phải có dist trước khi app import.
-      - name: Build package nội bộ
-        run: |
-          pnpm --filter shared-types build
-          pnpm --filter wms-engine build
-
-      - name: Generate Prisma client
-        run: pnpm --filter prisma-schemas exec prisma generate
-
-      # Dùng chính lệnh `build` mà Dockerfile dùng. `tsc --noEmit` sẽ xung đột
-      # với `declaration: true` + `incremental: true` trong tsconfig của repo.
-      - name: Build core-api
-        run: pnpm --filter core-api build
-
-      - name: Build api-gateway
-        run: pnpm --filter api-gateway build
-
-      # Portal import ui-kit/ui-components qua dist, nên phải build trước khi
-      # typecheck. Bốn portal chạy cùng bước để một lỗi JSX/kiểu chặn merge.
-      - name: Build UI packages
-        run: |
-          pnpm --filter ui-kit build
-          pnpm --filter ui-components build
-
-      - name: Typecheck portals
-        run: |
-          pnpm exec tsc -p frontend/reporting/tenant-portal/tsconfig.json --noEmit
-          pnpm exec tsc -p frontend/reporting/customer-portal/tsconfig.json --noEmit
-          pnpm exec tsc -p frontend/reporting/pack-station-web/tsconfig.json --noEmit
-          pnpm exec tsc -p frontend/feature-test/admin-portal/tsconfig.json --noEmit
-
-  # Typecheck không bắt được lỗi static export/Suspense của Next. Build thật
-  # cả bốn portal — đây là lệnh Vercel/Dockerfile dùng khi deploy.
-  portals:
-    name: Build 4 portal
-    runs-on: ubuntu-latest
-    env:
-      NEXT_TELEMETRY_DISABLED: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: pnpm
-
-      - name: Cài dependency
-        run: pnpm install --no-frozen-lockfile
-
-      - name: Build package nội bộ
-        run: |
-          pnpm --filter shared-types build
-          pnpm --filter ui-kit build
-          pnpm --filter ui-components build
-
-      - name: Build tenant-portal
-        run: pnpm --filter tenant-portal build
-
-      - name: Build customer-portal
-        run: pnpm --filter customer-portal build
-
-      - name: Build pack-station-web
-        run: pnpm --filter pack-station-web build
-
-      - name: Build admin-portal
-        run: pnpm --filter admin-portal build
+      - name: Cột trong SQL phải tồn tại trong migration
+        run: node scripts/rust/sql-columns-exist.mjs
+      - name: INSERT phải truyền id/updated_at khi bảng có cột đó
+        run: node scripts/rust/sql-insert-columns.mjs
+      - name: INSERT ... RETURNING dùng alias phải khớp bảng đích
+        run: node scripts/rust/sql-returning-alias.mjs
 
   rls:
     name: RLS đọc/ghi theo tenant
@@ -133,59 +101,24 @@ jobs:
       APP_DB_USER: smartlogi_app
     steps:
       - uses: actions/checkout@v4
-      # Không truyền `version`: action-setup@v4 đọc `packageManager` trong
-      # package.json. Khai cả hai chỗ làm action báo xung đột phiên bản và fail.
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: pnpm
-
-      - name: Cài dependency
-        run: pnpm install --no-frozen-lockfile
-
-      - name: Generate Prisma client
-        run: pnpm --filter prisma-schemas exec prisma generate
-
-      # Role ứng dụng phải tồn tại trước khi migration tạo policy/grant, và nó
-      # phải KHÔNG phải superuser — nếu là superuser thì RLS bị bypass và test
-      # sẽ pass một cách vô nghĩa.
-      - name: Tạo application role (NOSUPERUSER, NOBYPASSRLS)
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
-          SELECT format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
-                        'smartlogi_app', 'postgres')
-          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'smartlogi_app')
-          \gexec
-          SQL
-
-      - name: Áp migration
-        run: pnpm --filter prisma-schemas exec prisma migrate deploy --schema prisma/schema.prisma
-
-      - name: Seed dữ liệu
-        env:
-          SEED_SUPER_ADMIN_PASSWORD: ci-only-not-a-real-secret
-          SEED_TENANT_PASSWORD: ci-only-not-a-real-secret
-        run: pnpm --filter prisma-schemas exec prisma db seed --schema prisma/schema.prisma
-
-      - name: Test RLS đọc + ghi
-        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/prisma-schemas/prisma/tests/tenant-isolation.sql
-
-  rust:
-    name: Rust API
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend/rust-api
-      - name: fmt
-        run: cargo fmt --manifest-path backend/rust-api/Cargo.toml --all -- --check
-      - name: clippy
-        run: cargo clippy --manifest-path backend/rust-api/Cargo.toml --all-targets -- -D warnings
-      - name: test
-        run: cargo test --manifest-path backend/rust-api/Cargo.toml
+
+      # Không còn Node/Prisma: chính binary Rust tạo role ứng dụng, áp migration
+      # và seed. Bước này cũng là test tích hợp cho `--migrate` / `--seed`.
+      - name: Build binary
+        run: cargo build --manifest-path backend/rust-api/Cargo.toml --bin smartlogi-api
+
+      - name: Áp migration + seed bằng Rust
+        env:
+          SEED_ON_START: "true"
+          SEED_SUPER_ADMIN_PASSWORD: ci-only-not-a-real-secret
+          SEED_TENANT_PASSWORD: ci-only-not-a-real-secret
+        run: |
+          backend/rust-api/target/debug/smartlogi-api --migrate
+          backend/rust-api/target/debug/smartlogi-api --seed
+
+      - name: Test RLS đọc + ghi
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/rust-api/tests/tenant-isolation.sql

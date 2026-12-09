@@ -24,10 +24,10 @@ fi
 # đúng như compose của 4 portal Next; đặt mock để chạy demo tĩnh không backend.
 export NEXT_PUBLIC_DATA_SOURCE="${NEXT_PUBLIC_DATA_SOURCE:-api}"
 
-TAILWIND="$ROOT/../../node_modules/.bin/tailwindcss"
 # Luôn sinh lại CSS: nguồn quyết định nội dung là class trong *.rs, không phải
 # tw.css, nên so sánh mtime của tw.css là sai (class mới sẽ không được sinh).
-"$TAILWIND" -c "$ROOT/tailwind.config.js" -i "$ROOT/styles/tw.css" -o "$ROOT/styles/app.css" --minify
+# Binary Tailwind tĩnh — không cần Node/npm/pnpm (xem `scripts/tailwind.sh`).
+"$ROOT/scripts/tailwind.sh"
 
 cd "$CRATE"
 trunk build --release

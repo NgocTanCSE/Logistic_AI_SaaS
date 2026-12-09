@@ -3,9 +3,8 @@
  * Kiểm tra tĩnh: mọi `INSERT INTO <bảng>` trong route Rust phải truyền `id` và
  * `updated_at` khi bảng có hai cột đó.
  *
- * Vì sao cần: Prisma sinh `id` (`@default(uuid())`) và `updatedAt`
- * (`@updatedAt`) ở **client**, nên schema Postgres không có DEFAULT cho chúng và
- * cột là NOT NULL. Thiếu một trong hai ⇒ mọi thao tác tạo mới trả 500
+ * Vì sao cần: `id` và `updated_at` do tầng ứng dụng sinh (không có DEFAULT ở
+ * Postgres) và là NOT NULL. Thiếu một trong hai ⇒ mọi thao tác tạo mới trả 500
  * (`null value in column "id"/"updated_at" ... violates not-null constraint`),
  * trong khi sweep GET vẫn xanh và test đơn vị vẫn pass.
  *
@@ -15,46 +14,13 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { requiredInsertColumns } from './schema.mjs';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '../..');
 const ROUTES = join(REPO, 'backend/rust-api/crates/api/src/routes');
-const SCHEMA = join(REPO, 'packages/prisma-schemas/prisma/schema.prisma');
 
-/** Bảng theo Prisma → cột bắt buộc phải truyền khi INSERT. */
-function requiredColumns() {
-  const result = new Map();
-  let model = null;
-  let table = null;
-  let fields = [];
-
-  for (const line of readFileSync(SCHEMA, 'utf8').split('\n')) {
-    const trimmed = line.trim();
-    if (model === null) {
-      const start = /^model\s+(\w+)\s*\{/.exec(trimmed);
-      if (start) {
-        model = start[1];
-        table = null;
-        fields = [];
-      }
-      continue;
-    }
-    if (trimmed === '}') {
-      const mapped = /@@map\("([^"]+)"\)/.exec(fields.join(' '));
-      const name = mapped ? mapped[1] : model;
-      const set = new Set(fields.map((field) => field.split(/\s+/)[0]));
-      const required = [];
-      if (set.has('id')) required.push('id');
-      if (set.has('updatedAt')) required.push('updated_at');
-      result.set(name, required);
-      model = null;
-      continue;
-    }
-    fields.push(trimmed.replace(/\/\/.*$/, ''));
-  }
-  return result;
-}
-
-const required = requiredColumns();
+const required = requiredInsertColumns();
 const problems = [];
 
 for (const file of readdirSync(ROUTES).filter((name) => name.endsWith('.rs'))) {

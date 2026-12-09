@@ -5,7 +5,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 /// Open the shared PostgreSQL pool.
 ///
 /// Tenant data is isolated with row-level security; the connection role must
-/// not be a superuser (same `APP_DB_USER` rule as `backend/core-api`).
+/// not be a superuser (same `APP_DB_USER` rule the old backend used).
 pub async fn connect(database_url: &str, max_connections: u32) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(max_connections.max(1))

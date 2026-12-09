@@ -1,14 +1,16 @@
 node_modules
 **/node_modules
+# `dist/` của trunk bị loại khỏi context, nhưng image portal cần bản đã build
+# khi `RUST_WEB_PREBUILT=1` (build nhanh, không cần toolchain trong image).
 dist
 **/dist
+!frontend/rust-web/crates/*/dist
 .next
 **/.next
 .git
 .github
 *.log
 **/*.db
-!.packages/prisma-schemas/prisma/dev.db
 .vscode
 *.md
 scripts/

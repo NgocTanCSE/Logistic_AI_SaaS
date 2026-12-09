@@ -29,9 +29,9 @@ struct RouteInfo {
 
 /// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
 const NOTES: &[&str] = &[
-    "Danh sách `implemented` lấy trực tiếp từ router đã port, không khai tay.",
-    "Route còn lại trả 501 not_implemented; gateway chuyển tiếp sang core-api.",
-    "Bảng contract.rs sinh từ controller Nest, đã đổi :id → {id} cho axum 0.8.",
+    "Toàn bộ 287 route của hợp đồng cũ đã có handler trong binary này.",
+    "`pending` rỗng; route lạ trả 404, route đã khai mà chưa port sẽ trả 501.",
+    "Realtime: `GET /api/v1/events` (SSE) thay socket.io; cron nền chạy trong tiến trình.",
 ];
 
 // BEGIN GENERATED — chạy scripts/rust/gen-route-meta.mjs, đừng sửa tay
@@ -365,7 +365,7 @@ fn route_info() -> RouteInfo {
 
     RouteInfo {
         service: "smartlogi-rust-api",
-        contract: "/api/v1 (shared with backend/core-api)",
+        contract: "/api/v1",
         implemented: implemented.into_iter().map(str::to_string).collect(),
         pending,
         by_module: modules

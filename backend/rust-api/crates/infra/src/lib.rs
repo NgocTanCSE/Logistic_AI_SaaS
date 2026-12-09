@@ -1,6 +1,5 @@
-//! Persistence primitives. The schema remains owned by `packages/prisma-schemas`
-//! until the migration is complete; this crate only opens the pool and guards
-//! tenant schema names.
+//! Persistence primitives: pool, tenant transaction (RLS) và kiểu thời gian.
+//! Schema do `backend/rust-api/migrations` quản lý; crate này không định nghĩa bảng.
 
 pub mod db;
 pub mod tenancy;

@@ -5,8 +5,8 @@
  * cạn, RLS sai sau khi transaction bị rollback…) mà một lần đo tải ngắn không
  * thấy.
  *
- * Chạy *song song* cả hai backend để phát hiện một bên chết mà bên kia vẫn
- * sống — đúng tình huống canary 100%.
+ * Đặt `NEST_URL` (tuỳ chọn) để chạy song song thêm một backend đối chiếu; mặc
+ * định chỉ soak rust-api.
  *
  * Dùng:
  *   RUST_URL=http://127.0.0.1:8082 TENANT_SLUG=... EMAIL=... PASSWORD=... \
@@ -19,12 +19,11 @@
  *   OUT=/tmp/soak.jsonl   ghi JSONL, mỗi cửa sổ một dòng (append)
  *   MAX_ERROR_RATE=0.01   ngưỡng error rate của Rust
  *   MAX_P95_MS=2000       ngưỡng tuyệt đối p95 (chống chậm dần)
- *   RPS=10                số request/giây (phải dưới rate limit gateway)
+ *   RPS=10                số request/giây
  *
- * Lưu ý rate limit: gateway mặc định chặn 1000 request/phút cho mỗi IP. Soak
- * chạy nhanh hơn ngưỡng đó sẽ tự tạo ra 429 và báo "lỗi" giả. `RPS` mặc định
- * 10 (600/phút) để đo xu hướng dài hạn mà không tự bắn vào giới hạn. Muốn đo
- * năng lực thật thì dùng `load.mjs`, nơi gọi thẳng backend.
+ * Lưu ý rate limit: rust-api chặn theo IP (login 5/phút, refresh 10/phút).
+ * `RPS` mặc định 10 để đo xu hướng dài hạn mà không tự bắn vào giới hạn. Muốn
+ * đo năng lực thật thì dùng `load.mjs`.
  *
  * Soak 7 ngày thật sự cần một máy chạy liên tục; script này chạy được cả bản
  * ngắn (HOURS=0.05) để kiểm cơ chế, và bản dài để nghiệm thu C4.

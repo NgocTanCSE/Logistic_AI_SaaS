@@ -1,6 +1,7 @@
 # Contributing to SmartLogi SaaS
 
-Thank you for your interest in contributing to SmartLogi SaaS! This document provides guidelines and information about contributing to this project.
+Thank you for your interest in contributing to SmartLogi SaaS! This document provides guidelines
+and information about contributing to this project.
 
 ## Table of Contents
 
@@ -15,16 +16,18 @@ Thank you for your interest in contributing to SmartLogi SaaS! This document pro
 
 ## Code of Conduct
 
-This project and everyone participating in it is governed by our [Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code.
+This project and everyone participating in it is governed by our
+[Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code.
 
 ## Getting Started
 
 ### Prerequisites
 
-- Node.js 20.x or later
-- pnpm 9.x or later
+- Rust toolchain (`rust-toolchain.toml` pins the version) + `trunk` 0.22.2 + target
+  `wasm32-unknown-unknown` for the web portals
+- Python 3 (static SQL checks) — Node is no longer needed
 - Docker and Docker Compose
-- PostgreSQL 15+ (or use Docker)
+- PostgreSQL 15+ with PostGIS (or use the compose stack)
 
 ### Development Setup
 
@@ -34,31 +37,24 @@ This project and everyone participating in it is governed by our [Code of Conduc
    cd smartlogi-saas
    ```
 
-2. **Install dependencies**
+2. **Set up environment variables**
    ```bash
-   pnpm install
+   cp .env.example .env
+   # Fill in POSTGRES_PASSWORD, JWT_SECRET, ...
    ```
 
-3. **Start infrastructure services**
+3. **Start the stack**
    ```bash
-   docker-compose up -d postgres redis kafka minio
+   docker compose up -d --build
    ```
 
-4. **Set up environment variables**
-   ```bash
-   cp .env.docker .env
-   # Edit .env with your local configuration
-   ```
+   This brings up Postgres/PostGIS, S3 (LocalStack), the Prisma `db-migrator`, `rust-api` and the
+   five Leptos portals (tenant/customer/pack/admin/driver). Set `SEED_ON_START=true` (plus the seed
+   passwords) to load demo data.
 
-5. **Run database migrations**
+4. **Build a portal wasm locally** (allowed by AGENTS.md inside `frontend/rust-web/**`)
    ```bash
-   pnpm --filter prisma-schemas exec prisma db push
-   pnpm --filter prisma-schemas exec prisma db seed
-   ```
-
-6. **Start development servers**
-   ```bash
-   pnpm dev
+   cd frontend/rust-web && ./build.sh tenant
    ```
 
 ## How to Contribute
@@ -72,7 +68,7 @@ When creating a bug report, include:
 - Steps to reproduce the issue
 - Expected behavior
 - Actual behavior
-- Environment details (OS, Node.js version, etc.)
+- Environment details (OS, Rust/Node version, etc.)
 
 ### Suggesting Enhancements
 
@@ -110,72 +106,77 @@ Use conventional commits format:
 
 ## Coding Standards
 
-### TypeScript/JavaScript
+### Rust backend (`backend/rust-api`)
 
-- Use TypeScript for all new code
-- Follow ESLint and Prettier configurations
-- Use meaningful variable and function names
-- Add types for all function parameters and return values
-- Avoid `any` type when possible
+- Keep the response envelope stable: `{ data, meta }` for lists, `{ data }` for one record,
+  `{ error, message, statusCode }` for errors.
+- Tenant schema names must pass `infra::safe_schema_name` before any SQL.
+- Business tables are managed by Prisma migrations; only idempotent platform DDL belongs in
+  `bootstrap.rs`.
+- Run `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` before opening a PR.
 
-### NestJS Services
+### Rust web (`frontend/rust-web`)
 
-- Use dependency injection
-- Follow NestJS module structure
-- Add proper validation with class-validator
-- Use DTOs for request/response objects
-- Implement proper error handling
+- Leptos CSR, one crate per portal; shared primitives live in `crates/ui`, `crates/shell`,
+  `crates/shared`. Do not import across portal crates.
+- Reuse the editorial primitives instead of rebuilding tables/forms/headers.
+- `trunk build --release` for the portal you touched must succeed.
 
-### React/Next.js Apps
+### Schema / SQL
 
-- Use functional components with hooks
-- Follow Next.js App Router conventions
-- Use TypeScript for all components
-- Implement proper error boundaries
-- Use CSS modules or Tailwind CSS
+- Schema changes go through `backend/rust-api/migrations/*.sql` (applied by
+  `smartlogi-api --migrate`, sqlx embedded migrations). Migrations are immutable once applied —
+  add a new file instead of editing an old one.
+- Follow snake_case column naming and add indexes for hot paths.
+- Row-level-security policies live in the migrations; never bypass RLS in application code
+  except the explicit `app.bypass_rls` platform path.
+- Seed data lives in `backend/rust-api/crates/api/src/seed.rs` (`smartlogi-api --seed`).
 
-### Database
+### Permission contract
 
-- Use Prisma for database access
-- Follow naming conventions (snake_case for columns)
-- Add proper indexes for performance
-- Use migrations for schema changes
+- `backend/rust-api/crates/domain/src/auth.rs` is the single source of truth for roles and
+  permissions (`Role::default_permissions`, `Permission`). Adding a permission means editing that
+  enum plus `Permission::ALL`; unit tests fail if a role grants an unknown string.
 
 ## Testing
 
 ### Running Tests
 
 ```bash
-# Run all tests
-pnpm test
+# Rust backend: fmt + clippy + unit/integration tests
+cargo fmt --manifest-path backend/rust-api/Cargo.toml --all -- --check
+cargo clippy --manifest-path backend/rust-api/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path backend/rust-api/Cargo.toml
 
-# Run tests for specific service
-pnpm --filter <service-name> test
+# Static SQL ↔ migration checks (no DB needed; Node scripts read the SQL files)
+node scripts/rust/sql-columns-exist.mjs
+node scripts/rust/sql-insert-columns.mjs
+node scripts/rust/sql-returning-alias.mjs
 
-# Run tests in Docker
-docker-compose -f docker-compose.test.yml up --build
+# Row-level-security test on a migrated + seeded database
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/rust-api/tests/tenant-isolation.sql
 ```
+
+CI (`.github/workflows/verify.yml`) runs the Rust jobs, the wasm portal builds, the static SQL
+checks and the RLS test.
 
 ### Writing Tests
 
-- Write unit tests for business logic
-- Write integration tests for API endpoints
+- Write unit tests for business logic and status transitions
+- Write router-level tests with `tower::ServiceExt::oneshot` (no port binding)
 - Use descriptive test names
-- Follow AAA pattern (Arrange, Act, Assert)
-- Mock external dependencies
+- Mock external dependencies (S3, webhook targets, LLM)
 
 ## Documentation
 
 - Update README.md for significant changes
-- Add JSDoc comments for public APIs
-- Update API documentation (Swagger)
-- Include examples for new features
+- Add doc comments (`///`, `//!`) for public handlers and invariants
+- Update `docs/plans/cutover-report.md` for cutover-related changes
 
 ## Questions?
 
 If you have questions, feel free to:
 - Open an issue
-- Join our Discord community
 - Contact the maintainers
 
 Thank you for contributing to SmartLogi SaaS!

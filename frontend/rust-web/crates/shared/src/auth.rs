@@ -13,7 +13,7 @@ pub enum Portal {
     Customer,
     Pack,
     Admin,
-    /// App tài xế (PWA thay bản React Native `frontend/mobile/driver-app`).
+    /// App tài xế (PWA thay bản React Native/Expo cũ).
     /// Giữ key riêng để đăng nhập tài xế không đá phiên tenant/admin trên cùng
     /// một trình duyệt.
     Driver,

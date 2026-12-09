@@ -1,4 +1,4 @@
-//! Gọi Cloudflare AI Worker (`workers/ai-worker`) từ rust-api.
+//! Gọi endpoint AI bên ngoài (Cloudflare Worker / OpenAI) từ rust-api.
 //!
 //! Worker phục vụ `/ai/v1/feedback`, `/ai/v1/predict/*`, `/ai/v1/chat`,
 //! `/routing/solve`, và xác thực bằng `AI_WORKER_TOKEN` (Bearer). Trước đây

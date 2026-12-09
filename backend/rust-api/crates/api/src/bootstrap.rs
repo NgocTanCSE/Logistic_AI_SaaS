@@ -6,9 +6,132 @@
 //! trạng thái và `/status` trả 404.
 //!
 //! Tất cả lệnh là idempotent: chạy lại nhiều lần không đổi dữ liệu. Không tạo
-//! bảng nghiệp vụ ở đây — những bảng đó do migration Prisma/sqlx quản lý.
+//! bảng nghiệp vụ ở đây — những bảng đó do `migrations/*.sql` quản lý.
 
 use sqlx::PgPool;
+
+/// Migration nhúng vào binary. Đường dẫn tính từ `crates/api/Cargo.toml`.
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+/// Tạo role ứng dụng (`smartlogi_app`) nếu chưa có, rồi áp migration.
+///
+/// Vì sao phải tạo role **trước** migration: migration RLS cấp `GRANT` cho
+/// `smartlogi_app`; role chưa tồn tại thì khối `IF EXISTS` bỏ qua, DB mới sẽ
+/// không có quyền đọc/ghi và API trả 500 ngay request đầu.
+pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
+    ensure_app_role(pool).await?;
+    adopt_prisma_history(pool).await?;
+    MIGRATOR.run(pool).await?;
+    tracing::info!("migrations applied");
+    Ok(())
+}
+
+/// Tạo/đồng bộ role ứng dụng bằng mật khẩu từ `POSTGRES_PASSWORD`.
+///
+/// Không nội suy mật khẩu vào chuỗi SQL: Postgres tự sinh câu lệnh bằng
+/// `format('%I', ...)`/`%L`, rồi Rust chạy đúng câu đó. Cùng cách
+/// `docker-entrypoint.sh` cũ làm bằng `\gexec`.
+async fn ensure_app_role(pool: &PgPool) -> anyhow::Result<()> {
+    let user = std::env::var("APP_DB_USER").unwrap_or_else(|_| "smartlogi_app".to_string());
+    let Some(password) = std::env::var("POSTGRES_PASSWORD")
+        .ok()
+        .filter(|value| !value.is_empty())
+    else {
+        tracing::warn!("POSTGRES_PASSWORD trống — bỏ qua tạo role ứng dụng");
+        return Ok(());
+    };
+
+    let create: Option<String> = sqlx::query_scalar(
+        r#"SELECT format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', $1, $2)
+           WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)"#,
+    )
+    .bind(&user)
+    .bind(&password)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(sql) = create {
+        sqlx::query(&sql).execute(pool).await?;
+        tracing::info!(role = %user, "đã tạo role ứng dụng (RLS enforced)");
+    }
+
+    let alter: Option<String> = sqlx::query_scalar(
+        r#"SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', $1, $2)
+           WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)"#,
+    )
+    .bind(&user)
+    .bind(&password)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(sql) = alter {
+        sqlx::query(&sql).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// DB tạo bởi Prisma đã có schema nhưng chưa có `_sqlx_migrations`. Chạy lại
+/// baseline sẽ lỗi `relation already exists`, nên ghi nhận các version Prisma
+/// đã áp là đã áp với sqlx (checksum lấy từ chính file SQL nhúng trong binary).
+async fn adopt_prisma_history(pool: &PgPool) -> anyhow::Result<()> {
+    let has_prisma: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public._prisma_migrations')::text")
+            .fetch_one(pool)
+            .await?;
+    if has_prisma.is_none() {
+        return Ok(());
+    }
+
+    // Bảng của sqlx phải tồn tại trước khi ghi; tạo đúng DDL sqlx dùng để
+    // `Migrator::run` không phải tạo lại (nó dùng IF NOT EXISTS).
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+             version BIGINT PRIMARY KEY,
+             description TEXT NOT NULL,
+             installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
+             success BOOLEAN NOT NULL,
+             checksum BYTEA NOT NULL,
+             execution_time BIGINT NOT NULL
+           )"#,
+    )
+    .execute(pool)
+    .await?;
+
+    let applied: Vec<String> = sqlx::query_scalar(
+        r#"SELECT migration_name FROM public._prisma_migrations
+            WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL"#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut adopted = 0_usize;
+    for name in applied {
+        let Some((version_raw, _rest)) = name.split_once('_') else {
+            continue;
+        };
+        let Ok(version) = version_raw.parse::<i64>() else {
+            continue;
+        };
+        let Some(migration) = MIGRATOR.iter().find(|item| item.version == version) else {
+            continue;
+        };
+
+        let result = sqlx::query(
+            r#"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+               VALUES ($1, $2, true, $3, -1)
+               ON CONFLICT (version) DO NOTHING"#,
+        )
+        .bind(version)
+        .bind(migration.description.as_ref())
+        .bind(migration.checksum.as_ref())
+        .execute(pool)
+        .await?;
+        adopted += result.rows_affected() as usize;
+    }
+
+    if adopted > 0 {
+        tracing::info!(adopted, "đã adopt lịch sử migration Prisma");
+    }
+    Ok(())
+}
 
 /// Tạo bảng/index còn thiếu. Lỗi được trả về để `main` quyết định dừng hay
 /// chạy tiếp (DDL lỗi ở production thường là thiếu quyền).

@@ -4,17 +4,17 @@
  *
  * C2 cần hai tenant: đọc dữ liệu của tenant A bằng token tenant B phải 404.
  * Seed chỉ có tenant demo (`demo-logistics-vn`, schema `public`), nên script
- * này gọi chính API `POST /api/v1/admin/tenants` của core-api — đi đúng đường
- * provision schema + role + user mà Nest dùng, không tự chèn SQL.
+ * này gọi chính API `POST /api/v1/admin/tenants` của rust-api — đi đúng đường
+ * provision schema + role + user, không tự chèn SQL.
  *
  * Dùng:
- *   ADMIN_URL=http://127.0.0.1:8081 \
+ *   ADMIN_URL=http://127.0.0.1:8082 \
  *   SUPER_EMAIL=admin@smartlogi.vn SUPER_PASSWORD=... \
  *   node scripts/rust/seed-second-tenant.mjs
  *
  * In ra slug/email/mật khẩu của tenant mới để chạy `security.mjs`.
  */
-const ADMIN_URL = (process.env.ADMIN_URL || 'http://127.0.0.1:8081').replace(/\/$/, '');
+const ADMIN_URL = (process.env.ADMIN_URL || 'http://127.0.0.1:8082').replace(/\/$/, '');
 const SUPER_EMAIL = process.env.SUPER_EMAIL || '';
 const SUPER_PASSWORD = process.env.SUPER_PASSWORD || '';
 const TENANT_NAME = process.env.TENANT_NAME || 'An Phat Staging';

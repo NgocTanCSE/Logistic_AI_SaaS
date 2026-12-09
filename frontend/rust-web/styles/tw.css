@@ -7,7 +7,7 @@
 /* @@SMARTLOGI_FONTS_START@@ */
 /* Self-hosted variable fonts (latin / latin-ext / vietnamese), giữ nguyên
    khối @font-face của packages/ui-tokens để mọi portal render giống nhau.
-   Nguồn: frontend/reporting/tenant-portal/src/styles/layout-tokens.css */
+   Nguồn: packages/ui-tokens/fonts.css. */
 @font-face {
   font-family: 'Cormorant Garamond';
   font-style: normal;

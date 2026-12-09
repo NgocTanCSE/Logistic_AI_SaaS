@@ -1,4 +1,4 @@
-//! Form controls + modal + toast. Port từ `packages/ui-components`, giữ class.
+//! Form controls + modal + toast — port từ bản Next cũ (đã xoá), giữ class.
 
 use leptos::prelude::*;
 

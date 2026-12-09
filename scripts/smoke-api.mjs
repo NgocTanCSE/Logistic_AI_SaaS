@@ -1,19 +1,19 @@
 #!/usr/bin/env node
 /**
- * End-to-end smoke checks for the API gateway.
+ * End-to-end smoke checks for the Rust API.
  *
  * Usage:
  *   SMOKE_TENANT_SLUG=acme SMOKE_EMAIL=admin@acme.test SMOKE_PASSWORD=secret \
  *     node scripts/smoke-api.mjs
  *
  * Optional:
- *   SMOKE_BASE_URL   default http://localhost:3000
+ *   SMOKE_BASE_URL   default http://localhost:8082
  *
  * The script is dependency-free so it can run inside CI or a container.
  * It exits non-zero as soon as a critical check fails.
  */
 
-const BASE_URL = (process.env.SMOKE_BASE_URL || 'http://localhost:3000').replace(/\/$/, '');
+const BASE_URL = (process.env.SMOKE_BASE_URL || 'http://localhost:8082').replace(/\/$/, '');
 const TENANT_SLUG = process.env.SMOKE_TENANT_SLUG || 'demo-logistics-vn';
 const EMAIL = process.env.SMOKE_EMAIL || 'tenant.admin@smartlogi.vn';
 const PASSWORD = process.env.SMOKE_PASSWORD || 'Tenant@123';
@@ -64,8 +64,7 @@ function authHeaders() {
 }
 
 /**
- * Chờ API sẵn sàng. Phải kiểm tra `/api/v1/health` (đi qua gateway tới core-api)
- * chứ không chỉ `/health` của gateway - gateway có thể đã lên trước core-api.
+ * Chờ API sẵn sàng bằng chính `/api/v1/health` của rust-api.
  */
 async function waitForApi(timeoutMs = 90000) {
   const deadline = Date.now() + timeoutMs;
@@ -92,7 +91,7 @@ async function main() {
     return;
   }
 
-  await expect('Gateway health', '/health', { method: 'GET' }, [200]);
+  await expect('API health', '/api/v1/health', { method: 'GET' }, [200]);
 
   await expect('Orders require authentication', '/api/v1/orders', { method: 'GET' }, [401]);
 
@@ -127,9 +126,8 @@ async function main() {
       await expect('Orders list', '/api/v1/orders', { method: 'GET', headers: authHeaders() }, [200]);
       await expect('Products list', '/api/v1/products?limit=1', { method: 'GET', headers: authHeaders() }, [200]);
 
-      // `/wms/*` is a legacy alias rewritten by the gateway.
       await expect(
-        'WMS waves alias',
+        'WMS waves',
         '/api/v1/wms/waves?status=ACTIVE',
         { method: 'GET', headers: authHeaders() },
         [200],
@@ -156,14 +154,6 @@ async function main() {
         [400],
       );
 
-      // BFF (gom call + chuẩn hoá DTO) - chỉ có ở gateway.
-      await expect(
-        'BFF tenant dashboard',
-        '/api/v1/bff/tenant-dashboard',
-        { method: 'GET', headers: authHeaders() },
-        [200],
-      );
-
       if (refreshToken) {
         await expect(
           'Refresh token exchange',
@@ -182,8 +172,8 @@ async function main() {
     console.log('\n[SKIP] Authenticated checks — set SMOKE_TENANT_SLUG, SMOKE_EMAIL and SMOKE_PASSWORD.');
   }
 
-  // Cổng thiết bị GPS dùng GPS_AUTH_TOKEN (không phải JWT) nên phải qua
-  // được gateway mà không cần đăng nhập.
+  // Cổng thiết bị GPS dùng GPS_AUTH_TOKEN (không phải JWT) nên phải gọi được
+  // mà không cần đăng nhập.
   if (process.env.GPS_AUTH_TOKEN) {
     await expect(
       'GPS batch endpoint is public at the edge',

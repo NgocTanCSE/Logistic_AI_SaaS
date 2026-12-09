@@ -22,6 +22,9 @@ pub fn TopNav(
 ) -> impl IntoView {
     let location = use_location();
     let path = move || location.pathname.get();
+    // Chỉ tenant portal có bảng `notifications`; portal khác đăng nhập bằng
+    // danh tính client/tài xế riêng nên không có nguồn này.
+    let is_tenant = subtitle.as_str() == "Tenant";
 
     // Menu desktop: 7 nhóm cấp 1.
     let desktop = nav
@@ -111,6 +114,7 @@ pub fn TopNav(
                 </details>
 
                 <div class="ml-auto flex shrink-0 items-center gap-2">
+                    <NotificationSlot is_tenant=is_tenant />
                     <SearchBox />
                     <crate::theme::ThemeToggle />
                     <UserBadge />
@@ -178,6 +182,16 @@ fn render_group(group: NavGroup, active: impl Fn() -> bool + Copy + Send + 'stat
         </details>
     }
     .into_any()
+}
+
+/// Badge thông báo realtime — chỉ render ở tenant portal.
+#[component]
+fn NotificationSlot(#[prop(into)] is_tenant: bool) -> impl IntoView {
+    if is_tenant {
+        view! { <crate::realtime::NotificationBell /> }.into_any()
+    } else {
+        ().into_any()
+    }
 }
 
 /// Ô tìm kiếm. Ẩn dưới `md` để nhường chỗ cho nút Menu.

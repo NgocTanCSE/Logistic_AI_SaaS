@@ -1,4 +1,4 @@
-//! Các màn hình của ứng dụng tài xế (bản Leptos thay `frontend/mobile/driver-app`).
+//! Các màn hình của ứng dụng tài xế (bản Leptos thay app React Native/Expo cũ).
 //!
 //! App gốc là React Native (Expo, camera native, GPS nền). Bản này là PWA
 //! cùng codebase Rust, không phụ thuộc Node/Expo nữa, nên khi dọn toolchain cũ
