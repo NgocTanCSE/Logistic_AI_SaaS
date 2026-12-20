@@ -1,3 +1,19 @@
+/*
+ * Copyright 2026 SmartLogi contributors
+
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+
+ *     http://www.apache.org/licenses/LICENSE-2.0
+
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 /**
  * SmartLogi — canonical UI tokens (single source of truth).
  *
@@ -230,12 +246,21 @@ module.exports = {
         ],
       },
       boxShadow: {
-        // Cards are almost flat. Elevation is reserved for modals/dropdowns.
+        // Dashboard "console" (theo ảnh tham chiếu): thẻ phẳng nổi nhẹ trên nền
+        // canvas, panel lớn có bóng mềm. Không dùng bóng lớn cho mọi khối —
+        // chỉ `panel` cho khối chính và `floating` cho overlay.
         card: '0 1px 2px 0 rgb(32 36 31 / 0.04)',
         cardHover: '0 2px 6px -2px rgb(32 36 31 / 0.06)',
         glass: '0 1px 2px 0 rgb(32 36 31 / 0.03)',
         soft: '0 1px 2px 0 rgb(32 36 31 / 0.05)',
+        panel: '0 1px 3px 0 rgb(16 20 18 / 0.06), 0 1px 2px -1px rgb(16 20 18 / 0.04)',
         floating: '0 8px 24px rgb(32 36 31 / 0.08)',
+      },
+      borderRadius: {
+        // Thẻ/panel bo mềm như ảnh tham chiếu. `sm` giữ 4px cho input/nút nhỏ,
+        // `md`/`lg` dùng cho thẻ KPI và panel lớn.
+        card: '14px',
+        panel: '12px',
       },
       fontVariantNumeric: {
         tabular: 'tabular-nums',

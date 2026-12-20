@@ -1,9 +1,24 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! WMS: sản phẩm, kho, vị trí (zone/rack/bin), tồn kho.
 //!
-//! Chỉ khai route **có trong hợp đồng Nest** (xem `contract.rs`). Route phức tạp
-//! chưa port (`/products/import`, `/inventory/adjust`, `/inventory/receive`,
-//! `/inventory/transfer`, `/inventory/cycle-counts`, `/inventory/ops/*`) vẫn rơi
-//! vào stub 501 của contract router — gói B9 xử lý.
+//! Gói B9 đã chuyển các nghiệp vụ tồn kho nâng cao (`/inventory/adjust`,
+//! `/inventory/receive`, `/inventory/transfer`, `/inventory/cycle-counts`,
+//! `/inventory/ops/*`, `/products/import`) sang `tenant_wms_ops.rs`. File này
+//! giữ master data (sản phẩm, kho, zone/rack/bin) và đọc tồn kho; mọi thao tác
+//! ghi đều ghi audit trong cùng transaction tenant.
 //!
 //! Bảng phẳng dùng `crud::Table`; zone/rack có lọc theo parent nên viết riêng.
 
@@ -21,7 +36,11 @@ use crate::{
     auth::AuthUser,
     crud::{self, Deletion, Field, Payload, Table},
     error::ApiError,
-    routes::support::{camel_key, camelize},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{camel_key, camelize},
+    },
     state::AppState,
 };
 
@@ -158,11 +177,15 @@ macro_rules! crud_base {
         list: $list:ident, detail: $detail:ident, create: $create:ident,
         update: $update:ident,
         table: $table:path, read: $read:expr, write: $write:expr,
+        resource: $resource:literal, created_action: $created_action:literal,
+        updated_action: $updated_action:literal,
         required: [$($required:literal),*] $(,)?
     ) => {
         crud_base!(
             list: $list, detail: $detail, create: $create, update: $update,
             table: $table, read: $read, write: $write,
+            resource: $resource, created_action: $created_action,
+            updated_action: $updated_action,
             required: [$($required),*], envelope: false,
         );
     };
@@ -170,6 +193,8 @@ macro_rules! crud_base {
         list: $list:ident, detail: $detail:ident, create: $create:ident,
         update: $update:ident,
         table: $table:path, read: $read:expr, write: $write:expr,
+        resource: $resource:literal, created_action: $created_action:literal,
+        updated_action: $updated_action:literal,
         required: [$($required:literal),*], envelope: $envelope:literal,
         include: $include:expr $(,)?
     ) => {
@@ -237,15 +262,24 @@ macro_rules! crud_base {
             _state: State<AppState>,
             user: AuthUser,
             tx: TenantTx,
+            ip: ClientIp,
             Json(body): Json<Value>,
         ) -> Result<Json<Value>, ApiError> {
             user.require($write)?;
+            user.require_app("wms")?;
             let payload = payload_of(&$table, body, &[$($required),*])?;
             let mut guard = guard(&tx).await?;
             let tx = guard
                 .as_mut()
                 .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
             let value = crud::create(tx, &$table, &payload).await?;
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, $created_action, $resource)
+                    .with_resource(resource_id(&value))
+                    .with_new(value.clone()),
+            )
+            .await?;
             Ok(Json(value))
         }
 
@@ -253,18 +287,31 @@ macro_rules! crud_base {
             _state: State<AppState>,
             user: AuthUser,
             tx: TenantTx,
+            ip: ClientIp,
             Path(id): Path<String>,
             Json(body): Json<Value>,
         ) -> Result<Json<Value>, ApiError> {
             user.require($write)?;
+            user.require_app("wms")?;
             let payload = payload_of(&$table, body, &[])?;
             let mut guard = guard(&tx).await?;
             let tx = guard
                 .as_mut()
                 .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+            let old = crud::find(tx, &$table, &id)
+                .await?
+                .ok_or(ApiError::NotFound)?;
             let value = crud::update(tx, &$table, &id, &payload)
                 .await?
                 .ok_or(ApiError::NotFound)?;
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, $updated_action, $resource)
+                    .with_resource(&id)
+                    .with_old(old)
+                    .with_new(value.clone()),
+            )
+            .await?;
             Ok(Json(value))
         }
     };
@@ -272,6 +319,8 @@ macro_rules! crud_base {
         list: $list:ident, detail: $detail:ident, create: $create:ident,
         update: $update:ident,
         table: $table:path, read: $read:expr, write: $write:expr,
+        resource: $resource:literal, created_action: $created_action:literal,
+        updated_action: $updated_action:literal,
         required: [$($required:literal),*], envelope: $envelope:literal $(,)?
     ) => {
         async fn $list(
@@ -329,9 +378,11 @@ macro_rules! crud_base {
             _state: State<AppState>,
             user: AuthUser,
             tx: TenantTx,
+            ip: ClientIp,
             Json(body): Json<Value>,
         ) -> Result<Json<Value>, ApiError> {
             user.require($write)?;
+            user.require_app("wms")?;
             let payload = payload_of(&$table, body, &[$($required),*])?;
 
             let mut guard = guard(&tx).await?;
@@ -339,17 +390,27 @@ macro_rules! crud_base {
                 .as_mut()
                 .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-            crud::create(tx, &$table, &payload).await.map(Json)
+            let value = crud::create(tx, &$table, &payload).await?;
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, $created_action, $resource)
+                    .with_resource(resource_id(&value))
+                    .with_new(value.clone()),
+            )
+            .await?;
+            Ok(Json(value))
         }
 
         async fn $update(
             _state: State<AppState>,
             user: AuthUser,
             tx: TenantTx,
+            ip: ClientIp,
             Path(id): Path<String>,
             Json(body): Json<Value>,
         ) -> Result<Json<Value>, ApiError> {
             user.require($write)?;
+            user.require_app("wms")?;
             let payload = payload_of(&$table, body, &[])?;
 
             let mut guard = guard(&tx).await?;
@@ -357,10 +418,21 @@ macro_rules! crud_base {
                 .as_mut()
                 .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-            crud::update(tx, &$table, &id, &payload)
+            let old = crud::find(tx, &$table, &id)
                 .await?
-                .ok_or(ApiError::NotFound)
-                .map(Json)
+                .ok_or(ApiError::NotFound)?;
+            let value = crud::update(tx, &$table, &id, &payload)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, $updated_action, $resource)
+                    .with_resource(&id)
+                    .with_old(old)
+                    .with_new(value.clone()),
+            )
+            .await?;
+            Ok(Json(value))
         }
     };
 }
@@ -371,11 +443,15 @@ macro_rules! crud_routes {
         list: $list:ident, detail: $detail:ident, create: $create:ident,
         update: $update:ident, delete: $remove:ident,
         table: $table:path, read: $read:expr, write: $write:expr,
+        resource: $resource:literal, created_action: $created_action:literal,
+        updated_action: $updated_action:literal, deleted_action: $deleted_action:literal,
         required: [$($required:literal),*], envelope: $envelope:literal $(,)?
     ) => {
         crud_base!(
             list: $list, detail: $detail, create: $create, update: $update,
             table: $table, read: $read, write: $write,
+            resource: $resource, created_action: $created_action,
+            updated_action: $updated_action,
             required: [$($required),*], envelope: $envelope,
         );
 
@@ -383,20 +459,42 @@ macro_rules! crud_routes {
             _state: State<AppState>,
             user: AuthUser,
             tx: TenantTx,
+            ip: ClientIp,
             Path(id): Path<String>,
         ) -> Result<Json<Value>, ApiError> {
             user.require($write)?;
+            user.require_app("wms")?;
             let mut guard = guard(&tx).await?;
             let tx = guard
                 .as_mut()
                 .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-            crud::delete(tx, &$table, &id)
+            let old = crud::find(tx, &$table, &id)
                 .await?
-                .ok_or(ApiError::NotFound)
-                .map(Json)
+                .ok_or(ApiError::NotFound)?;
+            let value = crud::delete(tx, &$table, &id)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, $deleted_action, $resource)
+                    .with_resource(&id)
+                    .with_old(old)
+                    .with_new(json!({ "deleted": true })),
+            )
+            .await?;
+            Ok(Json(value))
         }
     };
+}
+
+/// Lấy `id` từ object trả về của CRUD để gắn vào audit.
+fn resource_id(value: &Value) -> String {
+    value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Kiểm trường bắt buộc rồi lọc body theo whitelist. Nhận cả `camelCase` và
@@ -584,6 +682,10 @@ crud_routes!(
     table: PRODUCTS,
     read: Permission::InventoryRead,
     write: Permission::InventoryAdjust,
+    resource: "Product",
+    created_action: "PRODUCT_CREATED",
+    updated_action: "PRODUCT_UPDATED",
+    deleted_action: "PRODUCT_DELETED",
     required: ["sku", "name"],
     // Nest `products.controller` trả `{data, meta}` (có phân trang).
     envelope: true,
@@ -602,8 +704,10 @@ async fn create_warehouse(
     _state: State<AppState>,
     user: AuthUser,
     tenant_tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     let payload = payload_of(&WAREHOUSES, body, &["name", "code", "address"])?;
 
@@ -611,16 +715,26 @@ async fn create_warehouse(
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
-    crud::create(tx, &WAREHOUSES, &payload).await.map(Json)
+    let value = crud::create(tx, &WAREHOUSES, &payload).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "WAREHOUSE_CREATED", "Warehouse")
+            .with_resource(resource_id(&value))
+            .with_new(value.clone()),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn update_warehouse(
     _state: State<AppState>,
     user: AuthUser,
     tenant_tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     let payload = payload_of(&WAREHOUSES, body, &[])?;
 
@@ -628,10 +742,21 @@ async fn update_warehouse(
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
-    crud::update(tx, &WAREHOUSES, &id, &payload)
+    let old = crud::find(tx, &WAREHOUSES, &id)
         .await?
-        .ok_or(ApiError::NotFound)
-        .map(Json)
+        .ok_or(ApiError::NotFound)?;
+    let value = crud::update(tx, &WAREHOUSES, &id, &payload)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "WAREHOUSE_UPDATED", "Warehouse")
+            .with_resource(&id)
+            .with_old(old)
+            .with_new(value.clone()),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn list_warehouses(
@@ -741,9 +866,8 @@ async fn attach_warehouse_tree(
     Ok(())
 }
 
-// Hợp đồng Nest không có `DELETE /bins/:id`.
-// `DELETE /bins/:id` không có trong hợp đồng Nest. `GET /bins` trả kèm
-// `rack`/`warehouse` như `include` của Prisma, nên viết tay thay vì dùng macro.
+// `GET /bins` trả kèm `rack`/`warehouse` như `include` của Prisma nên viết
+// tay thay vì dùng macro; hợp đồng Nest không có `DELETE /bins/:id`.
 async fn list_bins(
     _state: State<AppState>,
     user: AuthUser,
@@ -799,8 +923,10 @@ async fn create_bin(
     _state: State<AppState>,
     user: AuthUser,
     tenant_tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     let payload = payload_of(&BINS, body, &["barcode", "rack_id", "warehouse_id"])?;
 
@@ -808,16 +934,26 @@ async fn create_bin(
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
-    crud::create(tx, &BINS, &payload).await.map(Json)
+    let value = crud::create(tx, &BINS, &payload).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BIN_CREATED", "Bin")
+            .with_resource(resource_id(&value))
+            .with_new(value.clone()),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn update_bin(
     _state: State<AppState>,
     user: AuthUser,
     tenant_tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     let payload = payload_of(&BINS, body, &[])?;
 
@@ -825,10 +961,21 @@ async fn update_bin(
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
-    crud::update(tx, &BINS, &id, &payload)
+    let old = crud::find(tx, &BINS, &id)
         .await?
-        .ok_or(ApiError::NotFound)
-        .map(Json)
+        .ok_or(ApiError::NotFound)?;
+    let value = crud::update(tx, &BINS, &id, &payload)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BIN_UPDATED", "Bin")
+            .with_resource(&id)
+            .with_old(old)
+            .with_new(value.clone()),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 /// Một quan hệ cần gắn vào bản ghi: lấy id ở cột `fk` của bản ghi rồi đọc
@@ -997,36 +1144,62 @@ async fn soft_delete_product(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::InventoryAdjust)?;
     let mut guard = guard(&tx).await?;
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    crud::delete(tx, &PRODUCTS, &id)
+    let old = crud::find(tx, &PRODUCTS, &id)
         .await?
-        .ok_or(ApiError::NotFound)
-        .map(Json)
+        .ok_or(ApiError::NotFound)?;
+    let value = crud::delete(tx, &PRODUCTS, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "PRODUCT_SOFT_DELETED", "Product")
+            .with_resource(&id)
+            .with_old(old)
+            .with_new(json!({ "deleted": true, "soft": true })),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn soft_delete_warehouse(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     let mut guard = guard(&tx).await?;
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    crud::delete(tx, &WAREHOUSES, &id)
+    let old = crud::find(tx, &WAREHOUSES, &id)
         .await?
-        .ok_or(ApiError::NotFound)
-        .map(Json)
+        .ok_or(ApiError::NotFound)?;
+    let value = crud::delete(tx, &WAREHOUSES, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "WAREHOUSE_SOFT_DELETED", "Warehouse")
+            .with_resource(&id)
+            .with_old(old)
+            .with_new(json!({ "deleted": true, "soft": true })),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 /// `(id, code, type, created_at, updated_at)`.
@@ -1097,8 +1270,10 @@ async fn create_zone(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateZoneBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     if body.code.trim().is_empty() || body.warehouse_id.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -1126,7 +1301,15 @@ async fn create_zone(
     .await
     .map_err(map_fk_violation)?;
 
-    Ok(Json(zone_json(None, (row.0, None))))
+    let value = zone_json(None, (row.0, None));
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ZONE_CREATED", "Zone")
+            .with_resource(resource_id(&value))
+            .with_new(value.clone()),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 /// `(id, barcode, rack_id, warehouse_id, row_index, level_index, max_weight_kg,
@@ -1205,8 +1388,10 @@ async fn create_rack(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateRackBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     if body.code.trim().is_empty() {
         return Err(ApiError::BadRequest("Rack cần `code`.".to_string()));
@@ -1240,7 +1425,15 @@ async fn create_rack(
     .await
     .map_err(map_fk_violation)?;
 
-    Ok(Json(rack_json(row)))
+    let value = rack_json(row);
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RACK_CREATED", "Rack")
+            .with_resource(resource_id(&value))
+            .with_new(value.clone()),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 async fn list_location_bins(
@@ -1291,8 +1484,10 @@ async fn create_location_bin(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateLocationBinBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::WarehousesManage)?;
     if body.barcode.trim().is_empty() {
         return Err(ApiError::BadRequest("Bin cần `barcode`.".to_string()));
@@ -1343,7 +1538,7 @@ async fn create_location_bin(
     .await
     .map_err(map_fk_violation)?;
 
-    Ok(Json(json!({
+    let value = json!({
         "id": row.0,
         "barcode": row.1,
         "rackId": row.2,
@@ -1357,7 +1552,15 @@ async fn create_location_bin(
         "posZ": row.10,
         "createdAt": row.11.to_rfc3339(),
         "updatedAt": row.12.to_rfc3339(),
-    })))
+    });
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BIN_CREATED", "Bin")
+            .with_resource(resource_id(&value))
+            .with_new(value.clone()),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 fn map_fk_violation(error: sqlx::Error) -> ApiError {

@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Chuyến, POD, mobile trips, driver-app.
 //!
 //! Hành vi map 1:1 module logistics/trips + fleet của bản Nest cũ và
@@ -22,7 +36,11 @@ use chrono::Utc;
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{guard, iso, opt_iso, page, tx_of, PageQuery},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{guard, iso, opt_iso, page, tx_of, PageQuery},
+    },
     state::AppState,
 };
 
@@ -48,7 +66,9 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "GET /api/v1/logistics/dispatch/unassigned-orders",
     "GET /api/v1/mobile/trips",
     "GET /api/v1/mobile/trips/{id}/stops",
+    "GET /api/v1/driver-app/sos",
     "GET /api/v1/driver-app/profile",
+    "GET /api/v1/driver-app/remittance",
     "POST /api/v1/driver-app/remittance",
     "POST /api/v1/driver-app/expenses",
     "POST /api/v1/driver-app/sos",
@@ -79,9 +99,21 @@ pub fn protected_router() -> Router<AppState> {
         .route("/mobile/trips", get(list_trips))
         .route("/mobile/trips/{id}/stops", get(trip_stops))
         .route("/driver-app/profile", get(driver_profile))
-        .route("/driver-app/remittance", post(driver_remittance))
+        // GET trả lịch sử nộp, POST tạo phiếu rồi trả cùng danh sách: app tài xế
+        // đọc lịch sử bằng GET, nhưng trước đây chỉ khai POST nên màn Thu nhập
+        // nhận 405 vĩnh viễn và không bao giờ hiện được lần nộp nào.
+        .route(
+            "/driver-app/remittance",
+            get(driver_remittance_list).post(driver_remittance),
+        )
         .route("/driver-app/expenses", post(create_driver_expense))
-        .route("/driver-app/sos", post(create_driver_sos))
+        // Tài xế xem **cảnh báo của chính mình**. `GET /logistics/sos` là màn
+        // điều phối (đòi `sos:manage`) nên tài xế nhận 403 trên trang An toàn
+        // của chính app mình; route này lọc theo `driver_id` của phiên.
+        .route(
+            "/driver-app/sos",
+            get(driver_sos_list).post(create_driver_sos),
+        )
 }
 
 async fn ctx(
@@ -90,10 +122,6 @@ async fn ctx(
     guard(tx).await
 }
 
-/// Trạng thái chuyến **trước khi điều phối** — mọi giá trị này đều dispatch
-/// được. Gồm cả `SCHEDULED` (seed và dữ liệu vận hành đang có 9 bản ghi) và
-/// `DRAFT` (giá trị mặc định của `schema.prisma`), nếu thiếu một giá trị thì
-/// những chuyến đó kẹt không bao giờ dispatch được dù UI cho bấm nút.
 const TRIP_DRAFT_STATUSES: &[&str] = &["PLANNED", "DRAFT", "NEW", "SCHEDULED"];
 
 fn trip_status_allowed(current: &str, next: &str) -> bool {
@@ -101,8 +129,9 @@ fn trip_status_allowed(current: &str, next: &str) -> bool {
         &["DISPATCHED", "CANCELLED"]
     } else {
         match current {
+            "ASSIGNED" => &["DISPATCHED", "IN_PROGRESS", "CANCELLED"],
             "DISPATCHED" => &["IN_PROGRESS", "CANCELLED"],
-            "IN_PROGRESS" | "STARTED" => &["COMPLETED", "CANCELLED"],
+            "IN_PROGRESS" | "STARTED" | "IN_TRANSIT" => &["COMPLETED", "CANCELLED"],
             _ => &[],
         }
     };
@@ -116,15 +145,8 @@ fn is_active_trip_status(status: &str) -> bool {
     )
 }
 
-/// `(id, full_name, phone, license_class, status)` — driver đang đăng nhập.
 type DriverSessionRow = (String, String, Option<String>, String, String);
 
-/// `(id, trip_json)` — cả row `trips` trả bằng `to_jsonb` rồi camelize.
-///
-/// Lý do: Nest `trip.findMany` không `select` nên trả **mọi** cột
-/// (`plannedRouteGeometry`, `actualRouteGeometry`, `metadata`, `syncVersion`,
-/// `tenantId`…). Liệt kê tay từng cột vượt giới hạn 16 phần tử của tuple sqlx và
-/// dễ lệch khi schema thêm cột.
 type TripRow = (String, Value);
 
 fn trip_json(row: &TripRow) -> Value {
@@ -147,8 +169,6 @@ async fn load_driver_json(
         return Ok(Value::Null);
     };
 
-    // Nest `driver: { include: { user: true } }` → full row `drivers` + `user`
-    // (trừ `password_hash`/`reset_token*`).
     let row: Option<(Value, Option<Value>)> = sqlx::query_as(
         "SELECT to_jsonb(d) AS driver, \
                 (to_jsonb(u) - 'password_hash' - 'reset_token' - 'reset_token_expiry') \
@@ -180,7 +200,6 @@ async fn load_vehicle_json(
         return Ok(Value::Null);
     };
 
-    // Nest `vehicle: true` → full row.
     let row: Option<(Value,)> =
         sqlx::query_as("SELECT to_jsonb(v) FROM vehicles v WHERE v.id = $1 LIMIT 1")
             .bind(vehicle_id)
@@ -192,8 +211,6 @@ async fn load_vehicle_json(
     }))
 }
 
-/// Stops của chuyến. Nest `stops: { include: { order: { select } } }` — mỗi
-/// phần tử là row `trip_stops` (full) kèm `order` rút gọn.
 async fn load_stops(
     tx: &mut Transaction<'static, Postgres>,
     trip_id: &str,
@@ -350,9 +367,11 @@ async fn create_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateTripBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -369,6 +388,21 @@ async fn create_trip(
     .bind(body.total_weight_kg.unwrap_or(0.0).max(0.0))
     .bind(body.total_volume_cbm.unwrap_or(0.0).max(0.0))
     .fetch_one(&mut **tx)
+    .await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TRIP_CREATED", "Trip")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "tripCode": &code,
+                "status": "PLANNED",
+                "vehicleId": &body.vehicle_id,
+                "driverId": &body.driver_id,
+                "totalWeightKg": body.total_weight_kg,
+                "totalVolumeCbm": body.total_volume_cbm,
+            })),
+    )
     .await?;
 
     Ok(Json(full_trip(tx, &row).await?))
@@ -392,10 +426,12 @@ async fn update_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateTripBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -418,19 +454,32 @@ async fn update_trip(
     .await?;
 
     let row = row.ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TRIP_UPDATED", "Trip")
+            .with_resource(&id)
+            .with_new(json!({
+                "vehicleId": &body.vehicle_id,
+                "driverId": &body.driver_id,
+                "totalWeightKg": body.total_weight_kg,
+                "totalVolumeCbm": body.total_volume_cbm,
+                "aiOptimized": body.ai_optimized,
+            })),
+    )
+    .await?;
     Ok(Json(full_trip(tx, &row).await?))
 }
 
-/// Gán tài xế + xe, kiểm đủ điều kiện. Trả lý do cụ thể khi từ chối để
-/// dispatcher biết phải sửa gì.
 async fn dispatch_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let driver_id = body
         .get("driverId")
@@ -536,7 +585,6 @@ async fn dispatch_trip(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Giữ trạng thái đội xe khớp thực tế: tài xế đang chạy, xe đang dùng.
     if let Some(driver_id) = &driver_id {
         sqlx::query("UPDATE drivers SET status = 'ON_TRIP', updated_at = now() WHERE id = $1")
             .bind(driver_id)
@@ -550,6 +598,19 @@ async fn dispatch_trip(
             .await?;
     }
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TRIP_DISPATCHED", "Trip")
+            .with_resource(&id)
+            .with_old(json!({ "status": trip_status }))
+            .with_new(json!({
+                "status": "DISPATCHED",
+                "driverId": &driver_id,
+                "vehicleId": &vehicle_id,
+            })),
+    )
+    .await?;
+
     Ok(Json(full_trip(tx, &row).await?))
 }
 
@@ -557,16 +618,14 @@ async fn assign_trip(
     state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    // Nest dùng chung `dispatchTrip` cho cả `/trips/:id/assign`, chỉ khác
-    // trạng thái đích.
-    let value = dispatch_trip(state, user, tx, Path(id), Json(body)).await?;
+    let value = dispatch_trip(state, user, tx, ip, Path(id), Json(body)).await?;
     Ok(value)
 }
 
-/// `(trip_id, driver_id)` — dùng cho các thao tác đổi trạng thái.
 async fn trip_owner(
     tx: &mut Transaction<'static, Postgres>,
     id: &str,
@@ -602,9 +661,11 @@ async fn start_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -624,6 +685,15 @@ async fn start_trip(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TRIP_STARTED", "Trip")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({ "status": "IN_PROGRESS" })),
+    )
+    .await?;
+
     Ok(Json(full_trip(tx, &row).await?))
 }
 
@@ -631,9 +701,11 @@ async fn complete_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -654,6 +726,20 @@ async fn complete_trip(
     .await?;
 
     release_resources(tx, driver_id.as_deref(), vehicle_id.as_deref()).await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TRIP_COMPLETED", "Trip")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({
+                "status": "COMPLETED",
+                "driverId": &driver_id,
+                "vehicleId": &vehicle_id,
+            })),
+    )
+    .await?;
+
     Ok(Json(full_trip(tx, &row).await?))
 }
 
@@ -661,9 +747,11 @@ async fn cancel_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -683,11 +771,18 @@ async fn cancel_trip(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Huỷ chuyến phải trả tài xế/xe về trạng thái rảnh, nếu không họ bị kẹt
-    // và không nhận được chuyến mới.
     if is_active_trip_status(&status) {
         release_resources(tx, driver_id.as_deref(), vehicle_id.as_deref()).await?;
     }
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TRIP_CANCELLED", "Trip")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({ "status": "CANCELLED" })),
+    )
+    .await?;
 
     Ok(Json(full_trip(tx, &row).await?))
 }
@@ -696,6 +791,7 @@ async fn trip_status(
     state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
@@ -707,10 +803,10 @@ async fn trip_status(
         .ok_or_else(|| ApiError::BadRequest("Thiếu status.".to_string()))?;
 
     match next {
-        "IN_PROGRESS" => start_trip(state.clone(), user, tx, Path(id)).await,
-        "COMPLETED" => complete_trip(state, user, tx, Path(id)).await,
-        "CANCELLED" => cancel_trip(state, user, tx, Path(id)).await,
-        "DISPATCHED" => dispatch_trip(state, user, tx, Path(id), Json(json!({}))).await,
+        "IN_PROGRESS" => start_trip(state.clone(), user, tx, ip, Path(id)).await,
+        "COMPLETED" => complete_trip(state, user, tx, ip, Path(id)).await,
+        "CANCELLED" => cancel_trip(state, user, tx, ip, Path(id)).await,
+        "DISPATCHED" => dispatch_trip(state, user, tx, ip, Path(id), Json(json!({}))).await,
         other => Err(ApiError::BadRequest(format!(
             "Trạng thái {other} không đổi được qua route này."
         ))),
@@ -735,10 +831,12 @@ async fn add_stop(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<StopBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -796,6 +894,20 @@ async fn add_stop(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TRIP_STOP_ADDED", "TripStop")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "tripId": &id,
+                "orderId": body.order_id,
+                "stopType": &row.1,
+                "sequence": row.2,
+                "address": &row.3,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "id": row.0,
         "stopType": row.1,
@@ -821,12 +933,6 @@ async fn trip_stops(
     Ok(Json(load_stops(tx, &id).await?))
 }
 
-/// `GET /logistics/dispatch/unassigned-orders` — Nest `order.findMany({ where,
-/// take: 50 })` **không `select`, không `orderBy`**, nên trả full row `orders`
-/// theo thứ tự vật lý. AGENTS.md yêu cầu danh sách "mới nhất trước", nên ở đây
-/// sắp tường minh `created_at DESC, id DESC` — trang 50 dòng vì thế **xác định**.
-/// Nest không có `ORDER BY` nên mỗi lần trả một tập con tuỳ ý trong 195 đơn; harness
-/// so phần giao và ghi nhận là không so được (`NEST_MISSING_ORDER_BY`).
 async fn unassigned_orders(
     _state: State<AppState>,
     user: AuthUser,
@@ -852,7 +958,6 @@ async fn unassigned_orders(
     )))
 }
 
-/// Driver đang đăng nhập, tra qua `drivers.user_id = sub`.
 async fn current_driver(
     tx: &mut Transaction<'static, Postgres>,
     sub: &str,
@@ -889,23 +994,104 @@ async fn driver_profile(
     })))
 }
 
-async fn driver_remittance(
+/// Lịch sử nộp COD của tài xế đang đăng nhập.
+///
+/// Tách khỏi `driver_remittance` (POST) thay vì dùng chung handler với
+/// `Option<Json<Value>>`: FE luôn gắn `content-type: application/json`, nên một
+/// GET không body bị axum cố parse thành JSON và trả 400 "EOF while parsing".
+/// GET riêng không có extractor body thì không phụ thuộc header của client.
+async fn driver_remittance_list(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::MobileSyncPull)?;
+    user.require(Permission::CodSubmit)?;
+    user.require_app("driver")?;
+
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+    let (driver_id, _, _, _, _) = current_driver(tx, &user.0.sub).await?;
+    remittance_payload(tx, &driver_id).await
+}
+
+async fn driver_remittance(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    ip: ClientIp,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::CodSubmit)?;
+    user.require_app("driver")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     let (driver_id, _, _, _, _) = current_driver(tx, &user.0.sub).await?;
 
+    if let Some(Json(value)) = body {
+        let number = |key: &str| {
+            value.get(key).and_then(|raw| match raw {
+                Value::Number(number) => number.as_f64(),
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            })
+        };
+        if let Some(collected) = number("totalCod") {
+            if !collected.is_finite() || collected <= 0.0 {
+                return Err(ApiError::BadRequest(
+                    "totalCod phải là số dương.".to_string(),
+                ));
+            }
+            let expenses = number("expenses").unwrap_or(0.0);
+            if !expenses.is_finite() || expenses < 0.0 || expenses > collected {
+                return Err(ApiError::BadRequest(
+                    "Chi phí không được âm và không vượt quá COD.".to_string(),
+                ));
+            }
+
+            let remittance_id: String = sqlx::query_scalar(
+                "INSERT INTO cod_remittances (id, driver_id, total_cod_collected, \
+                   total_expenses_deducted, amount_remitted, status, updated_at) \
+                 VALUES (gen_random_uuid(), $1, $2, $3, $4, 'PENDING', now()) RETURNING id",
+            )
+            .bind(&driver_id)
+            .bind(collected)
+            .bind(expenses)
+            .bind(collected - expenses)
+            .fetch_one(&mut **tx)
+            .await?;
+
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "COD_CREATED", "CodRemittance")
+                    .with_resource(&remittance_id)
+                    .with_new(json!({
+                        "driverId": &driver_id,
+                        "totalCodCollected": collected,
+                        "totalExpensesDeducted": expenses,
+                        "amountRemitted": collected - expenses,
+                        "status": "PENDING",
+                        "source": "driver-app",
+                    })),
+            )
+            .await?;
+        }
+    }
+
+    remittance_payload(tx, &driver_id).await
+}
+
+/// Danh sách phiếu nộp + tổng còn chờ, dùng chung cho GET và POST.
+async fn remittance_payload(
+    tx: &mut Transaction<'static, Postgres>,
+    driver_id: &str,
+) -> Result<Json<Value>, ApiError> {
     let rows: Vec<(String, f64, f64, f64, String, DbTime)> = sqlx::query_as(
         "SELECT id, total_cod_collected::float8, total_expenses_deducted::float8, \
                 amount_remitted::float8, status, created_at \
          FROM cod_remittances WHERE driver_id = $1 ORDER BY created_at DESC LIMIT 20",
     )
-    .bind(&driver_id)
+    .bind(driver_id)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -947,9 +1133,11 @@ async fn create_driver_expense(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ExpenseBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::MobileSyncPush)?;
+    user.require_app("driver")?;
     if !body.amount.is_finite() || body.amount <= 0.0 {
         return Err(ApiError::BadRequest("amount phải lớn hơn 0.".to_string()));
     }
@@ -988,6 +1176,21 @@ async fn create_driver_expense(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "EXPENSE_RECORDED", "TripExpense")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "driverId": &driver_id,
+                "tripId": &body.trip_id,
+                "amount": row.1,
+                "category": &row.2,
+                "status": &row.4,
+                "source": "driver-app",
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "id": row.0,
         "amount": row.1,
@@ -1006,20 +1209,58 @@ struct SosBody {
     trip_id: Option<String>,
 }
 
-async fn create_driver_sos(
+/// Cảnh báo SOS do tài xế đang đăng nhập đã gửi.
+async fn driver_sos_list(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
-    Json(body): Json<SosBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::MobileSos)?;
+    user.require_app("driver")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     let (driver_id, _, _, _, _) = current_driver(tx, &user.0.sub).await?;
 
-    // Bảng `sos_alerts` không có cột `sos_code`; mã `SOS-xxxx` sinh từ số thứ
-    // tự để UI hiển thị, không ghi vào DB.
+    let rows: Vec<(String, Option<String>, String, String, DbTime)> = sqlx::query_as(
+        "SELECT s.id, s.message, s.status, COALESCE(t.trip_code, ''), s.created_at \
+         FROM sos_alerts s LEFT JOIN trips t ON t.id = s.trip_id \
+         WHERE s.driver_id = $1 ORDER BY s.created_at DESC LIMIT 50",
+    )
+    .bind(&driver_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, message, status, trip_code, created_at)| {
+            json!({
+                "id": id,
+                "message": message.unwrap_or_default(),
+                "status": status,
+                "tripCode": trip_code,
+                "createdAt": iso(created_at),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "data": items })))
+}
+
+async fn create_driver_sos(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    ip: ClientIp,
+    Json(body): Json<SosBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::MobileSos)?;
+    user.require_app("driver")?;
+
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+    let (driver_id, _, _, _, _) = current_driver(tx, &user.0.sub).await?;
+
     let row: (String, String, Option<String>, DbTime) = sqlx::query_as(
         "INSERT INTO sos_alerts (driver_id, trip_id, message, status, id, updated_at) \
          VALUES ($1, $2, $3, 'OPEN', gen_random_uuid(), now()) \
@@ -1034,6 +1275,32 @@ async fn create_driver_sos(
     let sequence: i64 = sqlx::query_scalar("SELECT count(*)::int8 FROM sos_alerts")
         .fetch_one(&mut **tx)
         .await?;
+
+    crate::routes::orders::enqueue_outbox(
+        tx,
+        &user.0.tenant_id,
+        "sos.alert",
+        &json!({
+            "sosId": &row.0,
+            "driverId": &driver_id,
+            "message": &row.2,
+        }),
+    )
+    .await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "SOS_CREATED", "SosAlert")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "driverId": &driver_id,
+                "tripId": &body.trip_id,
+                "message": &row.2,
+                "status": &row.1,
+                "source": "driver-app",
+            })),
+    )
+    .await?;
 
     Ok(Json(json!({
         "id": row.0,
@@ -1060,10 +1327,6 @@ mod tests {
         assert!(!trip_status_allowed("CANCELLED", "DISPATCHED"));
     }
 
-    /// Hồi quy: seed và dữ liệu vận hành có chuyến `SCHEDULED`, nhưng state
-    /// machine cũ chỉ nhận `PLANNED|DRAFT|NEW` ⇒ những chuyến đó trả 400
-    /// "không dispatch lại được" dù chưa hề điều phối. Đồng thời `DRAFT` là giá
-    /// trị mặc định của `schema.prisma` nên không được bỏ sót.
     #[test]
     fn scheduled_and_draft_trips_can_dispatch() {
         assert!(TRIP_DRAFT_STATUSES.contains(&"SCHEDULED"));

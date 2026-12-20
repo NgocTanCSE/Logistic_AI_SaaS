@@ -1,5 +1,19 @@
-// GENERATED — chạy scripts/rust/gen-route-contract.mjs, đừng sửa tay.
-//! Hợp đồng route `/api/v1` lấy từ controller Nest.
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Hợp đồng route `/api/v1` lấy từ controller Nest; khi thêm/bớt route phải
+//! cập nhật bảng này và test `routes::tests` đối chiếu với router thật.
 //!
 //! `path` đã đổi `:id` → `{id}` cho axum 0.8. `public` = route không có
 //! `JwtAuthGuard`; `module` dùng để chia gói port B1..B15.

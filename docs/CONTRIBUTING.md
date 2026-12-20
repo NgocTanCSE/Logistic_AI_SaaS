@@ -1,3 +1,19 @@
+<!--
+  Copyright 2026 SmartLogi contributors
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
 # Contributing to SmartLogi SaaS
 
 Thank you for your interest in contributing to SmartLogi SaaS! This document provides guidelines
@@ -25,9 +41,8 @@ This project and everyone participating in it is governed by our
 
 - Rust toolchain (`rust-toolchain.toml` pins the version) + `trunk` 0.22.2 + target
   `wasm32-unknown-unknown` for the web portals
-- Python 3 (static SQL checks) — Node is no longer needed
-- Docker and Docker Compose
-- PostgreSQL 15+ with PostGIS (or use the compose stack)
+- Docker and Docker Compose (or a local PostgreSQL 15+ with PostGIS)
+- Không cần Node/npm hay Python: cổng tĩnh SQL nằm trong crate `tools` (Rust)
 
 ### Development Setup
 
@@ -48,9 +63,10 @@ This project and everyone participating in it is governed by our
    docker compose up -d --build
    ```
 
-   This brings up Postgres/PostGIS, S3 (LocalStack), the Prisma `db-migrator`, `rust-api` and the
-   five Leptos portals (tenant/customer/pack/admin/driver). Set `SEED_ON_START=true` (plus the seed
-   passwords) to load demo data.
+   This brings up Postgres/PostGIS, S3 (LocalStack), the Rust `db-migrator`
+   (`smartlogi-api --migrate`), `rust-api`, the 8 Leptos portals
+   (tenant/warehouse/logistics/accounting/pack/customer/admin/driver) and edge nginx (`:4200`).
+   Set `SEED_ON_START=true` (plus the seed passwords) to load demo data.
 
 4. **Build a portal wasm locally** (allowed by AGENTS.md inside `frontend/rust-web/**`)
    ```bash
@@ -68,7 +84,7 @@ When creating a bug report, include:
 - Steps to reproduce the issue
 - Expected behavior
 - Actual behavior
-- Environment details (OS, Rust/Node version, etc.)
+- Environment details (OS, Rust version, etc.)
 
 ### Suggesting Enhancements
 
@@ -110,9 +126,10 @@ Use conventional commits format:
 
 - Keep the response envelope stable: `{ data, meta }` for lists, `{ data }` for one record,
   `{ error, message, statusCode }` for errors.
-- Tenant schema names must pass `infra::safe_schema_name` before any SQL.
-- Business tables are managed by Prisma migrations; only idempotent platform DDL belongs in
-  `bootstrap.rs`.
+- Tenant data lives in one `public` schema with RLS on `tenant_id` + GUC `app.tenant_id`;
+  schema names (when used) must pass `infra::safe_schema_name` before any SQL.
+- Business tables are managed by `backend/rust-api/migrations/*.sql` (sqlx); only idempotent
+  platform DDL belongs in `bootstrap.rs`.
 - Run `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` before opening a PR.
 
 ### Rust web (`frontend/rust-web`)
@@ -129,7 +146,8 @@ Use conventional commits format:
   add a new file instead of editing an old one.
 - Follow snake_case column naming and add indexes for hot paths.
 - Row-level-security policies live in the migrations; never bypass RLS in application code
-  except the explicit `app.bypass_rls` platform path.
+  except explicit platform paths (`app.bypass_rls` transaction-local, e.g. public tracking,
+  GPS/webhook tenant lookup, outbox cross-tenant).
 - Seed data lives in `backend/rust-api/crates/api/src/seed.rs` (`smartlogi-api --seed`).
 
 ### Permission contract
@@ -148,13 +166,18 @@ cargo fmt --manifest-path backend/rust-api/Cargo.toml --all -- --check
 cargo clippy --manifest-path backend/rust-api/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path backend/rust-api/Cargo.toml
 
-# Static SQL ↔ migration checks (no DB needed; Node scripts read the SQL files)
-node scripts/rust/sql-columns-exist.mjs
-node scripts/rust/sql-insert-columns.mjs
-node scripts/rust/sql-returning-alias.mjs
+# Static SQL ↔ migration checks (no DB needed; Rust tool reads the SQL files)
+cargo run --manifest-path backend/rust-api/Cargo.toml -p tools -- sql-check
 
 # Row-level-security test on a migrated + seeded database
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/rust-api/tests/tenant-isolation.sql
+
+# Rust web workspace: fmt + clippy + test + build một portal
+cd frontend/rust-web
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+./build.sh tenant
 ```
 
 CI (`.github/workflows/verify.yml`) runs the Rust jobs, the wasm portal builds, the static SQL
@@ -169,9 +192,9 @@ checks and the RLS test.
 
 ## Documentation
 
-- Update README.md for significant changes
+- Update `README.md` and `docs/README.md` for significant changes
 - Add doc comments (`///`, `//!`) for public handlers and invariants
-- Update `docs/plans/cutover-report.md` for cutover-related changes
+- Keep architecture docs aligned with the Rust codebase (no Node/Nest/Prisma/Redis/Kafka).
 
 ## Questions?
 

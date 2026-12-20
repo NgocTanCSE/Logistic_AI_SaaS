@@ -1,14 +1,32 @@
+# Copyright 2026 SmartLogi contributors
+
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
 name: verify
 
 # CI là cổng bắt buộc: đây là nơi duy nhất chứng minh code biên dịch và RLS đúng.
-# Toàn bộ job chạy Rust + psql; không còn Node/pnpm/Prisma.
+# Toàn bộ job chạy Rust + psql; repo không còn Node/pnpm/Prisma.
 #
 # Backend/frontend production là Rust (backend/rust-api, frontend/rust-web).
 # Các job:
-#   rust     -> fmt + clippy + test (cargo)
-#   rust-web -> trunk build wasm cho 5 portal
-#   rls      -> PostgreSQL + PostGIS, chạy migration Prisma, seed, test đọc/ghi
-#   schema   -> kiểm tra tĩnh SQL Rust ↔ migration
+#   rust          -> fmt + clippy + test (cargo) + PostGIS migrate để chạy test DB của api
+#   rust-web      -> fmt + clippy + test workspace + app.css khớp nguồn
+#   rust-web-build-> trunk build wasm cho 8 portal
+#   schema        -> kiểm tĩnh SQL Rust ↔ migration (smartlogi-tools sql-check)
+#   rls           -> PostgreSQL + PostGIS, chạy --migrate/--seed, test đọc/ghi chéo tenant
+#   e2e           -> docker compose up --build + Playwright (tests/e2e/run.sh)
+#   coverage      -> cargo-llvm-cov backend + frontend (artifact LCOV, chỉ báo cáo)
 
 on:
   pull_request:
@@ -20,70 +38,9 @@ jobs:
   rust:
     name: Rust API
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend/rust-api
-      - name: fmt
-        run: cargo fmt --manifest-path backend/rust-api/Cargo.toml --all -- --check
-      - name: clippy
-        run: cargo clippy --manifest-path backend/rust-api/Cargo.toml --all-targets -- -D warnings
-      - name: test
-        run: cargo test --manifest-path backend/rust-api/Cargo.toml
-
-  rust-web:
-    name: 5 portal Leptos (trunk build)
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        portal: [tenant, customer, pack, admin, driver]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: frontend/rust-web
-      # `dist/` bị dockerignore/gitignore loại nên CI luôn biên dịch wasm thật.
-      - name: Cài trunk
-        run: cargo install trunk --locked --version 0.22.2
-      # CSS được commit; nếu lệch nguồn thì class mới mất style. Binary
-      # Tailwind tĩnh, không cần Node.
-      - name: app.css khớp nguồn
-        run: frontend/rust-web/scripts/tailwind.sh --check
-      - name: Build portal ${{ matrix.portal }}
-        working-directory: frontend/rust-web/crates/${{ matrix.portal }}
-        run: trunk build --release --no-default-features
-
-  # Câu SQL Rust tham chiếu tên bảng/cột; `cargo check` không thấy lỗi đó.
-  schema:
-    name: SQL ↔ schema
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - name: Cột trong SQL phải tồn tại trong migration
-        run: node scripts/rust/sql-columns-exist.mjs
-      - name: INSERT phải truyền id/updated_at khi bảng có cột đó
-        run: node scripts/rust/sql-insert-columns.mjs
-      - name: INSERT ... RETURNING dùng alias phải khớp bảng đích
-        run: node scripts/rust/sql-returning-alias.mjs
-
-  rls:
-    name: RLS đọc/ghi theo tenant
-    runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgis/postgis:16-3.4
+        image: postgis/postgis:15-3.3
         env:
           POSTGRES_USER: root
           POSTGRES_PASSWORD: postgres
@@ -96,12 +53,135 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      APP_ENV: development
+      DATABASE_URL: postgresql://root:postgres@localhost:5432/smartlogi
+      TEST_DATABASE_URL: postgresql://root:postgres@localhost:5432/smartlogi
+      POSTGRES_PASSWORD: postgres
+      APP_DB_USER: smartlogi_app
+      APP_DB_PASSWORD: change_me_app
+      JWT_SECRET: ci-only-jwt-secret-at-least-32-characters
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-at-least-32-chars
+      ALLOWED_ORIGINS: http://localhost:4200
+      S3_ENDPOINT: http://localhost:4566
+      S3_BUCKET: smartlogi-pod
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY: test
+      S3_SECRET_KEY: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend/rust-api
+      - name: fmt
+        run: cargo fmt --manifest-path backend/rust-api/Cargo.toml --all -- --check
+      - name: clippy
+        run: cargo clippy --manifest-path backend/rust-api/Cargo.toml --all-targets -- -D warnings
+      # Các test tích hợp DB của api chỉ chạy khi có TEST_DATABASE_URL trỏ tới DB
+      # đã migrate (rate limit, idempotency webhook, cron advisory lock, SSE).
+      - name: Áp migration cho DB test
+        run: |
+          cargo build --manifest-path backend/rust-api/Cargo.toml --bin smartlogi-api
+          backend/rust-api/target/debug/smartlogi-api --migrate
+      - name: test
+        run: cargo test --manifest-path backend/rust-api/Cargo.toml --workspace
+
+  rust-web:
+    name: Leptos workspace (fmt/clippy/test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.1
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend/rust-web
+      - name: fmt
+        working-directory: frontend/rust-web
+        run: cargo fmt --all -- --check
+      - name: clippy
+        working-directory: frontend/rust-web
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        working-directory: frontend/rust-web
+        run: cargo test --workspace
+      # CSS được commit; nếu lệch nguồn thì class mới mất style. Binary
+      # Tailwind tĩnh, không cần Node.
+      - name: app.css khớp nguồn
+        run: frontend/rust-web/scripts/tailwind.sh --check
+
+  rust-web-build:
+    name: 8 portal Leptos (trunk build)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        portal: [tenant, warehouse, logistics, accounting, customer, pack, admin, driver]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend/rust-web
+      - name: Cài trunk
+        run: cargo install trunk --locked --version 0.22.2
+      - name: Build portal ${{ matrix.portal }}
+        working-directory: frontend/rust-web/crates/${{ matrix.portal }}
+        run: trunk build --release --no-default-features
+
+  # Câu SQL Rust tham chiếu tên bảng/cột; `cargo check` không thấy lỗi đó.
+  schema:
+    name: SQL ↔ schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend/rust-api
+      - name: Kiểm tĩnh SQL ↔ migration
+        run: cargo run --quiet --manifest-path backend/rust-api/Cargo.toml -p tools -- sql-check
+
+  rls:
+    name: RLS đọc/ghi theo tenant
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_USER: root
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: smartlogi
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: development
       DATABASE_URL: postgresql://root:postgres@localhost:5432/smartlogi
       POSTGRES_PASSWORD: postgres
       APP_DB_USER: smartlogi_app
+      APP_DB_PASSWORD: change_me_app
+      JWT_SECRET: ci-only-jwt-secret-at-least-32-characters
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-at-least-32-chars
+      ALLOWED_ORIGINS: http://localhost:4200
+      S3_ENDPOINT: http://localhost:4566
+      S3_BUCKET: smartlogi-pod
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY: test
+      S3_SECRET_KEY: test
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.1
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend/rust-api
@@ -113,7 +193,6 @@ jobs:
 
       - name: Áp migration + seed bằng Rust
         env:
-          SEED_ON_START: "true"
           SEED_SUPER_ADMIN_PASSWORD: ci-only-not-a-real-secret
           SEED_TENANT_PASSWORD: ci-only-not-a-real-secret
         run: |
@@ -122,3 +201,140 @@ jobs:
 
       - name: Test RLS đọc + ghi
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/rust-api/tests/tenant-isolation.sql
+
+  # E2E trình duyệt: dựng stack thật bằng Docker Compose (HTTP mặc định ở
+  # :4200), seed dữ liệu demo tường minh rồi gọi script Playwright trong Docker
+  # (`tests/e2e/run.sh`, nhận `E2E_BASE_URL`).
+  e2e:
+    name: E2E Playwright (Docker stack)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      APP_ENV: development
+      POSTGRES_USER: root
+      POSTGRES_PASSWORD: ci-only-postgres-password
+      POSTGRES_DB: smartlogi
+      APP_DB_USER: smartlogi_app
+      APP_DB_PASSWORD: ci-only-app-db-password
+      JWT_SECRET: ci-only-jwt-secret-at-least-32-characters
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-at-least-32-chars
+      ALLOWED_ORIGINS: http://localhost:4200,http://127.0.0.1:4200
+      S3_ENDPOINT: http://s3:4566
+      S3_BUCKET: smartlogi-pod
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY: test
+      S3_SECRET_KEY: test
+      GPS_AUTH_TOKEN: ci-only-gps-token
+      WEBHOOK_AUTH_TOKEN: ci-only-webhook-token
+      SEED_ON_START: "true"
+      SEED_SUPER_ADMIN_EMAIL: admin@smartlogi.vn
+      SEED_SUPER_ADMIN_PASSWORD: ci-only-not-a-real-secret
+      SEED_TENANT_PASSWORD: ci-only-not-a-real-secret
+      SEED_TENANT_API_KEY: ci-only-tenant-api-key
+      SEED_CLIENT_API_KEY: ci-only-client-api-key
+      RUST_WEB_TARGET: built
+      MAP_TILE_URL: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+      # Khớp seed demo (db-migrator) + `tests/e2e/run.sh`/`portal_smoke.py`;
+      # thiếu E2E_TENANT_PASSWORD script sẽ dùng mật khẩu mặc định khác CI seed.
+      E2E_BASE_URL: http://localhost:4200
+      E2E_TENANT_SLUG: demo-logistics-vn
+      E2E_TENANT_EMAIL: tenant.admin@smartlogi.vn
+      E2E_CUSTOMER_EMAIL: client@customer.vn
+      E2E_DISPATCH_EMAIL: dispatch@logistics.vn
+      E2E_TENANT_PASSWORD: ci-only-not-a-real-secret
+      DOCKER_BUILDKIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + khởi động stack
+        run: docker compose up -d --build
+      - name: Chờ API + edge sẵn sàng
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:4200/api/v1/health >/dev/null \
+              && curl -fsS http://localhost:4200/ >/dev/null \
+              && curl -fsS http://localhost:4200/ops/ >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          docker compose ps -a
+          exit 1
+      - name: Chạy e2e Playwright
+        run: bash tests/e2e/run.sh
+      - name: In log dịch vụ khi fail
+        if: failure()
+        run: docker compose logs --no-color --tail=500
+      - name: Dọn stack
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  # Coverage chỉ báo cáo (chưa đặt ngưỡng fail): xuất LCOV cho backend và
+  # frontend bằng cargo-llvm-cov, đính kèm artifact để xem xu hướng.
+  coverage:
+    name: Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_USER: root
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: smartlogi
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: development
+      DATABASE_URL: postgresql://root:postgres@localhost:5432/smartlogi
+      TEST_DATABASE_URL: postgresql://root:postgres@localhost:5432/smartlogi
+      POSTGRES_PASSWORD: postgres
+      APP_DB_USER: smartlogi_app
+      APP_DB_PASSWORD: change_me_app
+      JWT_SECRET: ci-only-jwt-secret-at-least-32-characters
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-at-least-32-chars
+      ALLOWED_ORIGINS: http://localhost:4200
+      S3_ENDPOINT: http://localhost:4566
+      S3_BUCKET: smartlogi-pod
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY: test
+      S3_SECRET_KEY: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.1
+        with:
+          components: llvm-tools-preview
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            backend/rust-api
+            frontend/rust-web
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Áp migration cho DB test
+        run: |
+          cargo build --manifest-path backend/rust-api/Cargo.toml --bin smartlogi-api
+          backend/rust-api/target/debug/smartlogi-api --migrate
+      - name: Coverage backend
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov --manifest-path backend/rust-api/Cargo.toml --workspace \
+            --lcov --output-path coverage/backend.lcov
+      - name: Coverage frontend
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov --manifest-path frontend/rust-web/Cargo.toml --workspace \
+            --lcov --output-path coverage/frontend.lcov
+      - name: Upload artifact coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: coverage/*.lcov
+          if-no-files-found: warn

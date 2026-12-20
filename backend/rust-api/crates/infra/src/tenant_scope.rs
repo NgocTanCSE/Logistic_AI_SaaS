@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Request-scoped tenant transaction.
 //!
 //! One PostgreSQL transaction is opened by the middleware and lives for the
@@ -27,11 +41,6 @@ use tokio::sync::Mutex;
 
 use crate::tenancy::safe_schema_name;
 
-/// Transaction mở cho cả request; commit SAU khi handler trả về.
-///
-/// Handlers extract this and run queries through `&mut **tx`:
-/// `let mut tx = tenant_tx.0.lock().await;` then
-/// `sqlx::query("...").fetch_all(&mut **tx).await?`
 #[derive(Clone)]
 pub struct TenantTx(pub Arc<Mutex<Option<Transaction<'static, Postgres>>>>);
 
@@ -39,34 +48,24 @@ impl<S> FromRequestParts<S> for TenantTx
 where
     S: Send + Sync,
 {
-    type Rejection = StatusCode;
+    type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<TenantTx>()
-            .cloned()
-            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+        parts.extensions.get::<TenantTx>().cloned().ok_or_else(|| {
+            // Không có transaction nghĩa là phiên **không có tenant** (token nền
+            // tảng có `tenant_id` rỗng, nên `tenant_scope` bỏ qua). Trả 403 kèm
+            // envelope thay vì 500: handler này cần ngữ cảnh tenant, mà phiên
+            // hiện tại không có — đó là vấn đề quyền, không phải lỗi máy chủ.
+            envelope(StatusCode::FORBIDDEN)
+        })
     }
 }
 
-/// State types that carry the shared pool. Defined here so the middleware
-/// stays in `infra` without depending on the `api` crate; `AppState`
-/// implements it when the middleware is wired (T2.1).
 pub trait DbPoolProvider {
     fn db_pool(&self) -> &PgPool;
 }
 
-/// Begin the request transaction and pin it to the tenant: validated schema
-/// goes into `search_path`, tenant id into `app.tenant_id` for RLS/audit.
-/// `PgPool::begin()` yields a `'static` transaction, so it can live in the
-/// request extensions.
 pub async fn open_tenant_tx(pool: &PgPool, claims: &Claims) -> Result<TenantTx, StatusCode> {
-    // The slug comes from verified JWT claims, but it is still validated:
-    // a token minted before the slug policy existed must not reach SQL.
-    // Nest dùng `schema_name` (dbSchemaName) chứ không phải slug; slug có thể
-    // chứa `-` nên không dùng trực tiếp làm schema. Token cũ thiếu field này
-    // thì mới fallback về slug.
     let schema_source = if claims.schema_name.is_empty() {
         &claims.tenant_slug
     } else {
@@ -82,7 +81,6 @@ pub async fn open_tenant_tx(pool: &PgPool, claims: &Claims) -> Result<TenantTx, 
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    // `slug` is validated as [a-z0-9_], so interpolating it is safe.
     sqlx::query(&format!("SET LOCAL search_path TO \"{slug}\", public"))
         .execute(&mut *tx)
         .await
@@ -103,11 +101,13 @@ pub async fn open_tenant_tx(pool: &PgPool, claims: &Claims) -> Result<TenantTx, 
     Ok(TenantTx(Arc::new(Mutex::new(Some(tx)))))
 }
 
-/// Error body identical to `ApiError` in the api crate, so middleware
-/// failures are indistinguishable from handler failures on the wire.
 fn envelope(status: StatusCode) -> Response {
     let (code, message) = match status {
         StatusCode::UNAUTHORIZED => ("unauthorized", "unauthorized"),
+        StatusCode::FORBIDDEN => (
+            "forbidden",
+            "Tác vụ này cần ngữ cảnh tenant; phiên hiện tại không có.",
+        ),
         _ => ("internal_error", "Lỗi máy chủ. Vui lòng thử lại sau."),
     };
     (
@@ -121,8 +121,6 @@ fn envelope(status: StatusCode) -> Response {
         .into_response()
 }
 
-/// Middleware: open the tenant transaction, let the handler run inside it,
-/// then commit on success / rollback on any error status.
 pub async fn tenant_scope<S>(State(state): State<S>, mut request: Request, next: Next) -> Response
 where
     S: DbPoolProvider + Clone + Send + Sync + 'static,
@@ -132,14 +130,6 @@ where
         return envelope(StatusCode::UNAUTHORIZED);
     };
 
-    // Request platform (super admin): token **không có tenant**. Nest bỏ qua
-    // transaction cho đúng trường hợp này.
-    //
-    // Không được suy từ `schema_name == "public"`: tenant demo (và bất kỳ tenant
-    // nào dùng schema `public`) có `db_schema_name = "public"` thật, nên bỏ
-    // transaction sẽ khiến handler không có `search_path`/`app.tenant_id` và mọi
-    // route trả 500. Nhận biết platform bằng `tenant_id` rỗng — đó là điều kiện
-    // `authenticate` cũng dùng (`role = SUPER_ADMIN` và `schema_name = public`).
     if claims.tenant_id.is_empty() {
         return next.run(request).await;
     }
@@ -187,14 +177,13 @@ mod tests {
             schema_name: tenant_slug.into(),
             roles: Vec::new(),
             permissions: Vec::new(),
+            portal: "tenant".into(),
+            apps: Vec::new(),
             iat: 0,
             exp: 0,
         }
     }
 
-    /// Nothing listens on localhost:1, so the first `begin()` fails with
-    /// connection refused — no database needed for the guard tests.
-    /// `acquire_timeout` is capped so the test does not wait on pool retries.
     async fn unreachable_pool() -> PgPool {
         PgPoolOptions::new()
             .max_connections(1)
@@ -203,9 +192,6 @@ mod tests {
             .expect("test DSN parses")
     }
 
-    /// Tenant dùng schema `public` (tenant demo) vẫn phải có transaction: token
-    /// có `tenant_id` nhưng `schema_name = "public"` không phải super admin.
-    /// Trước đây nhánh này bị bỏ qua nên mọi route tenant trả 500.
     #[tokio::test]
     async fn demo_tenant_on_public_schema_still_opens_a_transaction() {
         let pool = unreachable_pool().await;
@@ -213,8 +199,6 @@ mod tests {
         let mut demo = claims("public");
         demo.tenant_id = "11111111-1111-4111-8111-111111111111".into();
 
-        // `begin()` trên pool không kết nối được ⇒ 500, nghĩa là middleware đã
-        // cố mở transaction (đúng). Nếu trả `Ok` thì nhánh platform đã chạy nhầm.
         assert_eq!(
             open_tenant_tx(&pool, &demo).await.err(),
             Some(StatusCode::INTERNAL_SERVER_ERROR),
@@ -244,9 +228,6 @@ mod tests {
     async fn valid_schema_names_reach_the_pool() {
         let pool = unreachable_pool().await;
 
-        // The slug is valid, so the failure must come from `begin()` against
-        // the unreachable pool (connection refused), reported as 500 — never
-        // as 401.
         for slug in ["tenant_abc123", "demo_logistics_vn"] {
             assert_eq!(
                 open_tenant_tx(&pool, &claims(slug)).await.err(),
@@ -255,7 +236,4 @@ mod tests {
             );
         }
     }
-
-    // The middleware itself is covered once it is wired in `crates/api`
-    // (T2.1) with a real database; `Next` is not constructible here.
 }

@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! IAM tenant: người dùng, vai trò, chi nhánh.
 //!
 //! Ba nhóm này có quan hệ lồng nhau (`user.roles[].role`, `role.permissions`),
@@ -21,6 +35,10 @@ use crate::{
     auth::AuthUser,
     crud::{self, Deletion, Field, Payload, Table},
     error::ApiError,
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+    },
     state::AppState,
 };
 
@@ -137,15 +155,12 @@ impl ListQuery {
     }
 }
 
-/// Lấy &mut transaction từ `TenantTx`. Middleware luôn chèn trước handler nên
-/// `None` chỉ xảy ra khi route bị mount sai nhánh — trả 500 chứ không panic.
 async fn tx_guard(
     tx: &TenantTx,
 ) -> Result<tokio::sync::MutexGuard<'_, Option<Transaction<'static, Postgres>>>, ApiError> {
     Ok(tx.0.lock().await)
 }
 
-/// `(id, email, full_name, phone, status, last_login, created_at)`.
 type UserRow = (
     String,
     String,
@@ -156,7 +171,6 @@ type UserRow = (
     DbTime,
 );
 
-/// `(id, code, name, address, type, status, ...)`.
 #[derive(Debug, FromRow)]
 struct UserWithState {
     id: String,
@@ -184,13 +198,10 @@ fn iso(value: DbTime) -> String {
     value.to_rfc3339()
 }
 
-/// `(resource, action)` cho một role.
 async fn role_permissions(
     tx: &mut Transaction<'static, Postgres>,
     role_id: &str,
 ) -> Result<Vec<Value>, ApiError> {
-    // Nest `permissions: true` trả full row `role_permissions`
-    // (`roleId`, `resource`, `action`, `tenantId`).
     let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT role_id, resource, action, tenant_id FROM role_permissions \
          WHERE role_id = $1 ORDER BY ctid",
@@ -212,12 +223,7 @@ async fn role_permissions(
         .collect())
 }
 
-/// Roles của một user, dạng `[{ role: { id, name, ... } }]` như Prisma include.
-/// `(role_id, role_name, user_role_role_id, is_system_default, user_id, tenant_id,
-/// created_at, updated_at, deleted_at)` — shape `user_roles` + `role`.
 #[allow(clippy::type_complexity)]
-/// `(role_id, name, ur.role_id, is_system_default, user_id, tenant_id, created_at,
-/// updated_at, deleted_at)` — một dòng `user_roles` join `custom_roles`.
 type UserRoleRow = (
     String,
     String,
@@ -230,8 +236,6 @@ type UserRoleRow = (
     Option<DbTime>,
 );
 
-/// Các trường cần để dựng một phần tử `roles[]` (đã join `user_roles` với
-/// `custom_roles`).
 struct RoleEntry {
     role_id: String,
     name: String,
@@ -243,7 +247,6 @@ struct RoleEntry {
     deleted_at: Option<DbTime>,
 }
 
-/// Dựng một phần tử `roles[]` từ dòng đã join.
 fn user_role_json(entry: RoleEntry, permissions: Value) -> Value {
     let RoleEntry {
         role_id,
@@ -255,8 +258,7 @@ fn user_role_json(entry: RoleEntry, permissions: Value) -> Value {
         updated_at,
         deleted_at,
     } = entry;
-    // Nest `roles: { include: { role: true } }` **không** kèm permissions —
-    // chỉ `tenant/roles/:id` mới có. Kèm vào danh sách users là key thừa.
+
     json!({
         "userId": user_id,
         "roleId": role_id,
@@ -274,10 +276,6 @@ fn user_role_json(entry: RoleEntry, permissions: Value) -> Value {
     })
 }
 
-/// Tất cả role của nhiều user trong **một** truy vấn.
-///
-/// Trước đây `list_users` gọi `user_roles()` cho từng user: 408 user ⇒ 408
-/// vòng round-trip DB, p95 `/tenant/users` chậm 2,4× Nest (xem `load.mjs`).
 async fn user_roles_bulk(
     tx: &mut Transaction<'static, Postgres>,
     user_ids: &[String],
@@ -360,16 +358,12 @@ async fn user_roles(
         deleted_at,
     ) in rows
     {
-        // Nest `roles: { include: { role: true } }` **không** kèm permissions —
-        // chỉ `tenant/roles/:id` mới có. Kèm vào danh sách users là key thừa.
         let permissions = if with_permissions {
             Value::Array(role_permissions(tx, &role_id).await?)
         } else {
             Value::Null
         };
 
-        // Mỗi phần tử là row
-        // `user_roles` (`userId`, `roleId`, `tenantId`) kèm `role` đầy đủ.
         output.push(json!({
             "userId": user_id,
             "roleId": role_id,
@@ -454,8 +448,6 @@ async fn list_users(
         })
         .collect();
 
-    // Nest `tenant/users` trả mảng trần (findMany không phân trang). Giữ đúng
-    // envelope để portal Next và bản Leptos đọc cùng một shape.
     let _ = total;
     Ok(Json(Value::Array(items)))
 }
@@ -498,9 +490,7 @@ struct CreateUserBody {
     password: Option<String>,
 }
 
-fn temporary_password() -> String {
-    // 12 byte ngẫu nhiên, base64url — tương đương `crypto.randomBytes(9)` của
-    // Nest nhưng dài hơn; vẫn trả đúng một lần cho người tạo.
+pub(crate) fn temporary_password() -> String {
     let raw = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -513,8 +503,10 @@ async fn create_user(
     State(state): State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateUserBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::UsersInvite)?;
     if !body.email.contains('@') || body.full_name.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -527,7 +519,6 @@ async fn create_user(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    // Giới hạn subscription đếm trên tenant, không phải schema.
     let max_users: Option<i32> =
         sqlx::query_scalar(r#"SELECT max_users FROM "Tenant" WHERE id = $1"#)
             .bind(&user.0.tenant_id)
@@ -545,7 +536,6 @@ async fn create_user(
         return Err(ApiError::Forbidden);
     }
 
-    // Vai trò chỉ định phải tồn tại trong tenant; nếu không, lấy vai trò đầu tiên.
     let role_id: Option<String> = match body.role_id.as_deref().filter(|value| !value.is_empty()) {
         Some(id) => {
             sqlx::query_scalar("SELECT id FROM custom_roles WHERE id = $1 AND deleted_at IS NULL")
@@ -593,6 +583,18 @@ async fn create_user(
 
     let row = user_row(row);
     let roles = user_roles(tx, &row.id, false).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "USER_CREATED", "TenantUser")
+            .with_resource(&row.id)
+            .with_new(json!({
+                "email": &row.email,
+                "fullName": &row.full_name,
+                "status": &row.status,
+                "roleId": &role_id,
+            })),
+    )
+    .await?;
     let mut value = user_json(&row, roles);
     if let (Some(password), Some(object)) = (temporary, value.as_object_mut()) {
         object.insert("temporaryPassword".to_string(), Value::String(password));
@@ -617,9 +619,11 @@ async fn update_user(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateUserBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::UsersInvite)?;
 
     let mut guard = tx_guard(&tx).await?;
@@ -670,6 +674,20 @@ async fn update_user(
     let row = row.map(user_row).ok_or(ApiError::NotFound)?;
     let roles = user_roles(tx, &row.id, false).await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "USER_UPDATED", "TenantUser")
+            .with_resource(&row.id)
+            .with_new(json!({
+                "email": &row.email,
+                "fullName": &row.full_name,
+                "phone": &row.phone,
+                "status": &row.status,
+                "passwordChanged": body.password.is_some(),
+            })),
+    )
+    .await?;
+
     Ok(Json(user_json(&row, roles)))
 }
 
@@ -677,8 +695,10 @@ async fn deactivate_user(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::UsersInvite)?;
 
     let mut guard = tx_guard(&tx).await?;
@@ -698,6 +718,15 @@ async fn deactivate_user(
     let row = row.map(user_row).ok_or(ApiError::NotFound)?;
     let roles = user_roles(tx, &row.id, false).await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "USER_DEACTIVATED", "TenantUser")
+            .with_resource(&row.id)
+            .with_old(json!({ "status": "ACTIVE", "email": &row.email }))
+            .with_new(json!({ "status": &row.status, "email": &row.email })),
+    )
+    .await?;
+
     Ok(Json(user_json(&row, roles)))
 }
 
@@ -711,9 +740,11 @@ async fn set_user_roles(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<RolesBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::RolesManage)?;
 
     let mut guard = tx_guard(&tx).await?;
@@ -769,10 +800,20 @@ async fn set_user_roles(
     let row = row.map(user_row).ok_or(ApiError::NotFound)?;
     let roles = user_roles(tx, &row.id, false).await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "USER_ROLES_UPDATED", "TenantUser")
+            .with_resource(&row.id)
+            .with_new(json!({
+                "email": &row.email,
+                "roleIds": &body.role_ids,
+            })),
+    )
+    .await?;
+
     Ok(Json(user_json(&row, roles)))
 }
 
-/// `(id, name, is_system_default, created_at, updated_at, member_count)`.
 type RoleRow = (
     String,
     String,
@@ -787,8 +828,7 @@ type RoleRow = (
 fn role_json(tx_permissions: Vec<Value>, row: RoleRow) -> Value {
     let (id, name, is_system_default, created_at, updated_at, member_count, tenant_id, deleted_at) =
         row;
-    // Bỏ `memberCount` phẳng: Nest chỉ trả `_count.users`. Thêm `tenantId`/
-    // `deletedAt` vì Nest `customRole.findMany` không `select`.
+
     json!({
         "id": id,
         "name": name,
@@ -916,8 +956,10 @@ async fn create_role(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateRoleBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::RolesManage)?;
     let name = body.name.trim();
     if name.is_empty() {
@@ -941,6 +983,20 @@ async fn create_role(
     write_permissions(tx, &row.0, &body.permissions).await?;
     let permissions = role_permissions(tx, &row.0).await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ROLE_CREATED", "CustomRole")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "name": &row.1,
+                "permissions": body.permissions.iter().map(|item| json!({
+                    "resource": item.resource,
+                    "action": item.action,
+                })).collect::<Vec<_>>(),
+            })),
+    )
+    .await?;
+
     Ok(Json(role_json(permissions, row)))
 }
 
@@ -948,9 +1004,11 @@ async fn update_role(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateRoleBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::RolesManage)?;
 
     let mut guard = tx_guard(&tx).await?;
@@ -997,6 +1055,17 @@ async fn update_role(
     let row = row.ok_or(ApiError::NotFound)?;
     let permissions = role_permissions(tx, &id).await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ROLE_UPDATED", "CustomRole")
+            .with_resource(&id)
+            .with_new(json!({
+                "name": &row.1,
+                "permissions": &permissions,
+            })),
+    )
+    .await?;
+
     Ok(Json(role_json(permissions, row)))
 }
 
@@ -1004,8 +1073,10 @@ async fn remove_role(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::RolesManage)?;
 
     let mut guard = tx_guard(&tx).await?;
@@ -1022,7 +1093,6 @@ async fn remove_role(
 
     let (is_system_default,) = row.ok_or(ApiError::NotFound)?;
     if is_system_default {
-        // Nest trả 200 với `ok: false`; giữ nguyên body để FE không vỡ.
         return Ok(Json(
             json!({ "ok": false, "message": "Cannot delete system default role" }),
         ));
@@ -1032,6 +1102,15 @@ async fn remove_role(
         .bind(&id)
         .execute(&mut **tx)
         .await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ROLE_DELETED", "CustomRole")
+            .with_resource(&id)
+            .with_old(json!({ "isSystemDefault": false }))
+            .with_new(json!({ "deleted": true })),
+    )
+    .await?;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -1059,8 +1138,6 @@ async fn list_branches(
     )
     .await?;
 
-    // Nest `tenant/users` trả mảng trần (findMany không phân trang). Giữ đúng
-    // envelope để portal Next và bản Leptos đọc cùng một shape.
     let _ = total;
     Ok(Json(Value::Array(items)))
 }
@@ -1082,7 +1159,6 @@ async fn branch_detail(
         .await?
         .ok_or(ApiError::NotFound)?;
 
-    // Nest include manager; trả `null` khi không có để shape ổn định.
     let manager_id = branch
         .get("managerId")
         .and_then(Value::as_str)
@@ -1139,8 +1215,10 @@ async fn create_branch(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms"])?;
     user.require(Permission::SettingsManage)?;
     let object = body
         .as_object()
@@ -1154,16 +1232,32 @@ async fn create_branch(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    Ok(Json(crud::create(tx, &BRANCHES, &payload).await?))
+    let created = crud::create(tx, &BRANCHES, &payload).await?;
+    let branch_id = created
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BRANCH_CREATED", "Branch")
+            .with_resource(&branch_id)
+            .with_new(created.clone()),
+    )
+    .await?;
+
+    Ok(Json(created))
 }
 
 async fn update_branch(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms"])?;
     user.require(Permission::SettingsManage)?;
     let payload = branch_payload(body)?;
 
@@ -1172,18 +1266,29 @@ async fn update_branch(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    crud::update(tx, &BRANCHES, &id, &payload)
+    let updated = crud::update(tx, &BRANCHES, &id, &payload)
         .await?
-        .ok_or(ApiError::NotFound)
-        .map(Json)
+        .ok_or(ApiError::NotFound)?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BRANCH_UPDATED", "Branch")
+            .with_resource(&id)
+            .with_new(updated.clone()),
+    )
+    .await?;
+
+    Ok(Json(updated))
 }
 
 async fn remove_branch(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms"])?;
     user.require(Permission::SettingsManage)?;
 
     let mut guard = tx_guard(&tx).await?;
@@ -1191,8 +1296,17 @@ async fn remove_branch(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    crud::delete(tx, &BRANCHES, &id)
+    let removed = crud::delete(tx, &BRANCHES, &id)
         .await?
-        .ok_or(ApiError::NotFound)
-        .map(Json)
+        .ok_or(ApiError::NotFound)?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BRANCH_DELETED", "Branch")
+            .with_resource(&id)
+            .with_new(removed.clone()),
+    )
+    .await?;
+
+    Ok(Json(removed))
 }

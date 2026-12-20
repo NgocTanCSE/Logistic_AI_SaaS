@@ -1,7 +1,23 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Finance vận tải (COD, chi phí tài xế), SOS, geofence, GPS, tracking công khai.
 //!
-//! Bám controller Nest; phần nào Nest gọi dịch vụ ngoài (AI worker, Stripe,
-//! đọc Excel ngân hàng) thì từ chối tường minh thay vì trả dữ liệu giả.
+//! Bám controller Nest cho COD, chi phí tài xế, SOS, geofence, GPS và tracking
+//! công khai. Các tích hợp ngoài (Stripe, AI, upload Excel ngân hàng) nằm ở
+//! module tương ứng (`tenant_upload.rs`, `ai.rs`); phần còn lại xử lý trực tiếp
+//! trên dữ liệu DB, không trả số liệu giả.
 
 use axum::{
     extract::{Multipart, Path, Query, State},
@@ -16,7 +32,11 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{camelize, guard, iso, meta, opt_iso, sql_list, tx_of, PageQuery},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{camelize, guard, iso, meta, opt_iso, sql_list, tx_of, PageQuery},
+    },
     state::AppState,
     storage,
 };
@@ -32,11 +52,13 @@ pub const PUBLIC_PATHS: &[&str] = &[
 
 pub const PROTECTED_PATHS: &[&str] = &[
     "GET /api/v1/finance/cod",
+    "POST /api/v1/finance/cod",
     "GET /api/v1/finance/cod/{id}",
     "PATCH /api/v1/finance/cod/{id}/approve",
     "PATCH /api/v1/finance/cod/{id}/reject",
     "PATCH /api/v1/finance/cod/{id}/reconcile",
     "PATCH /api/v1/finance/cod/{id}/submit",
+    "PATCH /api/v1/finance/cod/{id}/settle",
     "GET /api/v1/logistics/finance/remittances",
     "PATCH /api/v1/logistics/finance/remittances/{id}/status",
     "GET /api/v1/logistics/finance/expenses",
@@ -78,12 +100,13 @@ pub fn public_router() -> Router<AppState> {
 
 pub fn protected_router() -> Router<AppState> {
     Router::new()
-        .route("/finance/cod", get(list_cod))
+        .route("/finance/cod", get(list_cod).post(create_cod))
         .route("/finance/cod/{id}", get(cod_detail))
         .route("/finance/cod/{id}/approve", patch(cod_approve))
         .route("/finance/cod/{id}/reject", patch(cod_reject))
         .route("/finance/cod/{id}/reconcile", patch(cod_reconcile))
         .route("/finance/cod/{id}/submit", patch(cod_submit))
+        .route("/finance/cod/{id}/settle", patch(cod_settle))
         .route("/logistics/finance/remittances", get(list_cod))
         .route(
             "/logistics/finance/remittances/{id}/status",
@@ -154,8 +177,7 @@ struct ListQuery {
     q: String,
     #[serde(rename = "driverId", default)]
     driver_id: String,
-    /// `None` khi client không truyền `?page=`. Nest phân biệt `undefined` với
-    /// số mặc định nên shape trả về khác nhau; phải giữ được sự khác biệt này.
+
     #[serde(default)]
     page: Option<i64>,
     #[serde(default = "twenty")]
@@ -175,12 +197,6 @@ impl ListQuery {
     }
 }
 
-// ---------------------------------------------------------------------------
-// COD remittance
-// ---------------------------------------------------------------------------
-
-/// `(id, driver_id, total_cod_collected, total_expenses_deducted, amount_remitted,
-/// status, created_at, updated_at, tenant_id, qr_code_token, driver_json)`.
 #[allow(clippy::type_complexity)]
 type CodRow = (
     String,
@@ -206,7 +222,7 @@ fn cod_json(row: &CodRow) -> Value {
         "status": row.5,
         "createdAt": iso(row.6),
         "updatedAt": iso(row.7),
-        // Nest `codRemittance.findMany` không `select` → trả đủ cột + `driver`.
+
         "tenantId": row.8,
         "qrCodeToken": row.9,
         "driver": row.10.clone().map_or(Value::Null, camelize),
@@ -231,13 +247,91 @@ async fn cod_row(tx: &mut Transaction<'static, Postgres>, id: &str) -> Result<Co
     .ok_or(ApiError::NotFound)
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateCodBody {
+    #[serde(rename = "driverId", default)]
+    driver_id: String,
+    #[serde(rename = "totalCodCollected", default)]
+    total_cod_collected: f64,
+    #[serde(rename = "totalExpensesDeducted", default)]
+    total_expenses_deducted: f64,
+}
+
+async fn create_cod(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    ip: ClientIp,
+    Json(body): Json<CreateCodBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::FinanceReconcile)?;
+    user.require_app("fin")?;
+
+    let driver_id = body.driver_id.trim();
+    if driver_id.is_empty() {
+        return Err(ApiError::BadRequest("Thiếu `driverId`.".to_string()));
+    }
+    if !body.total_cod_collected.is_finite() || body.total_cod_collected <= 0.0 {
+        return Err(ApiError::BadRequest(
+            "totalCodCollected phải lớn hơn 0.".to_string(),
+        ));
+    }
+    if !body.total_expenses_deducted.is_finite() || body.total_expenses_deducted < 0.0 {
+        return Err(ApiError::BadRequest(
+            "totalExpensesDeducted không được âm.".to_string(),
+        ));
+    }
+    if body.total_expenses_deducted > body.total_cod_collected {
+        return Err(ApiError::BadRequest(
+            "Chi phí trừ không được vượt quá COD thu.".to_string(),
+        ));
+    }
+
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    let driver: Option<(String,)> = sqlx::query_as("SELECT id FROM drivers WHERE id = $1")
+        .bind(driver_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if driver.is_none() {
+        return Err(ApiError::NotFound);
+    }
+
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO cod_remittances (id, driver_id, total_cod_collected, \
+           total_expenses_deducted, amount_remitted, status, updated_at) \
+         VALUES (gen_random_uuid(), $1, $2, $3, 0, 'PENDING', now()) RETURNING id",
+    )
+    .bind(driver_id)
+    .bind(body.total_cod_collected)
+    .bind(body.total_expenses_deducted)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "COD_CREATED", "CodRemittance")
+            .with_resource(&id)
+            .with_new(json!({
+                "driverId": driver_id,
+                "totalCodCollected": body.total_cod_collected,
+                "totalExpensesDeducted": body.total_expenses_deducted,
+                "status": "PENDING",
+            })),
+    )
+    .await?;
+
+    Ok(Json(cod_json(&cod_row(tx, &id).await?)))
+}
+
 async fn list_cod(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require(Permission::FinanceRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     let page_query = query.page_query();
@@ -283,9 +377,7 @@ async fn list_cod(
     .await?;
 
     let items: Vec<Value> = rows.iter().map(cod_json).collect();
-    // Nest `getRemittances` trả `{data, total, page, limit}`; `params.page` là
-    // `undefined` khi client không truyền nên `page` bị bỏ khỏi JSON. Chỉ trả
-    // `page` khi thực sự có tham số để giữ đúng shape.
+
     if query.page.is_some() {
         return Ok(Json(json!({
             "data": items,
@@ -307,22 +399,20 @@ async fn cod_detail(
     tx: TenantTx,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require(Permission::FinanceRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     Ok(Json(cod_json(&cod_row(tx, &id).await?)))
 }
 
-/// Chỉ cho chuyển trạng thái theo luồng quyết toán; không nhận giá trị lạ.
 fn cod_transition(current: &str, next: &str) -> bool {
     let targets: &[&str] = match current {
         "PENDING" => &["SUBMITTED", "DISPUTED", "APPROVED", "REJECTED"],
         "SUBMITTED" => &["DISPUTED", "APPROVED", "REJECTED", "RECONCILED"],
-        // `DISPUTED` là trạng thái thật sau khi tài xế nộp lệch; thiếu nó thì
-        // phiếu lệch không bao giờ được duyệt/đối soát tiếp và kẹt vĩnh viễn.
+
         "DISPUTED" => &["SUBMITTED", "APPROVED", "REJECTED", "RECONCILED"],
-        "RECONCILED" => &["APPROVED", "REJECTED"],
-        // Đã chốt thì không đổi được nữa.
+        "RECONCILED" => &["APPROVED", "SETTLED"],
+        "APPROVED" => &["SETTLED"],
         _ => &[],
     };
     targets.contains(&next)
@@ -367,41 +457,98 @@ async fn cod_approve(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsDispatch)?;
+    user.require_app("fin")?;
+    user.require(Permission::FinanceApprove)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    Ok(Json(cod_json(&set_cod_status(tx, &id, "APPROVED").await?)))
+    let before = cod_row(tx, &id).await?.5;
+    let updated = set_cod_status(tx, &id, "APPROVED").await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "COD_APPROVED", "CodRemittance")
+            .with_resource(&id)
+            .with_old(json!({ "status": before }))
+            .with_new(json!({ "status": updated.5 })),
+    )
+    .await?;
+    Ok(Json(cod_json(&updated)))
 }
 
 async fn cod_reject(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsDispatch)?;
+    user.require_app("fin")?;
+    user.require(Permission::FinanceApprove)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    Ok(Json(cod_json(&set_cod_status(tx, &id, "REJECTED").await?)))
+    let before = cod_row(tx, &id).await?.5;
+    let updated = set_cod_status(tx, &id, "REJECTED").await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "COD_REJECTED", "CodRemittance")
+            .with_resource(&id)
+            .with_old(json!({ "status": before }))
+            .with_new(json!({ "status": updated.5 })),
+    )
+    .await?;
+    Ok(Json(cod_json(&updated)))
 }
 
 async fn cod_reconcile(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsDispatch)?;
+    user.require_app("fin")?;
+    user.require(Permission::FinanceReconcile)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    Ok(Json(cod_json(
-        &set_cod_status(tx, &id, "RECONCILED").await?,
-    )))
+    let before = cod_row(tx, &id).await?.5;
+    let updated = set_cod_status(tx, &id, "RECONCILED").await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "COD_RECONCILED", "CodRemittance")
+            .with_resource(&id)
+            .with_old(json!({ "status": before }))
+            .with_new(json!({ "status": updated.5 })),
+    )
+    .await?;
+    Ok(Json(cod_json(&updated)))
 }
 
-/// Kết quả một lần tài xế khai số tiền đã nộp.
+async fn cod_settle(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    ip: ClientIp,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_app("fin")?;
+    user.require(Permission::FinanceApprove)?;
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+    let before = cod_row(tx, &id).await?.5;
+    let updated = set_cod_status(tx, &id, "SETTLED").await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "COD_SETTLED", "CodRemittance")
+            .with_resource(&id)
+            .with_old(json!({ "status": before }))
+            .with_new(json!({ "status": updated.5 })),
+    )
+    .await?;
+    Ok(Json(cod_json(&updated)))
+}
+
 #[derive(Debug)]
 struct CodSubmission {
     expected: f64,
@@ -409,11 +556,6 @@ struct CodSubmission {
     status: &'static str,
 }
 
-/// Quy tắc đối soát khi tài xế nộp tiền, giữ đúng `submitRemittance` của Nest.
-///
-/// `amount_remitted` là số **thực nộp**, số phải nộp là COD thu được trừ chi
-/// phí; gộp hai số làm một thì `variance` luôn bằng 0 và không phát hiện được
-/// thiếu tiền. Ngưỡng 1.000 ₫ là mức chấp nhận do làm tròn (Nest dùng `> 1000`).
 fn cod_submission(
     submitted: f64,
     total_cod_collected: f64,
@@ -438,8 +580,6 @@ fn cod_submission(
     })
 }
 
-/// Đọc `submittedAmount` chấp nhận cả số và chuỗi số: app tài xế cũ gửi chuỗi
-/// từ `FormData`, và Nest `Number(body.submittedAmount)` cũng nhận cả hai.
 fn submitted_amount(body: Option<&Value>) -> Result<f64, ApiError> {
     let parsed = body
         .and_then(|value| value.get("submittedAmount"))
@@ -451,29 +591,25 @@ fn submitted_amount(body: Option<&Value>) -> Result<f64, ApiError> {
     parsed.ok_or_else(|| ApiError::BadRequest("submittedAmount phải lớn hơn 0".to_string()))
 }
 
-/// Trạng thái còn cho tài xế khai số đã nộp. Nest chỉ chặn
-/// `APPROVED|REJECTED`; Rust chặn thêm `RECONCILED`/`SETTLED` vì đó là trạng
-/// thái kế toán đã xác nhận số tiền, cho nộp lại sẽ ghi đè chứng từ đã chốt.
 const COD_SUBMITTABLE_STATUSES: &[&str] = &["PENDING", "SUBMITTED", "DISPUTED"];
 
 async fn cod_submit(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiError> {
-    // Nest dùng `OrdersCreate`; giữ `TripsDispatch` của Rust để không đổi quyền
-    // của các vai đang gọi route này trong lúc chuyển đổi backend.
-    user.require(Permission::TripsDispatch)?;
+    user.require(Permission::CodSubmit)?;
+    user.require_any_app(&["fin", "driver"])?;
     let submitted = submitted_amount(body.as_ref().map(|Json(value)| value))?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
     let current = cod_row(tx, &id).await?;
-    // Đã chốt thì `amount_remitted` là con số kế toán đã duyệt; cho nộp lại sẽ
-    // ghi đè chứng từ đã đối soát.
+
     if !COD_SUBMITTABLE_STATUSES.contains(&current.5.as_str()) {
         return Err(ApiError::BadRequest(format!(
             "Phiếu đã ở trạng thái {}",
@@ -482,6 +618,8 @@ async fn cod_submit(
     }
 
     let submission = cod_submission(submitted, current.2, current.3)?;
+    let previous_status = current.5.clone();
+    let previous_amount = current.4;
 
     sqlx::query(
         "UPDATE cod_remittances SET amount_remitted = $2, status = $3, updated_at = now() \
@@ -495,11 +633,24 @@ async fn cod_submit(
 
     let mut value = cod_json(&cod_row(tx, &id).await?);
     if let Some(object) = value.as_object_mut() {
-        // Portal hiện "phải nộp / đã nộp / lệch"; suy lại từ `amountRemitted`
-        // luôn ra lệch 0 vì đó chính là số vừa ghi.
         object.insert("expectedAmount".to_string(), json!(submission.expected));
         object.insert("variance".to_string(), json!(submission.variance));
     }
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "COD_SUBMITTED", "CodRemittance")
+            .with_resource(&id)
+            .with_old(json!({ "status": previous_status, "amountRemitted": previous_amount }))
+            .with_new(json!({
+                "status": submission.status,
+                "amountRemitted": submitted,
+                "expectedAmount": submission.expected,
+                "variance": submission.variance,
+            })),
+    )
+    .await?;
+
     Ok(Json(value))
 }
 
@@ -507,10 +658,14 @@ async fn cod_status(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsDispatch)?;
+    user.require_any_app(&["fin", "tms"])?;
+    if !user.0.allows(Permission::FinanceApprove) && !user.0.allows(Permission::FinanceReconcile) {
+        return Err(ApiError::Forbidden);
+    }
     let next = body
         .get("status")
         .and_then(Value::as_str)
@@ -520,19 +675,19 @@ async fn cod_status(
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    Ok(Json(cod_json(&set_cod_status(tx, &id, next).await?)))
+    let before = cod_row(tx, &id).await?.5;
+    let updated = set_cod_status(tx, &id, next).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "COD_STATUS_UPDATED", "CodRemittance")
+            .with_resource(&id)
+            .with_old(json!({ "status": before }))
+            .with_new(json!({ "status": updated.5 })),
+    )
+    .await?;
+    Ok(Json(cod_json(&updated)))
 }
 
-// ---------------------------------------------------------------------------
-// Chi phí tài xế
-// ---------------------------------------------------------------------------
-
-/// `(expense_json, driver_json, trip_json)`.
-///
-/// Nest `driverExpense.findMany` không `select` nên trả **toàn bộ** cột
-/// (`receiptImageUrl`, `fuelCost`, `syncVersion`, `tenantId`…), kèm
-/// `driver.user` và `trip`. `to_jsonb(e)` giữ đúng mọi cột hiện có thay vì liệt
-/// kê tay rồi lệch mỗi khi schema thêm cột.
 type ExpenseRow = (Value, Option<Value>, Option<Value>);
 
 fn expense_json(row: &ExpenseRow) -> Value {
@@ -565,13 +720,11 @@ async fn list_expenses(
     tx: TenantTx,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require(Permission::FinanceRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
     let rows: Vec<ExpenseRow> = sqlx::query_as(&format!(
-        // Nest `getDriverExpenses` là `driverExpense.findMany` **không take** —
-        // LIMIT 200 cố định lệch khi tenant có hơn 200 phiếu chi.
         "SELECT {EXPENSE_SELECT} FROM driver_expenses e \
          WHERE ($1 = '' OR e.driver_id = $1) AND ($2 = '' OR e.status = $2) \
          ORDER BY e.created_at DESC"
@@ -588,10 +741,12 @@ async fn expense_decision(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsDispatch)?;
+    user.require(Permission::FinanceApprove)?;
+    user.require_app("fin")?;
 
     let decision = body
         .get("decision")
@@ -618,7 +773,7 @@ async fn expense_decision(
             .fetch_optional(&mut **tx)
             .await?;
     let (status,) = current.ok_or(ApiError::NotFound)?;
-    // Quyết toán đã chốt thì không ghi đè.
+
     if !matches!(status.as_str(), "PENDING" | "SUBMITTED") {
         return Err(ApiError::Conflict(format!(
             "Phiếu chi đã ở trạng thái {status}."
@@ -639,19 +794,18 @@ async fn expense_decision(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "EXPENSE_DECIDED", "TripExpense")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({ "status": decision, "note": note })),
+    )
+    .await?;
+
     Ok(Json(expense_json(&row)))
 }
 
-// ---------------------------------------------------------------------------
-// SOS
-// ---------------------------------------------------------------------------
-
-/// `(id, driver_id, driver_name, driver_phone, trip_id, trip_code, message,
-/// status, created_at, updated_at)`.
-///
-/// Bảng `sos_alerts` **không có** `sos_code` (xem Prisma `model SosAlert`);
-/// mã `SOS-xxxx` chỉ là quy ước hiển thị ở UI. Tên tài xế nằm ở `tenant_users`,
-/// không phải `drivers`.
 #[allow(clippy::type_complexity)]
 type SosRow = (
     String,
@@ -695,13 +849,10 @@ async fn list_sos(
     tx: TenantTx,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require(Permission::SosManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    // Nest `list` của sos.controller: `take = Number(limit || 20)` —
-    // **không clamp**. Method `PageQuery::limit()` clamp 200 thì lệch khi client
-    // gọi limit > 200 (Nest trả hết, Rust cắt). Dùng field trực tiếp; offset
-    // tính tay từ limit không clamp (Nest skip = (page-1)*limit).
+
     let page_query = query.page_query();
     let status = query.status.trim();
 
@@ -723,24 +874,20 @@ async fn list_sos(
             .await?;
 
     let items: Vec<Value> = rows.iter().map(sos_json).collect();
-    // Nest chỉ trả `{data, meta}` — `total` phẳng là key thừa. `meta()` dùng
-    // field limit trực tiếp (không clamp) cho khớp `limit` trong meta.
+
     Ok(Json(json!({
         "data": items,
         "meta": meta(page_query.page, page_query.limit, total),
     })))
 }
 
-/// `GET /logistics/finance/sos` — **khác** `GET /logistics/sos` ở Nest:
-/// `finance.controller.getSosAlerts` là `sosAlert.findMany` **không take** và
-/// trả `{data, total}` (không `meta`). Dùng handler riêng để shape khớp.
 async fn list_finance_sos(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require(Permission::SosManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     let status = query.status.trim();
@@ -770,7 +917,7 @@ async fn sos_detail(
     tx: TenantTx,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require(Permission::SosManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     let row: Option<SosRow> = sqlx::query_as(&format!(
@@ -796,9 +943,11 @@ async fn create_sos(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateSosBody>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::MobileSos)?;
+    user.require(Permission::SosManage)?;
+    user.require_any_app(&["tms", "driver"])?;
     if body.driver_id.trim().is_empty() {
         return Err(ApiError::BadRequest("driverId là bắt buộc.".to_string()));
     }
@@ -821,7 +970,7 @@ async fn create_sos(
                 .fetch_optional(&mut **tx)
                 .await?;
         let (trip_driver,) = trip.ok_or(ApiError::NotFound)?;
-        // Cảnh báo gắn sai tài xế thì người nhận hỗ trợ sẽ gọi nhầm người.
+
         if trip_driver.as_deref() != Some(body.driver_id.trim()) {
             return Err(ApiError::BadRequest(
                 "Chuyến không thuộc tài xế gửi SOS.".to_string(),
@@ -829,6 +978,7 @@ async fn create_sos(
         }
     }
 
+    let trip_id = body.trip_id.filter(|value| !value.is_empty());
     let row: Option<SosRow> = sqlx::query_as(&format!(
         "WITH inserted AS ( \
            INSERT INTO sos_alerts (driver_id, trip_id, message, status, id, updated_at) \
@@ -839,17 +989,40 @@ async fn create_sos(
          LEFT JOIN trips t ON t.id = s.trip_id"
     ))
     .bind(body.driver_id.trim())
-    .bind(body.trip_id.filter(|value| !value.is_empty()))
+    .bind(trip_id.as_deref())
     .bind(body.message.as_deref())
     .fetch_optional(&mut **tx)
     .await?;
 
-    Ok(Json(sos_json(&row.ok_or_else(|| {
-        ApiError::Internal("không tạo được SOS".to_string())
-    })?)))
+    let created = row.ok_or_else(|| ApiError::Internal("không tạo được SOS".to_string()))?;
+    crate::routes::orders::enqueue_outbox(
+        tx,
+        &user.0.tenant_id,
+        "sos.alert",
+        &json!({
+            "sosId": &created.0,
+            "driverId": body.driver_id.trim(),
+            "message": &created.6,
+        }),
+    )
+    .await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "SOS_CREATED", "SosAlert")
+            .with_resource(&created.0)
+            .with_new(json!({
+                "driverId": body.driver_id.trim(),
+                "tripId": &trip_id,
+                "message": &created.6,
+                "status": "OPEN",
+            })),
+    )
+    .await?;
+
+    Ok(Json(sos_json(&created)))
 }
 
-/// `(status,)` của một SOS; 404 khi không có.
 async fn sos_status(tx: &mut Transaction<'static, Postgres>, id: &str) -> Result<String, ApiError> {
     sqlx::query_scalar::<_, String>("SELECT status FROM sos_alerts WHERE id = $1")
         .bind(id)
@@ -862,15 +1035,16 @@ async fn sos_acknowledge(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require_app("tms")?;
+    user.require(Permission::SosManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
     let status = sos_status(tx, &id).await?;
-    // SOS đã xử lý xong thì không quay lại ACKNOWLEDGED — thứ tự xử lý phải
-    // đơn điệu để log điều tra không bị đảo.
+
     if status != "OPEN" {
         return Err(ApiError::BadRequest(format!(
             "SOS đang ở trạng thái {status}, không xác nhận lại được."
@@ -888,11 +1062,23 @@ async fn sos_acknowledge(
     .bind(&id)
     .fetch_optional(&mut **tx)
     .await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "SOS_ACKNOWLEDGED", "SosAlert")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({ "status": "ACKNOWLEDGED" })),
+    )
+    .await?;
+
     Ok(Json(sos_json(&row.ok_or(ApiError::NotFound)?)))
 }
 
 async fn resolve_sos_inner(
     tx: &mut Transaction<'static, Postgres>,
+    user: &AuthUser,
+    ip: &ClientIp,
     id: &str,
 ) -> Result<Value, ApiError> {
     let status = sos_status(tx, id).await?;
@@ -911,29 +1097,44 @@ async fn resolve_sos_inner(
     .bind(id)
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(sos_json(&row.ok_or(ApiError::NotFound)?))
+    let value = sos_json(&row.ok_or(ApiError::NotFound)?);
+
+    audit::record(
+        tx,
+        Entry::new(user, ip, "SOS_RESOLVED", "SosAlert")
+            .with_resource(id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({ "status": "RESOLVED" })),
+    )
+    .await?;
+
+    Ok(value)
 }
 
 async fn sos_resolve(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsRead)?;
+    user.require(Permission::SosManage)?;
+    user.require_app("tms")?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    Ok(Json(resolve_sos_inner(tx, &id).await?))
+    Ok(Json(resolve_sos_inner(tx, &user, &ip, &id).await?))
 }
 
 async fn sos_resolve_patch(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
+    user.require(Permission::SosManage)?;
     let next = body
         .get("status")
         .and_then(Value::as_str)
@@ -949,19 +1150,9 @@ async fn sos_resolve_patch(
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    Ok(Json(resolve_sos_inner(tx, &id).await?))
+    Ok(Json(resolve_sos_inner(tx, &user, &ip, &id).await?))
 }
 
-// ---------------------------------------------------------------------------
-// Trả hàng (góc nhìn vận tải: nhận hàng hoàn, tạo chuyến lấy)
-// ---------------------------------------------------------------------------
-
-/// Một dòng `return_requests` đầy đủ + các quan hệ Nest `include`.
-///
-/// Nest `returnRequest.findMany` không `select`, nên trả **toàn bộ** cột; kèm
-/// `order` (chỉ `trackingCode`/`recipientName`), `reason` (full), `items` (full)
-/// và `pickupDriver` (full `drivers` + `user.fullName`). Dùng `to_jsonb` để
-/// không phải liệt kê tay từng cột khi schema thêm cột.
 const LOGISTICS_RETURN_SELECT: &str = r#"
     SELECT to_jsonb(r) AS request,
            CASE WHEN o.id IS NULL THEN NULL ELSE jsonb_build_object(
@@ -1013,8 +1204,7 @@ async fn list_logistics_returns(
     user.require(Permission::ReturnsRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
-    // Nest `take = Number(limit || 20)` không clamp — tựa `list_sos`:
-    // dùng field limit trực tiếp, offset tính tay.
+
     let page_query = query.page_query();
     let status = query.status.trim();
 
@@ -1037,7 +1227,7 @@ async fn list_logistics_returns(
     .await?;
 
     let items: Vec<Value> = rows.iter().map(logistics_return_json).collect();
-    // `meta()` dùng field limit không clamp — tựa `list_sos`.
+
     Ok(Json(json!({
         "data": items,
         "meta": meta(page_query.page, page_query.limit, total),
@@ -1071,7 +1261,6 @@ async fn logistics_return_detail(
     )))
 }
 
-/// Trạng thái hiện tại của một dòng `return_requests` đã join.
 fn return_status(row: &ReturnJoinRow) -> String {
     row.0
         .get("status")
@@ -1080,7 +1269,6 @@ fn return_status(row: &ReturnJoinRow) -> String {
         .to_string()
 }
 
-/// `order_id` của dòng `return_requests` đã join.
 fn return_order_id(row: &ReturnJoinRow) -> String {
     row.0
         .get("order_id")
@@ -1093,8 +1281,10 @@ async fn confirm_pickup(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::ReturnsApprove)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -1115,22 +1305,31 @@ async fn confirm_pickup(
     .execute(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_PICKED_UP", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({ "status": "PICKED_UP" })),
+    )
+    .await?;
+
     Ok(Json(logistics_return_json(
         &logistics_return_row(tx, &id).await?,
     )))
 }
 
-/// Trạng thái phiếu hoàn được phép đóng. `INSPECTED` là bước ngay trước khi
-/// đóng: Nest nhận cả hai, chỉ nhận `PICKED_UP` làm phiếu đã kiểm hàng kẹt.
 const RETURN_COMPLETE_STATUSES: &[&str] = &["PICKED_UP", "INSPECTED"];
 
 async fn complete_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::ReturnsApprove)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -1144,8 +1343,7 @@ async fn complete_return(
     }
 
     let order_id = return_order_id(&row);
-    // `warehouseId` chỉ dùng cho mô tả timeline; client cũ không gửi body nên
-    // không được biến nó thành bắt buộc (trước đây route còn không nhận body).
+
     let warehouse_id = body
         .as_ref()
         .and_then(|Json(value)| value.get("warehouseId"))
@@ -1165,12 +1363,6 @@ async fn complete_return(
         .execute(&mut **tx)
         .await?;
 
-    // Số lượng đã trả phải vào `order_items.returned_quantity`, không thì phiếu
-    // CLOSED mà dòng hàng vẫn 0: báo cáo tồn/hoàn trả sai và lần trả sau lại
-    // cộng từ 0. Cộng dồn (không gán) vì một đơn có thể trả nhiều đợt.
-    //
-    // `order_items` **không có** cột `updated_at` (xem model OrderItem trong
-    // schema.prisma), nên câu UPDATE chỉ chạm `returned_quantity`.
     let approved: Vec<(String, i32)> = sqlx::query_as(
         "SELECT product_id, quantity_approved FROM return_items \
          WHERE return_request_id = $1 AND COALESCE(quantity_approved, 0) > 0",
@@ -1190,15 +1382,11 @@ async fn complete_return(
         .await?;
     }
 
-    // Đơn gốc cũng phải phản ánh việc đã trả, nếu không báo cáo doanh thu vẫn
-    // tính đơn này là đã giao.
     sqlx::query("UPDATE orders SET return_status = 'RETURNED', updated_at = now() WHERE id = $1")
         .bind(&order_id)
         .execute(&mut **tx)
         .await?;
 
-    // Timeline của đơn trống nếu không ghi sự kiện; khách tra mã vận đơn sẽ
-    // không thấy hàng đã về kho.
     sqlx::query(
         "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
          VALUES ($1, 'RETURNED', $2, $3, gen_random_uuid())",
@@ -1209,6 +1397,20 @@ async fn complete_return(
         "Return {return_code} completed at warehouse {warehouse_id}"
     ))
     .execute(&mut **tx)
+    .await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_COMPLETED", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({
+                "returnCode": &return_code,
+                "orderId": &order_id,
+                "status": "CLOSED",
+                "warehouseId": warehouse_id,
+            })),
+    )
     .await?;
 
     Ok(Json(logistics_return_json(
@@ -1230,9 +1432,11 @@ async fn create_pickup_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<PickupTripBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::TripsDispatch)?;
 
     let mut guard = ctx(&tx).await?;
@@ -1277,10 +1481,6 @@ async fn create_pickup_trip(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Phải chuyển sang PICKUP_SCHEDULED và lưu lịch hẹn: nếu chỉ ghi
-    // `pickup_trip_id` thì phiếu vẫn APPROVED, menu "Tạo chuyến lấy" vẫn hiện và
-    // lần bấm thứ hai tạo thêm chuyến mới, ghi đè `pickup_trip_id` (chuyến cũ mồ
-    // côi). Nest đặt cả `status` và `pickupScheduledAt`.
     let scheduled_at = match body.scheduled_at.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => Some(
             chrono::DateTime::parse_from_rfc3339(raw)
@@ -1302,6 +1502,20 @@ async fn create_pickup_trip(
     .execute(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_PICKUP_SCHEDULED", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({
+                "status": "PICKUP_SCHEDULED",
+                "pickupTripId": &trip.0,
+                "tripCode": &trip.1,
+                "driverId": driver_id,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "ok": true,
         "tripId": trip.0,
@@ -1310,16 +1524,9 @@ async fn create_pickup_trip(
     })))
 }
 
-// ---------------------------------------------------------------------------
-// Geofence (Polygon PostGIS)
-// ---------------------------------------------------------------------------
-
-/// `(id, name, zone_type, is_active, geojson, created_at, updated_at)`.
 type GeofenceRow = (String, String, String, bool, Option<String>, DbTime, DbTime);
 
 fn geofence_json(row: &GeofenceRow) -> Value {
-    // `polygon` là GeoJSON (đọc bằng `ST_AsGeoJSON`), không phải lat/lng —
-    // portal render vùng bằng polygon.
     let polygon: Value = row
         .4
         .as_deref()
@@ -1371,9 +1578,11 @@ async fn create_geofence(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateGeofenceBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let name = body.name.trim();
     let zone_type = body.zone_type.trim();
@@ -1386,8 +1595,6 @@ async fn create_geofence(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // `ST_GeomFromText` từ chối WKT hỏng nên không cần tự parse; lỗi được
-    // map thành 400 để biết dữ liệu vào sai.
     let row: Option<GeofenceRow> = sqlx::query_as(&format!(
         "INSERT INTO geofences (name, polygon, zone_type, is_active, id, updated_at) \
          VALUES ($1, ST_GeomFromText($2, 4326), $3, true, gen_random_uuid(), now()) \
@@ -1405,19 +1612,31 @@ async fn create_geofence(
         _ => ApiError::Database(error),
     })?;
 
-    Ok(Json(geofence_json(&row.ok_or_else(|| {
-        ApiError::Internal("không tạo được geofence".to_string())
-    })?)))
+    let created = row.ok_or_else(|| ApiError::Internal("không tạo được geofence".to_string()))?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "GEOFENCE_CREATED", "Geofence")
+            .with_resource(&created.0)
+            .with_new(json!({
+                "name": &created.1,
+                "zoneType": &created.2,
+                "isActive": created.3,
+            })),
+    )
+    .await?;
+    Ok(Json(geofence_json(&created)))
 }
 
 async fn update_geofence(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
 
     let name = body
         .get("name")
@@ -1448,7 +1667,20 @@ async fn update_geofence(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(geofence_json(&row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "GEOFENCE_UPDATED", "Geofence")
+                    .with_resource(&id)
+                    .with_new(json!({
+                        "name": &row.1,
+                        "zoneType": &row.2,
+                        "isActive": row.3,
+                    })),
+            )
+            .await?;
+            Ok(Json(geofence_json(&row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
@@ -1457,9 +1689,11 @@ async fn remove_geofence(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TripsDispatch)?;
+    user.require_app("tms")?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
@@ -1472,16 +1706,25 @@ async fn remove_geofence(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(geofence_json(&row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "GEOFENCE_DELETED", "Geofence")
+                    .with_resource(&id)
+                    .with_old(json!({
+                        "name": &row.1,
+                        "zoneType": &row.2,
+                        "isActive": row.3,
+                    }))
+                    .with_new(json!({ "deleted": true })),
+            )
+            .await?;
+            Ok(Json(geofence_json(&row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
 
-// ---------------------------------------------------------------------------
-// GPS
-// ---------------------------------------------------------------------------
-
-/// `(trip_id, trip_code, driver, plate, lat, lng, last_seen_at)`.
 #[allow(clippy::type_complexity)]
 type ActiveFleetRow = (
     String,
@@ -1565,6 +1808,7 @@ async fn gps_batch(
     tx: TenantTx,
     Json(body): Json<GpsBatchBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["driver", "tms"])?;
     user.require(Permission::MobileGpsBatch)?;
     if body.points.is_empty() {
         return Err(ApiError::BadRequest("Danh sách điểm GPS rỗng.".to_string()));
@@ -1594,7 +1838,7 @@ async fn gps_batch(
                 .bind(&point.trip_id)
                 .fetch_optional(&mut **tx)
                 .await?;
-        // Điểm mồ côi (chuyến không tồn tại) bị bỏ, không ghi rác vào bảng log.
+
         let Some((trip_driver,)) = trip else {
             continue;
         };
@@ -1660,6 +1904,7 @@ async fn create_scan_log(
     tx: TenantTx,
     Json(body): Json<ScanLogBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["wms", "pack", "driver", "tms"])?;
     user.require(Permission::MobileUploads)?;
     if body.barcode.trim().is_empty() || body.warehouse_id.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -1702,13 +1947,14 @@ async fn mobile_sync(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // App tài xế cần danh sách chuyến đang chạy + điểm dừng để làm việc offline.
-    let driver: Option<(String,)> =
+    // `query_scalar` trả về kiểu cột, không phải tuple: khai `(String,)` làm
+    // sqlx decode hụt và route trả 500.
+    let driver: Option<String> =
         sqlx::query_scalar("SELECT id FROM drivers WHERE user_id = $1 LIMIT 1")
             .bind(&user.0.sub)
             .fetch_optional(&mut **tx)
             .await?;
-    let driver_id = driver.ok_or(ApiError::Forbidden)?.0;
+    let driver_id = driver.ok_or(ApiError::Forbidden)?;
 
     let trips: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, trip_code, status FROM trips \
@@ -1748,16 +1994,8 @@ async fn mobile_sync(
     })))
 }
 
-/// Trạng thái phiếu mà tiền đã thực sự về quỹ. Nest `mobile-wallet` cũng chỉ
-/// cộng `amountRemitted` cho đúng ba trạng thái này (mobile-wallet.controller.ts).
-const REMITTED_STATUSES: &[&str] = &["APPROVED", "COMPLETED", "SETTLED"];
+const REMITTED_STATUSES: &[&str] = &["APPROVED", "RECONCILED", "SETTLED"];
 
-/// Số phải thu còn lại không được âm trên app.
-///
-/// Mỗi phiếu đóng góp `COD thu - chi phí bị trừ` (>= 0 trong dữ liệu thật), nên
-/// tổng âm chỉ có thể do sai số dấu phẩy động; cắt về 0 để tài xế không thấy
-/// "phải thu -x ₫". Không cắt từng phiếu vì như vậy sẽ nuốt mất phần lệch giữa
-/// các phiếu.
 fn clamp_outstanding(value: f64) -> f64 {
     if value.is_finite() {
         value.max(0.0)
@@ -1782,10 +2020,6 @@ async fn mobile_wallet(
             .await?;
     let driver_id = driver_id.ok_or(ApiError::Forbidden)?;
 
-    // `codRemitted` chỉ cộng phiếu đã duyệt/đã tất toán: phiếu `REJECTED` (kế
-    // toán từ chối vì thiếu tiền) hay `PENDING`/`SUBMITTED`/`DISPUTED` **chưa**
-    // phải tiền đã nộp, cộng vào sẽ làm `codOutstanding` về 0 và tài xế thoát nợ
-    // sai trên app.
     let remitted_filter = format!("status IN ({})", sql_list(REMITTED_STATUSES));
     let (collected, remitted, outstanding, pending): (f64, f64, f64, i64) =
         sqlx::query_as(&format!(
@@ -1812,6 +2046,26 @@ async fn mobile_wallet(
     })))
 }
 
+fn validate_pod_cod(
+    cod_collected: Option<f64>,
+    expected_cod: f64,
+) -> Result<Option<f64>, ApiError> {
+    let Some(collected) = cod_collected else {
+        return Ok(None);
+    };
+    if !collected.is_finite() || collected < 0.0 {
+        return Err(ApiError::BadRequest(
+            "codCollected không hợp lệ.".to_string(),
+        ));
+    }
+    if collected > expected_cod + 0.01 {
+        return Err(ApiError::BadRequest(format!(
+            "Thu {collected} vượt quá số phải thu {expected_cod}."
+        )));
+    }
+    Ok(Some(collected))
+}
+
 async fn upload_pod(
     _state: State<AppState>,
     user: AuthUser,
@@ -1820,13 +2074,8 @@ async fn upload_pod(
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::MobileUploads)?;
+    user.require_app("driver")?;
 
-    // Cùng thứ tự kiểm tra với Nest `UploadController.uploadPOD`:
-    //   1. đọc file (bắt buộc, đúng MIME ảnh, ≤10MB)
-    //   2. xác nhận delivery thuộc tenant đang đăng nhập
-    //   3. tài xế chỉ được upload cho delivery của chính mình
-    //   4. PUT S3
-    //   5. ghi URL + trạng thái DELIVERED cùng transaction tenant
     let mut file: Option<(String, String, Vec<u8>)> = None;
     let mut kind = "IMAGE".to_string();
     let mut cod_collected: Option<f64> = None;
@@ -1878,8 +2127,6 @@ async fn upload_pod(
                     .map_err(|_| ApiError::BadRequest("codCollected không hợp lệ.".to_string()))?;
                 let value = value.trim();
                 if !value.is_empty() {
-                    // `parse::<f64>` từ chối `12abc` (khác `parseFloat` của JS là
-                    // cắt ngang); số âm/NaN đều không phải tiền hợp lệ.
                     let parsed = value.parse::<f64>().map_err(|_| {
                         ApiError::BadRequest("codCollected không hợp lệ.".to_string())
                     })?;
@@ -1913,16 +2160,16 @@ async fn upload_pod(
     let mut guard = ctx(&tenant_tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // 1. Delivery phải thuộc tenant hiện tại (RLS đã lọc theo search_path, nhưng
-    //    vẫn kiểm tường minh để cùng hành vi với `updateMany + where tenantId`).
-    let delivery: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, driver_id FROM deliveries WHERE id = $1 LIMIT 1")
-            .bind(&delivery_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    let (delivery_id, delivery_driver) = delivery.ok_or(ApiError::NotFound)?;
+    let delivery: Option<(String, Option<String>, f64, String)> = sqlx::query_as(
+        "SELECT id, driver_id, cod_amount_expected::float8, order_id \
+         FROM deliveries WHERE id = $1 LIMIT 1",
+    )
+    .bind(&delivery_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (delivery_id, delivery_driver, expected_cod, order_id) =
+        delivery.ok_or(ApiError::NotFound)?;
 
-    // 2. Tài xế chỉ upload cho delivery của chính mình.
     if user.0.role == "DRIVER" {
         let driver: Option<(String,)> =
             sqlx::query_as("SELECT id FROM drivers WHERE user_id = $1 LIMIT 1")
@@ -1935,13 +2182,10 @@ async fn upload_pod(
         }
     }
 
-    // 3. Upload S3 ngoài transaction: transaction giữ connection DB, không được
-    //    chờ HTTP ra ngoài (Nest cũng bỏ transaction tenant cho route này).
-    //
-    //    `drop(guard)` chỉ nhả MutexGuard, **không** nhả Transaction — connection
-    //    vẫn bị ghim suốt 30 s chờ S3. `rollback` rồi `take()` mới thật sự trả
-    //    connection về pool: 10 tài xế upload đồng thời từng chiếm hết pool của
-    //    mọi tenant. Không còn gì để commit ở bước đọc này nên rollback là đúng.
+    // Kiểm COD trước khi tải ảnh lên S3: COD vượt số phải thu trả lỗi rõ cho
+    // UI tài xế, không để lại ảnh mồ côi trến kho.
+    let cod_collected = validate_pod_cod(cod_collected, expected_cod)?;
+
     if let Some(tx) = guard.take() {
         let _ = tx.rollback().await;
     }
@@ -1953,13 +2197,6 @@ async fn upload_pod(
     };
     let uploaded = storage::upload(&s3, folder, &file_name, &content_type, &bytes).await?;
 
-    // 4. Ghi URL + trạng thái trên **transaction mới**.
-    //
-    //    KHÔNG dùng lại `tenant_tx` của middleware: ở bước 3 đã `take()` và
-    //    rollback transaction đó, nên `Option` giờ là `None` và
-    //    `tx_of(&mut guard)` trả "thiếu transaction tenant" ⇒ 500 sau khi file
-    //    đã nằm trên S3. Mở transaction riêng, ghim đúng schema + tenant như
-    //    `open_tenant_tx` để RLS vẫn giới hạn đúng tenant.
     let schema = infra::safe_schema_name(&user.0.schema_name)
         .or_else(|_| infra::safe_schema_name(&user.0.tenant_slug))
         .map_err(|_| ApiError::Unauthorized)?;
@@ -1974,45 +2211,26 @@ async fn upload_pod(
         .await
         .map_err(ApiError::Database)?;
 
-    // Chỉ đánh dấu DELIVERED khi delivery còn ở trạng thái trước khi giao.
-    //
-    // Nest đặt `status = 'DELIVERED'` vô điều kiện: upload ảnh cho một delivery
-    // đã CANCELLED/FAILED (hoặc retry muộn của app) sẽ **lật** nó về DELIVERED
-    // ⇒ sai sổ, sai đối soát COD. Ảnh vẫn được lưu làm bằng chứng, nhưng trạng
-    // thái chỉ đổi từ PENDING/ARRIVED/IN_TRANSIT/OUT_FOR_DELIVERY.
-    const PRE_DELIVERY_STATUSES: &[&str] = &[
-        "PENDING",
-        "ARRIVED",
-        "IN_TRANSIT",
-        "OUT_FOR_DELIVERY",
-        "ASSIGNED",
-    ];
-    let affected = if kind == "SIGNATURE" {
-        sqlx::query(&format!(
-            "UPDATE deliveries SET pod_signature_url = $2, \
-               status = CASE WHEN status IN ({}) THEN 'DELIVERED' ELSE status END, \
-               updated_at = now() \
-             WHERE id = $1",
-            sql_list(PRE_DELIVERY_STATUSES)
-        ))
+    let delivery_url_query = if kind == "SIGNATURE" {
+        sqlx::query(
+            "UPDATE deliveries SET pod_signature_url = $2, status = 'DELIVERED', \
+               sync_version = sync_version + 1, updated_at = now() WHERE id = $1",
+        )
         .bind(&delivery_id)
         .bind(&uploaded.url)
         .execute(&mut *tx)
         .await?
     } else {
-        sqlx::query(&format!(
-            "UPDATE deliveries SET pod_image_url = $2, \
-               status = CASE WHEN status IN ({}) THEN 'DELIVERED' ELSE status END, \
-               updated_at = now() \
-             WHERE id = $1",
-            sql_list(PRE_DELIVERY_STATUSES)
-        ))
+        sqlx::query(
+            "UPDATE deliveries SET pod_image_url = $2, status = 'DELIVERED', \
+               sync_version = sync_version + 1, updated_at = now() WHERE id = $1",
+        )
         .bind(&delivery_id)
         .bind(&uploaded.url)
         .execute(&mut *tx)
         .await?
     };
-    if affected.rows_affected() == 0 {
+    if delivery_url_query.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
 
@@ -2023,6 +2241,27 @@ async fn upload_pod(
             .execute(&mut *tx)
             .await?;
     }
+
+    // Đồng bộ đơn hàng + ghi nhật ký tracking trong cùng transaction: sau khi
+    // POD thành công cả delivery lẫn order đều DELIVERED, không còn cảnh
+    // tài xế giao xong mà đơn kẹt ở trạng thái cũ.
+    sqlx::query(
+        "UPDATE orders SET status = 'DELIVERED', actual_delivery_time = now(), \
+           pod_image_url = COALESCE($2, pod_image_url), updated_at = now() WHERE id = $1",
+    )
+    .bind(&order_id)
+    .bind(&uploaded.url)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
+         VALUES ($1, 'DELIVERED', 'Driver app', 'Giao hàng thành công', gen_random_uuid())",
+    )
+    .bind(&order_id)
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await.map_err(ApiError::Database)?;
 
     Ok(Json(json!({ "ok": true, "url": uploaded.url })))
@@ -2042,6 +2281,7 @@ async fn delivery_check_in(
     Json(body): Json<CheckInBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::MobileUploads)?;
+    user.require_app("driver")?;
     if !(-90.0..=90.0).contains(&body.lat) || !(-180.0..=180.0).contains(&body.lng) {
         return Err(ApiError::BadRequest(
             "Toạ độ check-in không hợp lệ.".to_string(),
@@ -2051,11 +2291,7 @@ async fn delivery_check_in(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Chỉ delivery thuộc tài xế đang đăng nhập mới được check-in, và **không
-    // lùi trạng thái**: app retry check-in sau khi đơn đã DELIVERED từng kéo về
-    // ARRIVED, khiến đơn bị tính doanh thu/COD lần hai. Toạ độ check-in vẫn được
-    // ghi (bằng chứng), chỉ trạng thái là giữ nguyên khi đã qua ARRIVED.
-    let row: Option<(String,)> = sqlx::query_scalar(
+    let row: Option<String> = sqlx::query_scalar(
         "UPDATE deliveries d SET checkin_lat = $2, checkin_lng = $3, \
            status = CASE WHEN d.status IN ('PENDING','ASSIGNED','IN_TRANSIT','OUT_FOR_DELIVERY') \
                          THEN 'ARRIVED' ELSE d.status END, \
@@ -2098,14 +2334,14 @@ async fn delivery_complete(
     Json(body): Json<CompleteDeliveryBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::MobileUploads)?;
+    user.require_app("driver")?;
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // `(id, sync_version, cod_amount_expected, order_id)` của delivery thuộc
-    // tài xế đang đăng nhập.
-    let row: Option<(String, i64, f64, String)> = sqlx::query_as(
-        "SELECT d.id, d.sync_version, d.cod_amount_expected::float8, d.order_id \
+    // `sync_version` là INT4 trong schema, không phải bigint.
+    let row: Option<(String, i32, f64, String, String)> = sqlx::query_as(
+        "SELECT d.id, d.sync_version, d.cod_amount_expected::float8, d.order_id, d.driver_id \
          FROM deliveries d \
          WHERE d.id = $1 AND d.driver_id = (SELECT id FROM drivers WHERE user_id = $2 LIMIT 1) \
          LIMIT 1",
@@ -2114,11 +2350,11 @@ async fn delivery_complete(
     .bind(&user.0.sub)
     .fetch_optional(&mut **tx)
     .await?;
-    let (delivery_id, server_version, expected_cod, order_id) = row.ok_or(ApiError::NotFound)?;
+    let (delivery_id, server_version, expected_cod, order_id, driver_id) =
+        row.ok_or(ApiError::NotFound)?;
 
-    // Optimistic locking: app gửi version cũ hơn server là dữ liệu đã lệch.
     if let Some(client_version) = body.sync_version {
-        if client_version < server_version {
+        if client_version < i64::from(server_version) {
             return Err(ApiError::Conflict(format!(
                 "Dữ liệu đã cũ (bản {client_version}, máy chủ {server_version}). Tải lại rồi thử lại."
             )));
@@ -2131,7 +2367,7 @@ async fn delivery_complete(
             "codCollected không hợp lệ.".to_string(),
         ));
     }
-    // Thu COD vượt số phải thu là dấu hiệu nhập nhầm — chặn để không lệch quỹ.
+
     if collected > expected_cod + 0.01 {
         return Err(ApiError::BadRequest(format!(
             "Thu {collected} vượt quá số phải thu {expected_cod}."
@@ -2149,7 +2385,6 @@ async fn delivery_complete(
     .execute(&mut **tx)
     .await?;
 
-    // Đơn gốc phải chuyển DELIVERED cùng lúc, không thì portal vẫn hiện đang giao.
     sqlx::query(
         "UPDATE orders SET status = 'DELIVERED', actual_delivery_time = now(), \
            pod_image_url = COALESCE($2, pod_image_url), updated_at = now() WHERE id = $1",
@@ -2165,6 +2400,14 @@ async fn delivery_complete(
     )
     .bind(&order_id)
     .execute(&mut **tx)
+    .await?;
+
+    crate::routes::orders::enqueue_outbox(
+        tx,
+        &user.0.tenant_id,
+        "delivery.completed",
+        &json!({ "orderId": &order_id, "deliveryId": &delivery_id, "driverId": &driver_id }),
+    )
     .await?;
 
     Ok(Json(json!({
@@ -2191,8 +2434,10 @@ async fn create_tracking_event(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<TrackingEventBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms", "customer"])?;
     user.require(Permission::OrdersCreate)?;
     if body.tracking_code.trim().is_empty() || body.status.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -2203,12 +2448,12 @@ async fn create_tracking_event(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let order: Option<(String,)> =
+    let order: Option<String> =
         sqlx::query_scalar("SELECT id FROM orders WHERE tracking_code = $1 LIMIT 1")
             .bind(body.tracking_code.trim())
             .fetch_optional(&mut **tx)
             .await?;
-    let order_id = order.ok_or(ApiError::NotFound)?.0;
+    let order_id = order.ok_or(ApiError::NotFound)?;
 
     let row: (String, Option<DbTime>) = sqlx::query_as(
         "INSERT INTO order_tracking_events (order_id, status, location, description, id) \
@@ -2227,6 +2472,19 @@ async fn create_tracking_event(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_TRACKING_EVENT_CREATED", "Order")
+            .with_resource(&order_id)
+            .with_new(json!({
+                "eventId": &row.0,
+                "trackingCode": body.tracking_code.trim(),
+                "status": body.status.trim(),
+                "location": &body.location,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "ok": true,
         "id": row.0,
@@ -2234,10 +2492,6 @@ async fn create_tracking_event(
         "timestamp": opt_iso(row.1),
     })))
 }
-
-// ---------------------------------------------------------------------------
-// Tra cứu công khai
-// ---------------------------------------------------------------------------
 
 fn public_payload(
     code: &str,
@@ -2247,8 +2501,6 @@ fn public_payload(
     eta: Option<DbTime>,
     delivered_at: Option<DbTime>,
 ) -> Value {
-    // Che tên và địa chỉ: người tra cứu chỉ cần biết đơn đang ở đâu, không cần
-    // biết đầy đủ người nhận.
     let masked_name = recipient.chars().next().map_or_else(String::new, |first| {
         format!(
             "{first}{}",
@@ -2276,9 +2528,6 @@ async fn public_track(
     State(state): State<AppState>,
     Path(code): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    // Tra công khai là tra xuyên tenant: người xem chỉ có mã vận đơn, không có
-    // tenant. Route này nằm ngoài transaction tenant nên phải tự tìm schema
-    // chứa đơn — không thể dựa vào `search_path` như các route có JWT.
     let row = lookup_public_order(&state, &code)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -2288,7 +2537,6 @@ async fn public_track(
     )))
 }
 
-/// Tìm đơn công khai trong các schema tenant đang hoạt động.
 async fn lookup_public_order(
     state: &AppState,
     code: &str,
@@ -2308,39 +2556,27 @@ async fn lookup_public_order(
         return Ok(None);
     }
 
-    let schemas: Vec<(String,)> = sqlx::query_as(
-        r#"SELECT "db_schema_name" FROM "Tenant" WHERE "deleted_at" IS NULL ORDER BY "created_at""#,
+    // Tra cứu công khai không có tenant trong JWT: mọi bảng nghiệp vụ nằm ở
+    // `public` và bật FORCE RLS, nên phải bật bypass trong transaction ngắn.
+    // `orders.tracking_code` là mã tra cứu toàn cục (unique) nên chỉ cần một
+    // truy vấn, không quét theo schema tenant.
+    let mut tx = state.db.begin().await.map_err(ApiError::Database)?;
+    sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::Database)?;
+
+    let row = sqlx::query_as(
+        "SELECT tracking_code, status, recipient_name, recipient_address, \
+                estimated_delivery_date, actual_delivery_time \
+         FROM public.orders WHERE tracking_code = $1 AND deleted_at IS NULL LIMIT 1",
     )
-    .fetch_all(&state.db)
+    .bind(code)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::Database)?;
-
-    for (schema,) in schemas {
-        let Ok(schema) = infra::safe_schema_name(&schema) else {
-            tracing::warn!(raw = %schema, "public: bỏ qua schema không hợp lệ");
-            continue;
-        };
-
-        let query = format!(
-            "SELECT tracking_code, status, recipient_name, recipient_address, \
-                    estimated_delivery_date, actual_delivery_time \
-             FROM \"{schema}\".orders WHERE tracking_code = $1 AND deleted_at IS NULL LIMIT 1"
-        );
-        match sqlx::query_as(&query)
-            .bind(code)
-            .fetch_optional(&state.db)
-            .await
-        {
-            Ok(Some(row)) => return Ok(Some(row)),
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::debug!(%schema, error = %error, "public: bỏ qua schema không đọc được");
-                continue;
-            }
-        }
-    }
-
-    Ok(None)
+    let _ = tx.rollback().await;
+    Ok(row)
 }
 
 async fn public_track_short(
@@ -2368,11 +2604,26 @@ mod tests {
     use chrono::DateTime;
 
     #[test]
+    fn pod_cod_is_validated_against_expected_amount() {
+        assert_eq!(validate_pod_cod(None, 500_000.0).expect("để trống"), None);
+        assert_eq!(
+            validate_pod_cod(Some(200_000.0), 500_000.0).expect("đủ"),
+            Some(200_000.0)
+        );
+        let error =
+            validate_pod_cod(Some(600_000.0), 500_000.0).expect_err("vượt quá phải bị từ chối");
+        assert!(
+            matches!(error, ApiError::BadRequest(_)),
+            "vượt COD phải trả BadRequest cho UI"
+        );
+    }
+
+    #[test]
     fn cod_flow_is_monotonic() {
         assert!(cod_transition("PENDING", "SUBMITTED"));
         assert!(cod_transition("SUBMITTED", "RECONCILED"));
         assert!(cod_transition("RECONCILED", "APPROVED"));
-        // Đã chốt thì không lùi.
+
         assert!(!cod_transition("APPROVED", "PENDING"));
         assert!(!cod_transition("REJECTED", "SUBMITTED"));
         assert!(!cod_transition("SETTLED", "APPROVED"));
@@ -2386,8 +2637,6 @@ mod tests {
         assert!(!is_cod_status(""));
     }
 
-    /// Hồi quy: `DISPUTED` từng không có trong máy trạng thái nên phiếu nộp lệch
-    /// không được duyệt/đối soát tiếp và kẹt vĩnh viễn.
     #[test]
     fn cod_disputed_can_still_be_processed() {
         assert!(cod_transition("PENDING", "DISPUTED"));
@@ -2396,47 +2645,37 @@ mod tests {
         assert!(!cod_transition("APPROVED", "DISPUTED"));
     }
 
-    /// Hồi quy `cod_submit` từng bỏ hẳn body: `amount_remitted` luôn 0 nên
-    /// mapper portal tính lệch bằng đúng số phải nộp và tài xế "nợ" mãi.
     #[test]
     fn cod_submission_records_amount_and_variances() {
-        // Thu 5.000.000, chi phí 1.000.000 ⇒ phải nộp 4.000.000.
         let exact = cod_submission(4_000_000.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
         assert_eq!(exact.expected, 4_000_000.0);
         assert_eq!(exact.variance, 0.0);
         assert_eq!(exact.status, "SUBMITTED");
 
-        // Lệch 500 ₫ nằm trong ngưỡng làm tròn.
         let round = cod_submission(3_999_500.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
         assert!(round.variance <= 1000.0);
         assert_eq!(round.status, "SUBMITTED");
 
-        // Lệch 1.500 ₫ là thiếu tiền thật ⇒ DISPUTED, không được coi là đã nộp.
         let short = cod_submission(3_998_500.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
         assert!((short.variance - 1_500.0).abs() < f64::EPSILON);
         assert_eq!(short.status, "DISPUTED");
 
-        // Nộp thừa cũng là lệch, không chỉ nộp thiếu.
         let over = cod_submission(4_100_000.0, 5_000_000.0, 1_000_000.0).expect("số nộp hợp lệ");
         assert_eq!(over.status, "DISPUTED");
     }
 
-    /// Trả nhiều đợt: mỗi đợt chỉ tính trên số còn lại của chính nó, không âm.
     #[test]
     fn cod_submission_handles_partial_rounds() {
-        // Đợt 1: nộp 1/3 số phải nộp ⇒ lệch lớn, phải DISPUTED chứ không im lặng.
         let expected = 1_500_000.0;
         let first = cod_submission(500_000.0, expected, 0.0).expect("số nộp hợp lệ");
         assert_eq!(first.expected, expected);
         assert_eq!(first.status, "DISPUTED");
 
-        // Đợt sau nộp đúng phần còn lại ⇒ khớp.
         let rest = cod_submission(1_000_000.0, 1_000_000.0, 0.0).expect("số nộp hợp lệ");
         assert_eq!(rest.variance, 0.0);
         assert_eq!(rest.status, "SUBMITTED");
     }
 
-    /// Chặn số nộp vô lý: 0, âm, NaN, Infinity đều phải là 400.
     #[test]
     fn cod_submission_rejects_non_positive_amount() {
         for bad in [0.0, -1.0, -0.5, f64::NAN, f64::INFINITY] {
@@ -2448,8 +2687,6 @@ mod tests {
         }
     }
 
-    /// Body của app: số, chuỗi số (FormData cũ) đều đọc được; thiếu/không phải
-    /// số thì 400 — trước đây handler bỏ qua body nên mọi giá trị đều "hợp lệ".
     #[test]
     fn submitted_amount_reads_number_and_numeric_string() {
         assert_eq!(
@@ -2460,8 +2697,7 @@ mod tests {
             submitted_amount(Some(&json!({ "submittedAmount": " 250000 " }))).expect("chuỗi số"),
             250_000.0
         );
-        // Không gửi body (client cũ) hoặc gửi rác đều phải 400, không được lặng
-        // lẽ ghi 0 vào `amount_remitted` như bản trước.
+
         for bad in [
             None,
             Some(&json!({})),
@@ -2475,7 +2711,6 @@ mod tests {
         }
     }
 
-    /// Hồi quy `cod_submit`: chỉ phiếu chưa chốt mới được khai lại số nộp.
     #[test]
     fn cod_submit_blocks_settled_remittances() {
         for open in ["PENDING", "SUBMITTED", "DISPUTED"] {
@@ -2484,8 +2719,7 @@ mod tests {
                 "{open} phải nộp lại được"
             );
         }
-        // `APPROVED`/`REJECTED` Nest cũng chặn; `RECONCILED`/`SETTLED` là số đã
-        // được kế toán xác nhận, nộp đè sẽ làm sai sổ.
+
         for closed in ["APPROVED", "REJECTED", "RECONCILED", "SETTLED"] {
             assert!(
                 !COD_SUBMITTABLE_STATUSES.contains(&closed),
@@ -2494,31 +2728,26 @@ mod tests {
         }
     }
 
-    /// Hồi quy `mobile_wallet`: `codOutstanding` là tiền phải thu của phiếu
-    /// **chưa chốt**, không phải `collected - remitted` trên mọi phiếu.
     #[test]
     fn wallet_outstanding_only_counts_open_remittances() {
         assert!(REMITTED_STATUSES.contains(&"APPROVED"));
-        assert!(REMITTED_STATUSES.contains(&"COMPLETED"));
+        assert!(REMITTED_STATUSES.contains(&"RECONCILED"));
         assert!(REMITTED_STATUSES.contains(&"SETTLED"));
-        // Phiếu bị từ chối / chưa duyệt không được coi là đã nộp.
-        for open in ["PENDING", "SUBMITTED", "DISPUTED", "REJECTED", "RECONCILED"] {
+
+        for open in ["PENDING", "SUBMITTED", "DISPUTED", "REJECTED"] {
             assert!(
                 !REMITTED_STATUSES.contains(&open),
                 "{open} chưa phải tiền đã về quỹ"
             );
         }
 
-        // 1 phiếu đã duyệt 4.000.000 + 1 phiếu bị từ chối phải thu 2.000.000
-        // ⇒ còn nợ 2.000.000, không phải 0.
         let outstanding = clamp_outstanding(2_000_000.0);
         assert_eq!(outstanding, 2_000_000.0);
-        // Âm chỉ do dấu phẩy động thì cắt về 0, không hiện số âm trên app.
+
         assert_eq!(clamp_outstanding(-0.000_001), 0.0);
         assert_eq!(clamp_outstanding(f64::NAN), 0.0);
     }
 
-    /// Hồi quy `complete_return`: `INSPECTED` là trạng thái ngay trước khi đóng.
     #[test]
     fn complete_return_accepts_inspected_and_picked_up() {
         assert!(RETURN_COMPLETE_STATUSES.contains(&"PICKED_UP"));
@@ -2542,11 +2771,11 @@ mod tests {
             None,
         );
         assert_eq!(value["trackingCode"], "SLG-20261205-000101");
-        // Chỉ lộ chữ đầu, phần còn lại là dấu * (đếm theo ký tự, không byte).
+
         assert_eq!(value["recipientName"], "N*************");
-        // Địa chỉ chỉ giữ phần cuối (thành phố), không lộ số nhà.
+
         assert_eq!(value["destination"], "TP.HCM");
-        // Không được có COD hay số điện thoại trong payload công khai.
+
         assert!(value.get("codAmount").is_none());
         assert!(value.get("recipientPhone").is_none());
     }

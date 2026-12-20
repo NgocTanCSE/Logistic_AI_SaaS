@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Nguyên thuỷ editorial. Port từ `packages/ui-kit` của bản Next cũ, giữ
 //! nguyên chuỗi class Tailwind để 4 portal nhìn giống nhau.
 //!
@@ -20,18 +34,18 @@ pub fn EditorialPageHeader(
     #[prop(optional)] actions: Option<AnyView>,
 ) -> impl IntoView {
     view! {
-        <header class="flex flex-wrap items-end justify-between gap-4 border-b border-line pb-4">
+        <header class="flex flex-wrap items-end justify-between gap-4 pb-1">
             <div class="min-w-0">
                 {move || (!eyebrow.get().is_empty()).then(|| view! {
-                    <p class="text-[10px] font-semibold uppercase tracking-[0.16em] text-ink-faint">
+                    <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent">
                         {eyebrow.get()}
                     </p>
                 })}
-                <h1 class="mt-1 font-editorial text-[28px] font-semibold leading-none tracking-[-0.015em] text-ink">
+                <h1 class="mt-2 text-[28px] font-semibold leading-[34px] tracking-[-0.03em] text-ink">
                     {title}
                 </h1>
                 {move || (!description.get().is_empty()).then(|| view! {
-                    <p class="mt-2 max-w-[62ch] text-[12px] leading-5 text-ink-soft">
+                    <p class="mt-2 max-w-[70ch] text-[14px] leading-6 text-ink-soft">
                         {description.get()}
                     </p>
                 })}
@@ -79,16 +93,16 @@ pub fn MetricBand(metrics: Vec<EditorialMetric>) -> impl IntoView {
         .into_iter()
         .map(|metric| {
             view! {
-                <div class="border-b border-r border-line bg-surface px-4 py-3">
-                    <p class="text-[10px] font-semibold uppercase leading-4 tracking-[0.14em] text-ink-faint">
+                <div class="border-b border-r border-line bg-surface px-5 py-4">
+                    <p class="text-[11px] font-semibold uppercase leading-4 tracking-[0.14em] text-ink-faint">
                         {metric.label}
                     </p>
                     <p class=format!(
-                        "mt-1.5 text-[26px] font-semibold leading-none tracking-tight tabular-nums {}",
+                        "mt-2 text-[30px] font-semibold leading-none tracking-[-0.03em] tabular-nums {}",
                         metric.tone.text_class(),
                     )>{metric.value}</p>
                     {metric.meta.map(|text| view! {
-                        <p class="mt-1 truncate text-[11px] leading-4 text-ink-soft">{text}</p>
+                        <p class="mt-1.5 truncate text-[12px] leading-4 text-ink-soft">{text}</p>
                     })}
                 </div>
             }
@@ -139,7 +153,7 @@ pub fn StatusLabel(
     children: Children,
 ) -> impl IntoView {
     view! {
-        <span class="inline-flex items-center gap-1.5 text-[12px] leading-5">
+        <span class="inline-flex items-center gap-1.5 text-[13px] leading-5">
             <span class=format!("h-1.5 w-1.5 shrink-0 rounded-full {}", tone.dot_class())></span>
             <span class=tone.text_class()>{children()}</span>
         </span>
@@ -150,7 +164,7 @@ pub fn StatusLabel(
 #[component]
 pub fn EmptyNote(children: Children) -> impl IntoView {
     view! {
-        <p class="text-[12px] leading-5 text-ink-soft">{children()}</p>
+        <p class="text-[13px] leading-5 text-ink-soft">{children()}</p>
     }
 }
 

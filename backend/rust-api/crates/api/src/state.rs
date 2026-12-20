@@ -1,4 +1,17 @@
-// `rate_limiter` dùng ở T2.1 (login 5/phút, refresh 10/phút).
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 use std::sync::Arc;
 
 use sqlx::PgPool;
@@ -11,29 +24,28 @@ use crate::{config::Config, ratelimit::RateLimiter, routes::events::TenantEvent}
 pub struct AppState {
     pub db: PgPool,
     pub config: Arc<Config>,
-    /// Kênh realtime (SSE) cho thông báo/biến động đơn. Thay socket.io của Nest.
-    /// Nằm trong RAM: nhiều replica cần bus dùng chung, hiện chưa có.
+    /// Kênh realtime (SSE) cục bộ của tiến trình. Các replica được nối với nhau
+    /// qua PostgreSQL `LISTEN/NOTIFY` (`routes::events::spawn_listener`).
     pub events: broadcast::Sender<TenantEvent>,
-    /// Rate limit dạng cửa sổ cố định, theo IP — tương đương
-    /// `@nestjs/throttler` khi chạy single-instance (storage mặc định của
-    /// Nest cũng là in-memory). Giới hạn cụ thể (login 5/phút, refresh
-    /// 10/phút...) truyền vào `RateLimiter::check`.
+    /// Rate limit cửa sổ cố định lưu trong PostgreSQL (dùng chung nhiều
+    /// replica). Giới hạn cụ thể (login 5/phút, refresh 10/phút...) truyền vào
+    /// `RateLimiter::check`.
     pub rate_limiter: Arc<RateLimiter>,
-    /// Sổ idempotency của webhook-service. Bản Go dùng Redis khi có
-    /// `REDIS_URL`; workspace Rust chưa có client Redis nên giữ trong RAM và
-    /// ghi rõ giới hạn (một instance) trong log lúc khởi động.
+    /// Wrapper idempotency webhook — state thật nằm ở bảng
+    /// `public.webhook_idempotency`, không giữ HashMap trong RAM.
     pub idempotency: Arc<crate::routes::webhook::Idempotency>,
 }
 
 impl AppState {
-    /// Đánh dấu đã xử lý xong một khoá idempotency.
-    pub fn mark(&self, key: &str) {
-        self.idempotency.mark(key);
+    /// Đánh dấu đã xử lý xong một khoá idempotency trong PostgreSQL.
+    pub async fn mark(&self, scope: &str, key: &str) -> Result<(), sqlx::Error> {
+        self.idempotency.mark(&self.db, scope, key).await
     }
 
-    /// Giữ chỗ nguyên tử cho một khoá idempotency (tránh check-then-act).
-    pub fn reserve(&self, key: &str) -> bool {
-        self.idempotency.reserve(key)
+    /// Giữ chỗ nguyên tử cho một khoá idempotency (tránh check-then-act) trong
+    /// PostgreSQL. Lỗi DB được trả về để caller quyết định fail-closed.
+    pub async fn reserve(&self, scope: &str, key: &str) -> Result<bool, sqlx::Error> {
+        self.idempotency.reserve(&self.db, scope, key).await
     }
 }
 

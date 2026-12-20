@@ -1,22 +1,33 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Outbox dispatcher — thay `OutboxDispatcherService` của Nest.
 //!
-//! Nest ghi sự kiện nghiệp vụ vào `public.outbox_events` **trong cùng
-//! transaction** với thay đổi dữ liệu, rồi một worker đọc bảng này và phát đi
-//! theo `channel`:
+//! Sự kiện nghiệp vụ được ghi vào `public.outbox_events` **trong cùng
+//! transaction** với thay đổi dữ liệu, rồi dispatcher trong tiến trình đọc bảng
+//! này và phát đi theo `channel`:
 //!
+//! - `EVENT`   — xử lý ngay trong tiến trình: gửi email/SMS/push, ghi bảng
+//!   `notifications`, phát SSE nghiệp vụ (kind `order`/`return`/`delivery`/`sos`)
+//!   cho đúng tenant, và fan-out tới webhook khách đã đăng ký.
 //! - `WEBHOOK` — gọi HTTP ra khách hàng (đã có `routes::webhook`).
-//! - `KAFKA`   — đẩy lên Kafka cho consumer `EventController` (email/push/SMS).
-//!
-//! Trong mô hình một binary, consumer Kafka duy nhất chính là notification
-//! service cùng tiến trình, nên `KAFKA` được xử lý **ngay tại chỗ** thay vì
-//! vòng qua broker. Đây không phải "âm thầm bỏ qua": cùng topic → cùng hiệu
-//! ứng (gửi email/push/SMS, ghi bảng `notifications`), và nếu ai đó cấu hình
-//! `KAFKA_BROKERS` để có consumer ngoài thì dispatcher **không** giả vờ đã phát.
-//! Cờ `KAFKA_BROKERS` khi đó chỉ ghi cảnh báo rõ ràng lúc khởi động.
 //!
 //! Retry giống Nest: tối đa 5 lần, backoff 10·2^(n-1) giây (chặn 300s), sau đó
 //! `FAILED` kèm `last_error`. Mỗi vòng lặp chốt dòng bằng `FOR UPDATE SKIP
-//! LOCKED` để hai instance không xử lý cùng một event.
+//! LOCKED` để hai instance không xử lý cùng một event. Event kẹt `PROCESSING`
+//! quá 5 phút (worker chết giữa chừng) được đưa lại `PENDING` hoặc `FAILED`
+//! (nếu đã hết lượt thử) trước mỗi lượt claim.
 
 use std::time::Duration;
 
@@ -33,6 +44,33 @@ const BATCH_SIZE: i64 = 20;
 const IDLE_INTERVAL: Duration = Duration::from_secs(2);
 /// Giới hạn lưu `last_error` — khớp `slice(0, 1000)` của Nest.
 const MAX_ERROR_CHARS: usize = 1000;
+/// Event `PROCESSING` quá số phút này được coi là worker chết và đưa lại hàng đợi.
+const STALE_PROCESSING_MINUTES: i32 = 5;
+
+/// Event `PROCESSING` quá hạn đã hết lượt thử ⇒ chốt `FAILED` kèm lý do.
+const STALE_FAILED_SQL: &str = r#"UPDATE public."outbox_events"
+      SET status = 'FAILED',
+          last_error = COALESCE(
+              NULLIF(last_error, ''),
+              'stale PROCESSING quá 5 phút — hết lượt thử'
+          ),
+          updated_at = now()
+    WHERE status = 'PROCESSING'
+      AND updated_at < now() - make_interval(mins => $2)
+      AND attempts >= $1"#;
+
+/// Event `PROCESSING` quá hạn còn lượt thử ⇒ trả về `PENDING` để claim lại.
+const STALE_REQUEUE_SQL: &str = r#"UPDATE public."outbox_events"
+      SET status = 'PENDING',
+          available_at = now(),
+          last_error = COALESCE(
+              NULLIF(last_error, ''),
+              'stale PROCESSING quá 5 phút — đưa lại hàng đợi'
+          ),
+          updated_at = now()
+    WHERE status = 'PROCESSING'
+      AND updated_at < now() - make_interval(mins => $2)
+      AND attempts < $1"#;
 
 /// Chạy dispatcher nền. Không chặn khởi động nếu DB chưa sẵn sàng: mỗi vòng
 /// lặp tự thử lại và chỉ log lỗi.
@@ -52,8 +90,40 @@ pub fn spawn(state: AppState) {
     });
 }
 
+/// Đưa event `PROCESSING` quá hạn (worker chết sau khi claim nhưng trước khi
+/// kịp chốt `SENT`/`FAILED`) trở lại hàng đợi để không kẹt vĩnh viễn.
+async fn requeue_stale_processing(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let failed = sqlx::query(STALE_FAILED_SQL)
+        .bind(MAX_ATTEMPTS)
+        .bind(STALE_PROCESSING_MINUTES)
+        .execute(pool)
+        .await?;
+    if failed.rows_affected() > 0 {
+        tracing::error!(
+            count = failed.rows_affected(),
+            "outbox: chuyển event PROCESSING quá hạn sang FAILED (hết lượt thử)"
+        );
+    }
+
+    let requeued = sqlx::query(STALE_REQUEUE_SQL)
+        .bind(MAX_ATTEMPTS)
+        .bind(STALE_PROCESSING_MINUTES)
+        .execute(pool)
+        .await?;
+    if requeued.rows_affected() > 0 {
+        tracing::warn!(
+            count = requeued.rows_affected(),
+            "outbox: đưa event PROCESSING quá hạn lại PENDING"
+        );
+    }
+    Ok(())
+}
+
 /// Xử lý một lô event đang chờ. Trả số event đã chốt (gửi xong hoặc thất bại).
 async fn dispatch_batch(state: &AppState) -> Result<usize, sqlx::Error> {
+    // Trước khi claim, giải phóng event kẹt PROCESSING do worker chết/mark_sent lỗi.
+    requeue_stale_processing(&state.db).await?;
+
     // Chiếm bằng một câu `UPDATE ... RETURNING` nguyên tử, như Nest: nhiều
     // instance chạy song song không nhận trùng event. `attempts` tăng ngay khi
     // claim để lần thử đang dở cũng được tính nếu tiến trình chết giữa chừng.
@@ -84,7 +154,28 @@ async fn dispatch_batch(state: &AppState) -> Result<usize, sqlx::Error> {
 
         let result = match channel.as_str() {
             "WEBHOOK" => deliver_webhook(state, &payload).await,
-            "KAFKA" => handle_event(state, tenant_id.as_deref(), &topic, &payload).await,
+            "EVENT" => match handle_event(state, tenant_id.as_deref(), &topic, &payload).await {
+                Ok(()) => {
+                    match enqueue_client_webhooks(state, tenant_id.as_deref(), &topic, &payload)
+                        .await
+                    {
+                        Ok(()) => {
+                            // Phát SSE nghiệp vụ sau khi xử lý nội bộ + xếp hàng
+                            // webhook thành công. `publish` không trả lỗi (pg_notify
+                            // chỉ log) nên không đổi retry/idempotency của outbox.
+                            // `tenant_id = NULL` (Stripe/system) không phát SSE tenant.
+                            if let Some(event) =
+                                business_sse_event(tenant_id.as_deref(), &topic, &payload)
+                            {
+                                crate::routes::events::publish(state, event).await;
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            },
             other => Err(format!("kênh outbox không hỗ trợ: {other}")),
         };
 
@@ -104,7 +195,7 @@ async fn dispatch_batch(state: &AppState) -> Result<usize, sqlx::Error> {
 }
 
 async fn mark_sent(pool: &PgPool, id: &str) {
-    let _ = sqlx::query(
+    if let Err(error) = sqlx::query(
         r#"UPDATE public."outbox_events"
            SET status = 'SENT', processed_at = now(),
                last_error = NULL, updated_at = now()
@@ -112,7 +203,17 @@ async fn mark_sent(pool: &PgPool, id: &str) {
     )
     .bind(id)
     .execute(pool)
-    .await;
+    .await
+    {
+        // Không chặn lô nhưng phải log rõ: dòng còn PROCESSING sẽ được
+        // `requeue_stale_processing` đưa lại hàng đợi sau 5 phút (có thể gửi
+        // lại thông báo — đánh đổi để event không kẹt vĩnh viễn).
+        tracing::error!(
+            outbox = %id,
+            error = %error,
+            "outbox: không đánh dấu được SENT; event sẽ được requeue khi quá hạn"
+        );
+    }
 }
 
 async fn mark_failed(pool: &PgPool, id: &str, attempts: i32, message: &str) {
@@ -179,8 +280,8 @@ async fn deliver_webhook(state: &AppState, payload: &Value) -> Result<(), String
         .map_err(|error| error.to_string())
 }
 
-/// `KAFKA` channel: xử lý ngay tại tiến trình, đúng các topic mà
-/// `EventController` của Nest đang nhận.
+/// `EVENT` channel: xử lý ngay tại tiến trình — gửi email/SMS/push và ghi
+/// bảng `notifications` cho các topic nghiệp vụ.
 async fn handle_event(
     state: &AppState,
     tenant_id: Option<&str>,
@@ -222,22 +323,17 @@ async fn handle_event(
                 tracing::warn!("outbox: stripe payment_intent.succeeded không có invoiceId");
                 return Ok(());
             };
-            // `invoices` nằm trong schema tenant nên phải ghim search_path +
-            // app.tenant_id; event Stripe ghi `tenant_id = NULL`, nên tra ngược
-            // qua chính hoá đơn trên toàn schema (bypass, như tra tenant).
-            let schema = match find_schema_of_invoice(state, &invoice_id).await {
-                Ok(schema) => schema,
-                Err(message) => return Err(message),
-            };
+            // Event Stripe ghi `tenant_id = NULL`; `invoices` nằm ở `public`
+            // + FORCE RLS nên cập nhật bằng transaction bypass ngắn.
             let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
             sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
                 .execute(&mut *tx)
                 .await
                 .map_err(|error| error.to_string())?;
-            let result = sqlx::query(&format!(
-                "UPDATE \"{schema}\".invoices SET status = 'PAID', paid_at = now(), \
-                 updated_at = now() WHERE id = $1 AND status <> 'PAID'"
-            ))
+            let result = sqlx::query(
+                "UPDATE public.invoices SET status = 'PAID', paid_at = now(), \
+                 updated_at = now() WHERE id = $1 AND status <> 'PAID'",
+            )
             .bind(&invoice_id)
             .execute(&mut *tx)
             .await
@@ -378,64 +474,33 @@ async fn handle_event(
     }
 }
 
-/// Tìm schema tenant chứa một hoá đơn, để event Stripe (tenant_id NULL) cập
-/// nhật đúng chỗ. Duyệt schema như `gps::find_tenant_for` và bật bypass RLS vì
-/// chưa biết tenant trước khi đọc.
-async fn find_schema_of_invoice(state: &AppState, invoice_id: &str) -> Result<String, String> {
-    let schemas: Vec<(String,)> =
-        sqlx::query_as(r#"SELECT "db_schema_name" FROM "Tenant" WHERE "deleted_at" IS NULL"#)
-            .fetch_all(&state.db)
-            .await
-            .map_err(|error| error.to_string())?;
-
-    let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
-    sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let mut found = None;
-    for (raw,) in schemas {
-        let Ok(schema) = infra::safe_schema_name(&raw) else {
-            continue;
-        };
-        let query = format!("SELECT 1 FROM \"{schema}\".invoices WHERE id = $1 LIMIT 1");
-        match sqlx::query_scalar::<_, i32>(&query)
-            .bind(invoice_id)
-            .fetch_optional(&mut *tx)
-            .await
-        {
-            Ok(Some(_)) => {
-                found = Some(schema);
-                break;
-            }
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(%schema, error = %error, "outbox: bỏ qua schema khi tra hoá đơn");
-            }
-        }
-    }
-    let _ = tx.rollback().await;
-    found.ok_or_else(|| format!("không tìm thấy hoá đơn {invoice_id}"))
-}
-
-/// Tra email người dùng đầu tiên của client, trong đúng schema tenant.
+/// Tra email người dùng đầu tiên của client, trong `public` + RLS.
 async fn client_email(
     state: &AppState,
     tenant_id: Option<&str>,
     client_id: &str,
 ) -> Option<String> {
-    let schema = tenant_schema(state, tenant_id?).await?;
-    let query = format!(
-        "SELECT cu.email FROM \"{schema}\".client_users cu \
-         WHERE cu.client_id = $1 ORDER BY cu.created_at LIMIT 1"
-    );
-    sqlx::query_scalar(&query)
-        .bind(client_id)
-        .fetch_optional(&state.db)
+    let tenant_id = tenant_id?.trim();
+    if tenant_id.is_empty() {
+        return None;
+    }
+    let mut tx = state.db.begin().await.ok()?;
+    sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
+        .execute(&mut *tx)
         .await
-        .ok()
-        .flatten()
+        .ok()?;
+    let email: Option<String> = sqlx::query_scalar(
+        "SELECT cu.email FROM public.client_users cu \
+         WHERE cu.client_id = $1 AND cu.tenant_id = $2 ORDER BY cu.created_at LIMIT 1",
+    )
+    .bind(client_id)
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .ok()
+    .flatten();
+    let _ = tx.rollback().await;
+    email
 }
 
 /// Ghi bảng `notifications` của tenant — cùng hiệu ứng `logNotification`.
@@ -452,20 +517,15 @@ async fn log_notification(
     let Some(tenant_id) = tenant_id else {
         return;
     };
-    let Some(schema) = tenant_schema(state, tenant_id).await else {
-        return;
-    };
     let Some(user_id) = user_id else {
         // Nest chỉ ghi notification khi có userId (email tới người nhận ngoài
         // hệ thống thì không có tài khoản để gắn).
         return;
     };
 
-    let query = format!(
-        "INSERT INTO \"{schema}\".notifications \
+    let query = "INSERT INTO public.notifications \
            (id, tenant_id, user_id, type, title, body, is_read, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, false, now())"
-    );
+         VALUES ($1, $2, $3, $4, $5, $6, false, now())";
     let id = uuid::Uuid::new_v4().to_string();
     // Ghi trong transaction có ghim `app.tenant_id`: pool trần không có GUC
     // này thì policy `tenant_isolation` chặn INSERT và thông báo mất âm thầm
@@ -476,7 +536,7 @@ async fn log_notification(
             .bind(tenant_id)
             .execute(&mut *tx)
             .await?;
-        let result = sqlx::query(&query)
+        let result = sqlx::query(query)
             .bind(&id)
             .bind(tenant_id)
             .bind(user_id)
@@ -507,25 +567,190 @@ async fn log_notification(
                         "isRead": false,
                     }
                 }),
-            );
+            )
+            .await;
         }
         Err(error) => tracing::debug!(error = %error, "outbox: không ghi được notification"),
     }
 }
 
-/// Schema của tenant theo id. Kết quả được kiểm bằng `safe_schema_name` trước
-/// khi nội suy vào SQL.
-async fn tenant_schema(state: &AppState, tenant_id: &str) -> Option<String> {
-    let raw: Option<String> = sqlx::query_scalar(
-        r#"SELECT "db_schema_name" FROM "Tenant" WHERE id = $1 AND "deleted_at" IS NULL LIMIT 1"#,
+/// Các trường định danh/trạng thái an toàn được phép phát qua SSE tenant-wide.
+/// Tuyệt đối không đưa PII/ghi chú/items/địa chỉ/SĐT/email vào SSE.
+const BUSINESS_SSE_FIELDS: &[&str] = &[
+    "id",
+    "orderId",
+    "deliveryId",
+    "sosId",
+    "returnId",
+    "returnCode",
+    "trackingCode",
+    "status",
+    "driverId",
+    "clientId",
+    "tripId",
+];
+/// Cắt mỗi trường chuỗi an toàn để payload luôn nhỏ (tránh vượt giới hạn pg_notify).
+const BUSINESS_SSE_FIELD_MAX_BYTES: usize = 128;
+
+/// Map topic `EVENT` của outbox sang tên event SSE nghiệp vụ.
+///
+/// Chỉ topic nghiệp vụ có chủ thể tenant mới phát realtime; `stripe.*` và topic
+/// lạ trả `None` để không đẩy rác sang trình duyệt. Thông báo (kind
+/// `notification`) đi qua `notify_user`/`log_notification` với `user_id` riêng,
+/// không map từ payload outbox tenant-wide.
+fn business_sse_kind(topic: &str) -> Option<&'static str> {
+    match topic {
+        "order.created" | "order.updated" | "order.cancelled" | "order.status_changed" => {
+            Some("order")
+        }
+        "return.requested" | "return.approved" | "return.rejected" | "return.pickup_scheduled" => {
+            Some("return")
+        }
+        "delivery.completed" => Some("delivery"),
+        "sos.alert" => Some("sos"),
+        _ => None,
+    }
+}
+
+fn sse_scalar(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(value) => value.trim().to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Bool(value) => value.to_string(),
+        _ => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        crate::routes::events::truncate_utf8_bytes(&text, BUSINESS_SSE_FIELD_MAX_BYTES).to_string(),
+    )
+}
+
+/// Dựng payload SSE nghiệp vụ đã sanitize: chỉ giữ các trường định danh/trạng
+/// thái an toàn trong allowlist (`id`/`orderId`/`trackingCode`/`status`/
+/// `driverId`…), bỏ mọi trường PII/ghi chú/items; bổ sung `topic` và fallback
+/// `id` nếu payload gốc chưa có.
+fn business_sse_payload(topic: &str, payload: &Value) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(object) = payload.as_object() {
+        for key in BUSINESS_SSE_FIELDS {
+            if let Some(value) = object.get(*key).and_then(sse_scalar) {
+                map.insert((*key).to_string(), Value::String(value));
+            }
+        }
+    }
+    if !map.contains_key("id") {
+        let fallback = ["orderId", "deliveryId", "sosId", "returnId"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str).map(str::to_string));
+        if let Some(id) = fallback {
+            map.insert("id".to_string(), Value::String(id));
+        }
+    }
+    map.insert("topic".to_string(), Value::String(topic.to_string()));
+    Value::Object(map)
+}
+
+/// Dựng `TenantEvent` cho SSE từ một dòng outbox `EVENT`.
+///
+/// Không có tenant (Stripe/system) hoặc topic không map ⇒ `None`.
+fn business_sse_event(
+    tenant_id: Option<&str>,
+    topic: &str,
+    payload: &Value,
+) -> Option<crate::routes::events::TenantEvent> {
+    let kind = business_sse_kind(topic)?;
+    let tenant_id = tenant_id?.trim();
+    if tenant_id.is_empty() {
+        return None;
+    }
+
+    Some(crate::routes::events::TenantEvent {
+        tenant_id: tenant_id.to_string(),
+        // Chỉ phát tenant-wide cho kind nghiệp vụ đã sanitize ở trên.
+        user_id: None,
+        kind: kind.to_string(),
+        payload: business_sse_payload(topic, payload),
+    })
+}
+
+/// Sự kiện webhook có khớp danh sách đăng ký của khách không.
+///
+/// `events` lưu JSON mảng chuỗi (`["order.created", ...]`); hỗ trợ thêm khoá
+/// đại diện `*` để khách nhận mọi sự kiện. Chuỗi hỏng được coi như không khớp
+/// thay vì làm hỏng cả lô.
+fn webhook_subscribed(events_json: &str, topic: &str) -> bool {
+    let parsed: Vec<String> = serde_json::from_str(events_json).unwrap_or_default();
+    parsed
+        .iter()
+        .any(|event| event.trim() == topic || event.trim() == "*")
+}
+
+/// Fan-out event `EVENT` tới các webhook khách đang bật của tenant.
+///
+/// Mỗi webhook khớp sự kiện sinh một dòng outbox `WEBHOOK`; dispatcher gửi
+/// thật ở vòng kế tiếp (có retry/backoff, chặn SSRF, ký HMAC bằng
+/// `secret_token`). Lỗi ghi outbox trả về để event chính được thử lại thay vì
+/// mất webhook âm thầm.
+async fn enqueue_client_webhooks(
+    state: &AppState,
+    tenant_id: Option<&str>,
+    topic: &str,
+    event_payload: &Value,
+) -> Result<(), String> {
+    let Some(tenant_id) = tenant_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+
+    let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, url, events, secret_token FROM public.client_webhooks \
+         WHERE tenant_id = $1 AND is_active AND deleted_at IS NULL",
     )
     .bind(tenant_id)
-    .fetch_optional(&state.db)
+    .fetch_all(&mut *tx)
     .await
-    .ok()
-    .flatten();
+    .map_err(|error| error.to_string())?;
 
-    raw.and_then(|value| infra::safe_schema_name(&value).ok())
+    let mut queued = 0_usize;
+    for (webhook_id, url, events, secret_token) in rows {
+        if !webhook_subscribed(&events, topic) {
+            continue;
+        }
+        let payload = json!({
+            "id": webhook_id,
+            "url": url,
+            "event": topic,
+            "secretToken": secret_token.unwrap_or_default(),
+            "body": event_payload,
+        });
+        sqlx::query(
+            r#"INSERT INTO public."outbox_events"
+                 ("id", "tenant_id", "channel", "topic", "payload", "status", "attempts", "created_at", "updated_at")
+               VALUES ($1, $2, 'WEBHOOK', $3, $4, 'PENDING', 0, now(), now())"#,
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(tenant_id)
+        .bind(topic)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        queued += 1;
+    }
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    if queued > 0 {
+        tracing::debug!(topic, queued, "outbox: đã xếp hàng webhook khách");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -545,6 +770,20 @@ mod tests {
     fn max_attempts_matches_nest() {
         assert_eq!(MAX_ATTEMPTS, 5);
         assert_eq!(BATCH_SIZE, 20);
+    }
+
+    #[test]
+    fn webhook_subscription_matches_topic_and_wildcard() {
+        assert!(webhook_subscribed(
+            r#"["order.created","return.approved"]"#,
+            "order.created"
+        ));
+        assert!(!webhook_subscribed(
+            r#"["order.created"]"#,
+            "order.cancelled"
+        ));
+        assert!(webhook_subscribed(r#"["*"]"#, "anything"));
+        assert!(!webhook_subscribed("not-json", "order.created"));
     }
 
     #[tokio::test]
@@ -593,5 +832,263 @@ mod tests {
         let long = "x".repeat(2000);
         let trimmed: String = long.chars().take(MAX_ERROR_CHARS).collect();
         assert_eq!(trimmed.len(), 1000);
+    }
+
+    #[test]
+    fn business_topics_map_to_sse_kinds() {
+        assert_eq!(business_sse_kind("order.created"), Some("order"));
+        assert_eq!(business_sse_kind("order.updated"), Some("order"));
+        assert_eq!(business_sse_kind("order.cancelled"), Some("order"));
+        assert_eq!(business_sse_kind("order.status_changed"), Some("order"));
+        assert_eq!(business_sse_kind("return.requested"), Some("return"));
+        assert_eq!(business_sse_kind("return.approved"), Some("return"));
+        assert_eq!(business_sse_kind("return.rejected"), Some("return"));
+        assert_eq!(business_sse_kind("return.pickup_scheduled"), Some("return"));
+        assert_eq!(business_sse_kind("delivery.completed"), Some("delivery"));
+        assert_eq!(business_sse_kind("sos.alert"), Some("sos"));
+        assert_eq!(business_sse_kind("stripe.payment_intent.succeeded"), None);
+        assert_eq!(business_sse_kind("order.bulk_uploaded"), None);
+        assert_eq!(
+            business_sse_kind("notification.created"),
+            None,
+            "notification phát qua notify_user với user_id, không tenant-wide từ outbox"
+        );
+    }
+
+    #[test]
+    fn stale_processing_sql_requeues_or_fails_by_attempts() {
+        assert_eq!(STALE_PROCESSING_MINUTES, 5);
+        assert!(STALE_REQUEUE_SQL.contains("SET status = 'PENDING'"));
+        assert!(STALE_REQUEUE_SQL.contains("status = 'PROCESSING'"));
+        assert!(STALE_REQUEUE_SQL.contains("make_interval(mins => $2)"));
+        assert!(STALE_REQUEUE_SQL.contains("attempts < $1"));
+        assert!(STALE_REQUEUE_SQL.contains("last_error"));
+        assert!(STALE_FAILED_SQL.contains("SET status = 'FAILED'"));
+        assert!(STALE_FAILED_SQL.contains("status = 'PROCESSING'"));
+        assert!(STALE_FAILED_SQL.contains("attempts >= $1"));
+        assert!(STALE_FAILED_SQL.contains("last_error"));
+    }
+
+    #[tokio::test]
+    async fn stale_processing_rows_requeue_or_fail_in_db() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("bỏ qua test DB: thiếu TEST_DATABASE_URL");
+            return;
+        };
+        let pool = PgPool::connect(&url).await.expect("kết nối test DB");
+        let prefix = format!("stale-{}", uuid::Uuid::new_v4());
+        let ids = [
+            format!("{prefix}-requeue"),
+            format!("{prefix}-failed"),
+            format!("{prefix}-fresh"),
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            let (status, attempts, updated_sql) = match index {
+                0 => ("PROCESSING", 2_i32, "now() - interval '10 minutes'"),
+                1 => ("PROCESSING", MAX_ATTEMPTS, "now() - interval '10 minutes'"),
+                _ => ("PROCESSING", 1_i32, "now()"),
+            };
+            sqlx::query(&format!(
+                r#"INSERT INTO public."outbox_events"
+                     (id, tenant_id, channel, topic, payload, status, attempts, updated_at)
+                   VALUES ($1, 'tenant-test', 'EVENT', 'order.created', '{{}}'::jsonb, $2, $3, {updated_sql})"#
+            ))
+            .bind(id)
+            .bind(status)
+            .bind(attempts)
+            .execute(&pool)
+            .await
+            .expect("insert outbox stale fixture");
+        }
+
+        requeue_stale_processing(&pool)
+            .await
+            .expect("requeue stale processing");
+
+        for (id, expected) in [
+            (&ids[0], "PENDING"),
+            (&ids[1], "FAILED"),
+            (&ids[2], "PROCESSING"),
+        ] {
+            let status: String =
+                sqlx::query_scalar(r#"SELECT status FROM public."outbox_events" WHERE id = $1"#)
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("select status");
+            assert_eq!(status, expected, "id={id}");
+        }
+        let failed_error: Option<String> =
+            sqlx::query_scalar(r#"SELECT last_error FROM public."outbox_events" WHERE id = $1"#)
+                .bind(&ids[1])
+                .fetch_one(&pool)
+                .await
+                .expect("select last_error");
+        assert!(failed_error
+            .unwrap_or_default()
+            .contains("stale PROCESSING"));
+
+        for id in &ids {
+            let _ = sqlx::query(r#"DELETE FROM public."outbox_events" WHERE id = $1"#)
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        pool.close().await;
+    }
+
+    #[test]
+    fn business_sse_payload_strips_pii_and_sensitive_fields() {
+        let payload = json!({
+            "id": "o1",
+            "orderId": "o1",
+            "trackingCode": "SLG-20261220-000001",
+            "status": "PACKED",
+            "recipientName": "Nguyễn Văn Riêng Tư",
+            "recipientPhone": "0909123456",
+            "recipientAddress": "123 Đường Bí Mật",
+            "customerName": "Khách Riêng Tư",
+            "email": "private@example.com",
+            "phone": "0909123456",
+            "address": "123 Đường Bí Mật",
+            "note": "ghi chú nội bộ",
+            "notes": "ghi chú khác",
+            "message": "tin nhắn SOS riêng",
+            "items": [{ "productId": "p1", "name": "Hàng mua" }],
+            "driverId": "drv1",
+            "clientId": "c1"
+        });
+        for topic in [
+            "order.updated",
+            "return.pickup_scheduled",
+            "delivery.completed",
+            "sos.alert",
+        ] {
+            let event = business_sse_event(Some("t1"), topic, &payload)
+                .expect("có SSE nghiệp vụ đã sanitize");
+            assert_eq!(event.user_id, None);
+            let text = event.payload.to_string();
+            for key in [
+                "recipientName",
+                "recipientPhone",
+                "recipientAddress",
+                "customerName",
+                "email",
+                "phone",
+                "address",
+                "note",
+                "notes",
+                "message",
+                "items",
+                "data",
+            ] {
+                assert!(
+                    event.payload.get(key).is_none(),
+                    "topic {topic} không được lộ key {key}: {text}"
+                );
+            }
+            for value in [
+                "Nguyễn Văn Riêng Tư",
+                "0909123456",
+                "123 Đường Bí Mật",
+                "Khách Riêng Tư",
+                "private@example.com",
+                "ghi chú nội bộ",
+                "tin nhắn SOS riêng",
+                "Hàng mua",
+            ] {
+                assert!(
+                    !text.contains(value),
+                    "topic {topic} lộ PII {value}: {text}"
+                );
+            }
+            assert_eq!(event.payload["id"], "o1");
+            assert_eq!(event.payload["topic"], topic);
+            assert_eq!(event.payload["status"], "PACKED");
+        }
+    }
+
+    #[test]
+    fn business_sse_payload_truncates_long_safe_fields() {
+        let huge = "x".repeat(5000);
+        let event = business_sse_event(
+            Some("t1"),
+            "order.created",
+            &json!({ "id": "o1", "status": "NEW", "trackingCode": huge }),
+        )
+        .expect("event");
+        let tracking = event.payload["trackingCode"]
+            .as_str()
+            .expect("trackingCode string");
+        assert!(tracking.len() <= BUSINESS_SSE_FIELD_MAX_BYTES);
+        assert!(event.payload.to_string().len() < 1024);
+    }
+
+    #[test]
+    fn business_sse_event_keeps_fields_and_adds_topic_and_fallback_id() {
+        let event = business_sse_event(
+            Some("t1"),
+            "order.updated",
+            &json!({ "id": "o1", "status": "PACKED", "trackingCode": "SLG-1" }),
+        )
+        .expect("có SSE cho order.updated");
+        assert_eq!(event.tenant_id, "t1");
+        assert_eq!(event.user_id, None);
+        assert_eq!(event.kind, "order");
+        assert_eq!(event.payload["id"], "o1");
+        assert_eq!(event.payload["status"], "PACKED");
+        assert_eq!(event.payload["trackingCode"], "SLG-1");
+        assert_eq!(event.payload["topic"], "order.updated");
+
+        let delivery = business_sse_event(
+            Some("t1"),
+            "delivery.completed",
+            &json!({ "orderId": "o9", "deliveryId": "d9", "driverId": "drv1" }),
+        )
+        .expect("có SSE cho delivery.completed");
+        assert_eq!(delivery.kind, "delivery");
+        assert_eq!(delivery.payload["id"], "o9");
+        assert_eq!(delivery.payload["topic"], "delivery.completed");
+
+        let sos = business_sse_event(
+            Some("t1"),
+            "sos.alert",
+            &json!({ "sosId": "s1", "driverId": "drv1" }),
+        )
+        .expect("có SSE cho sos.alert");
+        assert_eq!(sos.kind, "sos");
+        assert_eq!(sos.payload["id"], "s1");
+    }
+
+    #[test]
+    fn system_rows_and_unknown_topics_do_not_publish_tenant_sse() {
+        assert!(
+            business_sse_event(None, "order.created", &json!({ "id": "o1" })).is_none(),
+            "Stripe/system tenant_id=NULL không phát SSE tenant"
+        );
+        assert!(business_sse_event(Some("  "), "order.created", &json!({})).is_none());
+        assert!(business_sse_event(
+            Some("t1"),
+            "stripe.payment_intent.succeeded",
+            &json!({ "id": "pi1" })
+        )
+        .is_none());
+        assert!(business_sse_event(Some("t1"), "order.bulk_uploaded", &json!({})).is_none());
+    }
+
+    #[test]
+    fn log_notification_publish_is_distinct_from_business_sse() {
+        // `delivery.completed` gửi notification (kind `notification`, user cụ
+        // thể) qua `log_notification` và thêm SSE nghiệp vụ kind `delivery`
+        // tenant-wide. Khác kind nên client nhận cả hai; dedupe nếu cần theo
+        // (kind, id/topic).
+        let order_event = business_sse_event(
+            Some("t1"),
+            "delivery.completed",
+            &json!({ "orderId": "o1", "deliveryId": "d1", "driverId": "drv1" }),
+        )
+        .expect("delivery SSE");
+        assert_ne!(order_event.kind, "notification");
+        assert_eq!(order_event.user_id, None);
     }
 }

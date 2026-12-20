@@ -1,7 +1,22 @@
-//! Dự báo nhu cầu và định giá vận chuyển.
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Chế độ: THỂ HIỆN + ĐỌC — dự báo nhu cầu từ đơn thật.
 //!
-//! Hai trang này trước đây chỉ hiển thị ghi chú "chưa có route". Chúng không cần
-//! route riêng: cả hai đều tính từ dữ liệu thật đã có.
+//! Số lớn duy nhất là "Dự báo ngày tới" (headline của `StatRow`); dữ liệu
+//! theo ngày vẽ bằng `BarSeries` và bảng. Tham số dự báo nằm trong `Drawer`
+//! (nút "Tham số" trên `PageBar`), không để form dưới biểu đồ.
 //!
 //! - **Dự báo**: đơn hàng thật trong `/orders`, nhóm theo ngày và tuần ISO.
 //! - **Định giá**: bảng giá cố định của nghiệp vụ (đúng mức trong portal Next)
@@ -15,8 +30,8 @@ use shared::api;
 use shared::auth::Portal;
 use shared::format::{format_currency, format_number};
 use ui::{
-    Button, ButtonVariant, EditorialMetric, EditorialPageHeader, EditorialSection, EmptyNote,
-    Input, MetricBand, MetricTone, Select,
+    BarSeries, Button, ButtonSize, ButtonVariant, Column, DataTable, DefinitionList, Drawer,
+    EmptyState, ErrorState, Input, LoadingRows, PageBar, Panel, Select, Stat, StatRow,
 };
 
 fn rows_of(value: &Value) -> Vec<Value> {
@@ -173,19 +188,50 @@ fn number(raw: &str) -> Option<f64> {
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
+/// Tải toàn bộ đơn (phân trang tối đa 10 trang × 200 = 2.000 đơn) để biểu đồ
+/// ngày có đủ lịch sử thay vì chỉ lấy 200 đơn mới nhất.
+async fn load_orders() -> Result<Vec<Value>, api::ApiError> {
+    const MAX_PAGES: u32 = 10;
+    const PAGE_SIZE: u32 = 200;
+
+    let mut orders = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let value = api::get(
+            Portal::Tenant,
+            &format!("/orders?page={page}&limit={PAGE_SIZE}"),
+        )
+        .await?;
+        let rows = rows_of(&value);
+        let empty = rows.is_empty();
+        orders.extend(rows);
+        let total_pages = value
+            .get("meta")
+            .and_then(|meta| meta.get("totalPages"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        if empty || u64::from(page) >= total_pages || page >= MAX_PAGES {
+            break;
+        }
+        page += 1;
+    }
+    Ok(orders)
+}
+
 #[component]
 pub fn Forecast() -> impl IntoView {
     let (orders, set_orders) = signal(Vec::<Value>::new());
     let (loading, set_loading) = signal(true);
     let (error, set_error) = signal(None::<String>);
+    let (params_open, set_params_open) = signal(false);
 
     let reload = move || {
         set_loading.set(true);
         set_error.set(None);
         spawn_local(async move {
-            match api::get(Portal::Tenant, "/orders?limit=200").await {
-                Ok(value) => {
-                    set_orders.set(rows_of(&value));
+            match load_orders().await {
+                Ok(rows) => {
+                    set_orders.set(rows);
                     set_loading.set(false);
                 }
                 Err(err) => {
@@ -205,75 +251,145 @@ pub fn Forecast() -> impl IntoView {
         let (next, band) = forecast_next(&list);
         let total: usize = list.iter().map(|bucket| bucket.created).sum();
         vec![
-            EditorialMetric::new("Đơn đã tải", format_number(total as f64)),
-            EditorialMetric::new("Ngày có đơn", format_number(list.len() as f64)),
-            EditorialMetric::new("Dự báo ngày tới", format_number(next as f64)),
-            EditorialMetric::new("Biên độ", format!("±{}", format_number(band as f64)))
-                .with_tone(MetricTone::Warning),
+            Stat::new("Đơn đã tải", format_number(total as f64)),
+            Stat::new("Ngày có đơn", format_number(list.len() as f64)),
+            Stat::new("Dự báo ngày tới", format_number(next as f64)).headline(true),
+            Stat::new("Biên độ", format!("±{}", format_number(band as f64))),
         ]
     };
 
+    // Cột vẽ thời gian chạy trái → phải, nên đảo ngược thứ tự mới nhất trước
+    // của `buckets` cho chuỗi theo ngày tăng dần.
+    let chart_points = move || {
+        buckets()
+            .into_iter()
+            .rev()
+            .map(|bucket| (bucket.label.clone(), bucket.created as f64))
+            .collect::<Vec<_>>()
+    };
+
+    let actions = view! {
+        <Button
+            size=ButtonSize::Sm
+            variant=ButtonVariant::Secondary
+            on_click=Callback::new(move |_| set_params_open.set(true))
+        >
+            "Tham số"
+        </Button>
+    }
+    .into_any();
+
     view! {
         <section class="py-2">
-            <EditorialPageHeader
+            <PageBar
                 eyebrow="VẬN HÀNH · ĐƠN HÀNG"
                 title="Dự báo nhu cầu"
                 description="Số đơn theo ngày và dự báo ngày kế tiếp, tính từ đơn thật."
+                actions=actions
             />
 
-            {move || view! { <div class="mt-5"><MetricBand metrics=metrics() /></div> }}
+            {move || {
+                if loading.get() {
+                    return view! {
+                        <div class="mt-1 space-y-6">
+                            <LoadingRows columns=4 rows=2 />
+                            <div class="rounded-sm border border-line bg-surface">
+                                <div class="h-24"></div>
+                            </div>
+                        </div>
+                    }
+                    .into_any();
+                }
+                if let Some(message) = error.get() {
+                    return view! {
+                        <ErrorState message=message on_retry=retry />
+                    }
+                    .into_any();
+                }
+                let list = buckets();
+                if list.is_empty() {
+                    return view! {
+                        <EmptyState
+                            title="Chưa có đơn để dự báo"
+                            description="Dự báo xuất hiện khi có đơn trong hệ thống."
+                        />
+                    }
+                    .into_any();
+                }
 
-            <div class="mt-6">
-                <EditorialSection title="Theo ngày">
-                    {move || {
-                        if loading.get() {
-                            return view! {
-                                <div class="space-y-2">
-                                    {(0..3).map(|_| view! {
-                                        <div class="h-8 animate-pulse rounded-sm bg-surface-alt"></div>
-                                    }).collect_view()}
-                                </div>
-                            }.into_any();
-                        }
-                        if let Some(message) = error.get() {
-                            return view! {
-                                <div class="space-y-3">
-                                    <EmptyNote><span class="text-danger">{message}</span></EmptyNote>
-                                    <Button variant=ButtonVariant::Secondary on_click=retry>"Thử lại"</Button>
-                                </div>
-                            }.into_any();
-                        }
-                        let list = buckets();
-                        if list.is_empty() {
-                            return view! { <EmptyNote>"Chưa có đơn để dự báo."</EmptyNote> }.into_any();
-                        }
-                        view! {
-                            <table class="w-full border-collapse text-[12px]">
-                                <thead class="border-b border-line-strong">
-                                    <tr>
-                                        <th class="px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-[0.14em] text-ink-faint first:pl-0">"Ngày"</th>
-                                        <th class="px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-[0.14em] text-ink-faint">"Tạo"</th>
-                                        <th class="px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-[0.14em] text-ink-faint">"Đã giao"</th>
-                                    </tr>
-                                </thead>
-                                <tbody class="divide-y divide-line">
-                                    {list.into_iter().map(|bucket| view! {
-                                        <tr class="h-9">
-                                            <td class="px-3 tabular-nums text-ink first:pl-0">{bucket.label}</td>
-                                            <td class="px-3 tabular-nums text-ink">{format_number(bucket.created as f64)}</td>
-                                            <td class="px-3 tabular-nums text-ink-soft">{format_number(bucket.delivered as f64)}</td>
-                                        </tr>
-                                    }).collect_view()}
-                                </tbody>
-                            </table>
-                        }.into_any()
-                    }}
-                </EditorialSection>
-            </div>
+                view! {
+                    <div class="space-y-6">
+                        <StatRow stats=metrics() />
+                        <BarSeries points=chart_points() />
+
+                        <Panel title="Theo ngày" label="DỮ LIỆU">
+                            {move || {
+                                let columns = vec![
+                                    Column::identity("Ngày"),
+                                    Column::num("Tạo"),
+                                    Column::num("Đã giao"),
+                                ];
+                                let rows: Vec<Vec<ChildrenFn>> = list
+                                    .iter()
+                                    .map(|bucket| {
+                                        let label = bucket.label.clone();
+                                        let created = bucket.created;
+                                        let delivered = bucket.delivered;
+                                        vec![
+                                            std::sync::Arc::new(move || {
+                                                view! {
+                                                    <span class="block text-[12px] text-ink">
+                                                        {label.clone()}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }) as ChildrenFn,
+                                            std::sync::Arc::new(move || {
+                                                view! {
+                                                    <span class="block text-right tabular-nums text-[12px] text-ink">
+                                                        {format_number(created as f64)}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }) as ChildrenFn,
+                                            std::sync::Arc::new(move || {
+                                                view! {
+                                                    <span class="block text-right tabular-nums text-[12px] text-ink-soft">
+                                                        {format_number(delivered as f64)}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }) as ChildrenFn,
+                                        ]
+                                    })
+                                    .collect();
+                                view! { <DataTable columns=columns rows=rows /> }.into_any()
+                            }}
+                        </Panel>
+                    </div>
+                }
+                .into_any()
+            }}
+
             <p class="mt-4 max-w-[62ch] text-[11px] leading-5 text-ink-faint">
                 "Dự báo là trung bình động 3 ngày có đơn gần nhất, biên độ ±15%. Đây là ước lượng từ dữ liệu đã có, "
                 "không gọi dịch vụ dự báo riêng."
             </p>
+
+            <Drawer
+                open=Signal::derive(move || params_open.get())
+                title="Tham số dự báo"
+                on_close=Callback::new(move |_| set_params_open.set(false))
+            >
+                <DefinitionList
+                    items=vec![
+                        ("Cửa sổ tính".to_string(), "Trung bình 3 ngày có đơn gần nhất".to_string()),
+                        ("Biên độ".to_string(), "±15%".to_string()),
+                        ("Nguồn dữ liệu".to_string(), "Đơn thật từ /orders, nhóm theo ngày tạo".to_string()),
+                        ("Giới hạn".to_string(), "Ứng dụng không gọi dịch vụ dự báo riêng".to_string()),
+                    ]
+                />
+            </Drawer>
         </section>
     }
 }
@@ -329,13 +445,13 @@ pub fn RateEstimation() -> impl IntoView {
 
     view! {
         <section class="py-2">
-            <EditorialPageHeader
+            <PageBar
                 eyebrow="VẬN HÀNH · ĐƠN HÀNG"
                 title="Định giá vận chuyển"
                 description="Tính cước theo loại dịch vụ, quãng đường và khối lượng tính cước."
             />
             <div class="mt-6 max-w-md">
-                <EditorialSection title="Thông số">
+                <Panel title="Thông số">
                     <form class="flex flex-col gap-3" on:submit=move |event| {
                         event.prevent_default();
                         calculate.run(());
@@ -365,7 +481,7 @@ pub fn RateEstimation() -> impl IntoView {
                     {move || error.get().map(|message| view! {
                         <p role="alert" class="mt-3 border-l-2 border-danger py-1 pl-3 text-[11px] text-danger">{message}</p>
                     })}
-                </EditorialSection>
+                </Panel>
             </div>
             <p class="mt-4 max-w-[62ch] text-[11px] leading-5 text-ink-faint">
                 "Khối lượng tính cước = max(khối lượng thực, thể tích × 167). Giá làm tròn đến nghìn đồng. "

@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Router ứng dụng tài xế (PWA).
 //!
 //! Menu dưới đáy theo kiểu app di động thay vì nav ngang 7 nhóm của portal
@@ -6,6 +20,8 @@
 use leptos::prelude::*;
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
+
+use ui::{Icon, IconName};
 
 use crate::pages::login::Login;
 use crate::pages::screens::{
@@ -22,7 +38,8 @@ pub fn route_table() -> Vec<&'static str> {
         "/reset-password",
         "/trips",
         "/trip/:id",
-        "/trip/:id/stop/:stopId/pod",
+        "/trip/:id/stop/:stop_id/pod",
+        "/earnings",
         "/remittance",
         "/expenses",
         "/safety",
@@ -34,7 +51,7 @@ pub fn route_table() -> Vec<&'static str> {
 #[component]
 pub fn AppRouter() -> impl IntoView {
     view! {
-        <Router>
+        <Router base=shared::auth::Portal::router_base()>
             <Routes fallback=|| view! { <MobileShell><NotFound /></MobileShell> }>
                 <Route path=path!("/login") view=Login />
                 <Route path=path!("/forgot-password") view=|| view! {
@@ -59,7 +76,8 @@ pub fn AppRouter() -> impl IntoView {
                 <Route path=path!("/trips") view=|| view! { <MobileShell><DriverTrips /></MobileShell> } />
                 <Route path=path!("/trip/:id") view=DriverTripPage />
                 <Route path=path!("/trip/:id/stop/:stop_id/pod") view=PodPage />
-                <Route path=path!("/remittance") view=|| view! { <MobileShell><RemittancePage /></MobileShell> } />
+                <Route path=path!("/earnings") view=|| view! { <MobileShell><crate::pages::earnings::EarningsPage /></MobileShell> } />
+                <Route path=path!("/remittance") view=|| view! { <MobileShell nav=Nav::Earnings><RemittancePage /></MobileShell> } />
                 <Route path=path!("/expenses") view=|| view! { <MobileShell><DriverExpenses /></MobileShell> } />
                 <Route path=path!("/safety") view=|| view! { <MobileShell><DriverSafety /></MobileShell> } />
                 <Route path=path!("/tracking") view=|| view! { <MobileShell><DriverTracking /></MobileShell> } />
@@ -80,7 +98,14 @@ fn DriverTripPage() -> impl IntoView {
             .map(|value| value.to_string())
             .unwrap_or_default()
     };
-    view! { <MobileShell><DriverTripDetail id=id() /></MobileShell> }
+    view! {
+        <MobileShell>
+            {move || {
+                let id = id();
+                view! { <DriverTripDetail id=id /> }
+            }}
+        </MobileShell>
+    }
 }
 
 #[component]
@@ -93,7 +118,14 @@ fn PodPage() -> impl IntoView {
             .map(|value| value.to_string())
             .unwrap_or_default()
     };
-    view! { <MobileShell nav=Nav::Home><PodUpload delivery_id=delivery() /></MobileShell> }
+    view! {
+        <MobileShell nav=Nav::Home>
+            {move || {
+                let delivery_id = delivery();
+                view! { <PodUpload delivery_id=delivery_id /> }
+            }}
+        </MobileShell>
+    }
 }
 
 #[component]
@@ -112,15 +144,17 @@ enum Nav {
     #[default]
     Home,
     Trips,
+    Earnings,
     Safety,
     Profile,
 }
 
-const NAV_ITEMS: &[(Nav, &str, &str)] = &[
-    (Nav::Home, "Hôm nay", "/"),
-    (Nav::Trips, "Chuyến", "/trips"),
-    (Nav::Safety, "An toàn", "/safety"),
-    (Nav::Profile, "Hồ sơ", "/profile"),
+const NAV_ITEMS: &[(Nav, &str, &str, IconName)] = &[
+    (Nav::Home, "Hôm nay", "/", IconName::Home),
+    (Nav::Trips, "Chuyến", "/trips", IconName::Route),
+    (Nav::Earnings, "Thu nhập", "/earnings", IconName::Wallet),
+    (Nav::Safety, "An toàn", "/safety", IconName::Shield),
+    (Nav::Profile, "Hồ sơ", "/profile", IconName::User),
 ];
 
 #[component]
@@ -129,11 +163,20 @@ fn MobileShell(#[prop(optional)] nav: Nav, children: Children) -> impl IntoView 
     let path = move || location.pathname.get();
 
     let current = move || {
-        let path = path();
+        let mut path = path();
+        if let Some(stripped) = path.strip_prefix(shared::auth::Portal::site_base()) {
+            path = stripped.to_string();
+        }
+        let path = format!("/{}", path.trim_start_matches('/'));
         if path == "/" {
             Nav::Home
         } else if path.starts_with("/trips") || path.starts_with("/trip/") {
             Nav::Trips
+        } else if path.starts_with("/earnings")
+            || path.starts_with("/remittance")
+            || path.starts_with("/expenses")
+        {
+            Nav::Earnings
         } else if path.starts_with("/safety") || path.starts_with("/tracking") {
             Nav::Safety
         } else if path.starts_with("/profile") {
@@ -145,27 +188,34 @@ fn MobileShell(#[prop(optional)] nav: Nav, children: Children) -> impl IntoView 
 
     let items = NAV_ITEMS
         .iter()
-        .map(|(item, label, href)| {
+        .map(|(item, label, href, icon)| {
             let item = *item;
             let href = *href;
+            let icon = *icon;
             view! {
                 <a
-                    href=href
+                    href=shared::auth::Portal::Driver.href(href)
                     class=move || {
-                        if current() == item {
-                            "flex flex-1 flex-col items-center gap-1 py-2 text-[10px] font-semibold text-ink"
+                        let active = current() == item;
+                        let text = if active {
+                            "font-semibold text-ink"
                         } else {
-                            "flex flex-1 flex-col items-center gap-1 py-2 text-[10px] text-ink-faint"
-                        }
+                            "text-ink-faint"
+                        };
+                        format!(
+                            "flex flex-1 flex-col items-center justify-center gap-1 min-h-[44px] px-1 text-[10px] {text}"
+                        )
                     }
                 >
                     <span class=move || {
                         if current() == item {
-                            "h-1 w-6 rounded-full bg-ink"
+                            "flex text-accent"
                         } else {
-                            "h-1 w-6 rounded-full bg-line"
+                            "flex text-ink-faint"
                         }
-                    }></span>
+                    }>
+                        <Icon name=icon class="h-[18px] w-[18px]" />
+                    </span>
                     {*label}
                 </a>
             }
@@ -173,10 +223,15 @@ fn MobileShell(#[prop(optional)] nav: Nav, children: Children) -> impl IntoView 
         .collect_view();
 
     view! {
-        <div class="min-h-screen bg-surface pb-16">
+        <div class="sl-driver-shell min-h-screen bg-surface pb-24">
             <main class="mx-auto max-w-[520px] space-y-6 px-4 py-5">{children()}</main>
-            <nav data-nav="mobile-tabs" class="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface">
-                <div class="mx-auto flex max-w-[520px]">{items}</div>
+            <nav
+                data-nav="mobile-tabs"
+                class="sl-driver-nav fixed inset-x-0 bottom-0 z-30 flex flex-col border-t border-line bg-surface"
+            >
+                <div class="mx-auto flex w-full max-w-[520px] pb-[env(safe-area-inset-bottom)]">
+                    {items}
+                </div>
             </nav>
         </div>
     }
@@ -188,7 +243,7 @@ fn NotFound() -> impl IntoView {
         <section class="py-2">
             <p class="font-editorial text-[26px] font-semibold leading-none text-ink">"Không tìm thấy trang"</p>
             <p class="mt-3 text-[12px] text-ink-soft">"Đường dẫn không tồn tại trong ứng dụng tài xế."</p>
-            <p class="mt-4"><a class="text-[12px] text-accent underline" href="/">"← Về trang chủ"</a></p>
+            <p class="mt-4"><a class="text-[12px] text-accent underline" href=shared::auth::Portal::Driver.href("/")>"← Về trang chủ"</a></p>
         </section>
     }
 }
@@ -203,16 +258,17 @@ mod tests {
     fn routes_cover_the_react_native_screens() {
         let table = route_table();
         for path in [
-            "/login",                     // LoginScreen
-            "/",                          // HomeScreen
-            "/trips",                     // TripsScreen
-            "/trip/:id",                  // TripDetailScreen
-            "/remittance",                // RemittanceScreen
-            "/expenses",                  // ExpenseScreen
-            "/safety",                    // SafetyScreen
-            "/tracking",                  // TelematicsScreen
-            "/profile",                   // ProfileScreen
-            "/trip/:id/stop/:stopId/pod", // PODScreen
+            "/login",                      // LoginScreen
+            "/",                           // HomeScreen
+            "/trips",                      // TripsScreen
+            "/trip/:id",                   // TripDetailScreen
+            "/remittance",                 // RemittanceScreen
+            "/expenses",                   // ExpenseScreen
+            "/safety",                     // SafetyScreen
+            "/tracking",                   // TelematicsScreen
+            "/profile",                    // ProfileScreen
+            "/earnings",                   // EarningScreen
+            "/trip/:id/stop/:stop_id/pod", // PODScreen
         ] {
             assert!(table.contains(&path), "thiếu route {path}");
         }
@@ -225,6 +281,26 @@ mod tests {
             .iter()
             .find(|path| path.contains("/pod"))
             .expect("route POD");
-        assert!(pod.contains(":stopId"), "route POD phải có tham số mã giao");
+        assert!(
+            pod.contains(":stop_id"),
+            "route POD phải có tham số mã giao"
+        );
+    }
+
+    /// Service worker phải bump cache khi release, HTML đi network-first, asset
+    /// có hash cache-first, file không hash (trunk-inline/manifest) không bị
+    /// cache-first vĩnh viễn.
+    #[test]
+    fn service_worker_cache_strategy_handles_new_builds() {
+        let sw = include_str!("../sw.js");
+        assert!(sw.contains(r#"const CACHE = "smartlogi-driver-v2""#));
+        assert!(!sw.contains("smartlogi-driver-v1"));
+        assert!(sw.contains("async function networkFirst"));
+        assert!(sw.contains("async function cacheFirst"));
+        assert!(sw.contains(r#"request.mode === "navigate""#));
+        assert!(sw.contains("HASHED_ASSET"));
+        assert!(sw.contains("trunk-inline"));
+        assert!(sw.contains("fallbackUrl"));
+        assert!(sw.contains(".keys()"));
     }
 }

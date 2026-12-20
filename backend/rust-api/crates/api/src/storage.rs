@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Lưu tệp lên S3 (LocalStack/MinIO/AWS) bằng SigV4 ký tay.
 //!
 //! Thay `@aws-sdk/client-s3` của Nest mà không kéo SDK lớn: nhánh upload POD
@@ -182,6 +196,62 @@ pub fn put_authorization(
     )
 }
 
+/// Tạo bucket nếu chưa có (`PUT /{bucket}`, SigV4 path-style).
+///
+/// Compose dựng LocalStack ở trạng thái trống; không tạo bucket thì mọi lần
+/// upload POD trả `NoSuchBucket`. Hàm idempotent: bucket đã tồn tại (409
+/// `BucketAlreadyOwnedByYou`) cũng coi là thành công; lỗi mạng/quyền trả về
+/// chuỗi để startup chỉ ghi cảnh báo, không chặn API nghiệp vụ.
+pub async fn ensure_bucket(cfg: &S3Config) -> Result<(), String> {
+    let bucket_path = uri_encode(&format!("/{}", cfg.bucket), true);
+    let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let body: Vec<u8> = if cfg.region == "us-east-1" {
+        Vec::new()
+    } else {
+        format!(
+            "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>",
+            cfg.region
+        )
+        .into_bytes()
+    };
+    let payload_hash = sha256_hex(&body);
+    let authorization = put_authorization(cfg, &amz_date, &bucket_path, &body);
+    let url = format!(
+        "{}/{}",
+        cfg.endpoint.trim_end_matches('/'),
+        uri_encode(&cfg.bucket, false)
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("không tạo được HTTP client: {error}"))?;
+
+    let response = client
+        .put(&url)
+        .header("x-amz-content-sha256", &payload_hash)
+        .header("x-amz-date", &amz_date)
+        .header("Authorization", &authorization)
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| format!("không gọi được S3: {error}"))?;
+
+    let status = response.status();
+    if status.is_success() || status.as_u16() == 409 {
+        return Ok(());
+    }
+    let body: String = response
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(256)
+        .collect();
+    Err(format!("S3 từ chối tạo bucket (HTTP {status}): {body}"))
+}
+
 /// `PUT` một tệp vào `folder/` của bucket, trả URL hiển thị.
 ///
 /// `folder` do route quyết định (`pod`/`signatures`), không lấy từ input người
@@ -351,5 +421,128 @@ mod tests {
             .block_on(upload(&cfg, "pod", "a.jpg", "image/jpeg", &big))
             .unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(_)));
+    }
+
+    async fn mock_http_once(
+        status_line: &'static str,
+        body: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind localhost");
+        let addr = listener.local_addr().expect("local addr");
+        let body = body.to_string();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut buf).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..read]);
+                if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[..pos]);
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            String::from_utf8_lossy(&data).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn upload_targets_configured_endpoint_with_sigv4_headers() {
+        let (base, handle) = mock_http_once("200 OK", "").await;
+        let cfg = S3Config {
+            endpoint: base.clone(),
+            bucket: "smartlogi-pod".to_string(),
+            region: "us-east-1".to_string(),
+            access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_key: "local-secret-not-sent".to_string(),
+        };
+
+        let uploaded = upload(&cfg, "pod", "anh.jpg", "image/jpeg", b"jpeg-demo")
+            .await
+            .expect("PUT 200 là thành công");
+        assert!(uploaded
+            .url
+            .starts_with(&format!("{base}/smartlogi-pod/pod/")));
+        assert!(uploaded.key.starts_with("pod/"));
+        assert_eq!(uploaded.size, 9);
+        assert_eq!(uploaded.content_type, "image/jpeg");
+
+        let request = handle.await.expect("mock server");
+        assert!(request.starts_with("PUT /smartlogi-pod/pod/"));
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("authorization: aws4-hmac-sha256 credential=akiaiosfodnn7example/"));
+        assert!(lower.contains("host: 127.0.0.1:"));
+        assert!(lower.contains("x-amz-content-sha256:"));
+        assert!(lower.contains("x-amz-date:"));
+        assert!(lower.contains("content-type: image/jpeg"));
+        assert!(
+            !request.contains("local-secret-not-sent"),
+            "secret S3 không được nằm trong request"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_http_error_is_mapped_to_unavailable_without_leaking_body() {
+        let (base, handle) =
+            mock_http_once("500 Internal Server Error", "AccessDenied detail").await;
+        let cfg = S3Config {
+            endpoint: base,
+            bucket: "smartlogi-pod".to_string(),
+            region: "us-east-1".to_string(),
+            access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_key: "local-secret-not-sent".to_string(),
+        };
+
+        let error = upload(&cfg, "pod", "anh.jpg", "image/jpeg", b"jpeg-demo")
+            .await
+            .expect_err("PUT 500 phải lỗi");
+        assert!(matches!(error, ApiError::Unavailable(_)));
+        let message = error.to_string();
+        assert!(message.contains("Kho lưu trữ từ chối tệp"));
+        assert!(!message.contains("AccessDenied"));
+        assert!(!message.contains("local-secret-not-sent"));
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ensure_bucket_treats_conflict_as_existing() {
+        let (base, handle) = mock_http_once("409 Conflict", "BucketAlreadyOwnedByYou").await;
+        let cfg = S3Config {
+            endpoint: base,
+            bucket: "smartlogi-pod".to_string(),
+            region: "us-east-1".to_string(),
+            access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_key: "local-secret-not-sent".to_string(),
+        };
+        ensure_bucket(&cfg).await.expect("409 là bucket đã tồn tại");
+        let request = handle.await.expect("mock server");
+        assert!(request.starts_with("PUT /smartlogi-pod "));
     }
 }

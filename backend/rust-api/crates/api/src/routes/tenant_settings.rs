@@ -1,11 +1,26 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! IAM tenant (phần cấu hình + báo cáo): settings, feature flags, audit log,
 //! dashboard, báo cáo vận hành, billing đọc.
 //!
 //! Số liệu lấy trực tiếp từ bảng nghiệp vụ; thiếu dữ liệu trả 0 hoặc mảng rỗng,
 //! không sinh số giả. Shape bám đúng controller Nest mà portal đang đọc.
 //!
-//! `POST /tenant/billing/payment-intent` gọi Stripe nên **chưa port**, trả 501
-//! qua contract router — cần Stripe key và SDK, nằm ngoài phạm vi B4.
+//! `POST /tenant/billing/payment-intent` (Stripe REST) nằm ở `tenant_upload.rs`;
+//! module này giữ settings, feature flags, audit log, dashboard, báo cáo và
+//! billing đọc/ghi sổ thanh toán.
 
 use axum::{
     extract::{Path, Query, State},
@@ -19,7 +34,16 @@ use sqlx::Postgres;
 
 use chrono::{Datelike, TimeZone, Utc};
 
-use crate::{auth::AuthUser, error::ApiError, routes::support::sql_list, state::AppState};
+use crate::{
+    auth::AuthUser,
+    error::ApiError,
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::sql_list,
+    },
+    state::AppState,
+};
 
 use infra::{DbTime, TenantTx};
 
@@ -82,8 +106,7 @@ async fn guard(
 struct Query0 {
     #[serde(default)]
     period: String,
-    // Nest đọc `@Query("groupBy")`; thiếu `rename` thì serde tìm `group_by` và
-    // tham số `?groupBy=vehicle` rơi mất ⇒ mọi request âm thầm gom theo kho.
+
     #[serde(default, rename = "groupBy", alias = "group_by")]
     group_by: String,
     #[serde(default)]
@@ -104,7 +127,6 @@ fn default_limit() -> i64 {
     20
 }
 
-/// `period=YYYY-MM` → (nhãn, start, end, số ngày), theo UTC như Nest.
 fn resolve_period(period: &str) -> Result<(String, DbTime, DbTime, i64), ApiError> {
     let now = DbTime::now();
     let raw = period.trim();
@@ -163,13 +185,8 @@ fn iso(value: DbTime) -> String {
     value.to_rfc3339()
 }
 
-/// Timezone dùng khi tenant chưa cấu hình (hoặc cấu hình hỏng).
-///
-/// VN không có DST nên một hằng số là đủ; mọi mốc "hôm nay" phải neo theo đây,
-/// không theo UTC của session Postgres.
 const DEFAULT_TIMEZONE: &str = "Asia/Ho_Chi_Minh";
 
-/// Cấu hình mặc định, khớp `DEFAULT_SETTINGS` trong Nest.
 fn default_settings() -> Map<String, Value> {
     json!({
         "timezone": DEFAULT_TIMEZONE,
@@ -188,8 +205,6 @@ fn default_settings() -> Map<String, Value> {
     .unwrap_or_default()
 }
 
-/// Đọc `settings_json` và điền mặc định cho field thiếu/sai kiểu. JSON hỏng
-/// cũng trả mặc định thay vì lỗi — Nest làm vậy để trang cấu hình vẫn mở được.
 fn parse_settings(raw: Option<&str>) -> Map<String, Value> {
     let mut settings = default_settings();
     let Some(raw) = raw else {
@@ -220,9 +235,6 @@ fn parse_settings(raw: Option<&str>) -> Map<String, Value> {
     settings
 }
 
-/// Timezone chỉ được chứa ký tự của tên IANA (`Asia/Ho_Chi_Minh`,
-/// `Etc/GMT+7`) và dấu `UTC`. Bind tham số vốn đã chống injection, nhưng chặn
-/// sớm để thông điệp lỗi rõ ràng thay vì lỗi SQL khó hiểu ở tầng driver.
 fn valid_timezone(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -231,19 +243,8 @@ fn valid_timezone(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '+' || c == '-')
 }
 
-/// Mốc bắt đầu "hôm nay" **theo timezone của tenant**, bind vào `$1`.
-///
-/// `date_trunc('day', now())` cắt ngày theo timezone của session Postgres
-/// (UTC), nên từ 00:00–07:00 giờ VN nó vẫn trả ngày hôm qua ⇒ KPI "hôm nay"
-/// sai suốt 7 tiếng mỗi ngày. `now() AT TIME ZONE $1` đổi sang giờ tường (không
-/// kèm offset) tại tz tenant, `date_trunc` cắt ngày theo giờ tường đó, rồi
-/// `AT TIME ZONE $1` lần nữa quy về `timestamptz` để so với cột lưu UTC.
 const DAY_START_SQL: &str = "(date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $1)";
 
-/// Timezone của tenant, đã kiểm để bind được vào `DAY_START_SQL`.
-///
-/// Thiếu tenant/thiếu cấu hình hay giá trị rác đều rơi về mặc định thay vì
-/// làm hỏng cả dashboard — người dùng vẫn cần thấy số liệu.
 async fn tenant_timezone(
     tx: &mut sqlx::Transaction<'static, Postgres>,
     tenant_id: &str,
@@ -263,9 +264,6 @@ async fn tenant_timezone(
         return Ok(DEFAULT_TIMEZONE.to_string());
     }
 
-    // Đúng bộ ký tự vẫn có thể là tên tz không tồn tại (`Asia/Ho_Chi_Minhh`);
-    // Postgres sẽ ném lỗi ở **mọi** câu count. Dò một lần để rơi về mặc định
-    // thay vì biến cả dashboard thành 500.
     let known: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
             .bind(candidate)
@@ -333,8 +331,10 @@ async fn update_settings(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::SettingsManage)?;
     let body = body
         .as_object()
@@ -353,7 +353,8 @@ async fn update_settings(
             .await?;
     let current = current.ok_or(ApiError::NotFound)?.0;
 
-    let mut merged = parse_settings(current.as_deref());
+    let old_settings = parse_settings(current.as_deref());
+    let mut merged = old_settings.clone();
     for (key, value) in &body {
         let acceptable = match key.as_str() {
             "timezone"
@@ -380,7 +381,7 @@ async fn update_settings(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let settings_json = Value::Object(merged).to_string();
+    let settings_json = Value::Object(merged.clone()).to_string();
 
     let row: (String, String, Option<String>, DbTime) = sqlx::query_as(
         r#"UPDATE "Tenant" SET name = COALESCE($2, name), settings_json = $3, updated_at = now()
@@ -392,6 +393,18 @@ async fn update_settings(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TENANT_SETTINGS_UPDATED", "Tenant")
+            .with_resource(&user.0.tenant_id)
+            .with_old(json!(old_settings))
+            .with_new(json!({
+                "settings": merged,
+                "name": name,
+            })),
+    )
+    .await?;
+
     Ok(Json(settings_response(
         &row.0,
         &row.1,
@@ -400,7 +413,6 @@ async fn update_settings(
     )))
 }
 
-/// `(id, key, enabled, description, created_at, updated_at)`.
 type FlagRow = (String, String, bool, Option<String>, DbTime, DbTime);
 
 fn flag_json(row: FlagRow) -> Value {
@@ -412,7 +424,7 @@ fn flag_json(row: FlagRow) -> Value {
         "description": description,
         "createdAt": iso(created_at),
         "updatedAt": iso(updated_at),
-        // Metadata không có cột trong DB; trả mặc định để shape ổn định như Nest.
+
         "metadata": { "rolloutPercentage": 100, "allowedUserIds": [], "allowedRoles": [] },
     })
 }
@@ -490,8 +502,10 @@ async fn create_flag(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateFlagBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::FeatureFlagsManage)?;
     if !valid_flag_key(body.key.trim()) {
         return Err(ApiError::BadRequest(
@@ -528,6 +542,18 @@ async fn create_flag(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "FEATURE_FLAG_CREATED", "FeatureFlag")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "key": &row.1,
+                "enabled": row.2,
+                "description": &row.3,
+            })),
+    )
+    .await?;
+
     Ok(Json(flag_json(row)))
 }
 
@@ -543,15 +569,26 @@ async fn update_flag(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateFlagBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::FeatureFlagsManage)?;
 
     let mut guard = guard(&tx).await?;
     let tx = guard
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
+
+    let previous: Option<(bool, Option<String>)> = sqlx::query_as(
+        "SELECT enabled, description FROM feature_flags WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(&id)
+    .bind(&user.0.tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (previous_enabled, previous_description) = previous.ok_or(ApiError::NotFound)?;
 
     let row: Option<FlagRow> = sqlx::query_as(
         "UPDATE feature_flags SET enabled = COALESCE($3, enabled), \
@@ -566,15 +603,33 @@ async fn update_flag(
     .fetch_optional(&mut **tx)
     .await?;
 
-    Ok(Json(flag_json(row.ok_or(ApiError::NotFound)?)))
+    let row = row.ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "FEATURE_FLAG_UPDATED", "FeatureFlag")
+            .with_resource(&row.0)
+            .with_old(json!({
+                "enabled": previous_enabled,
+                "description": previous_description,
+            }))
+            .with_new(json!({
+                "key": &row.1,
+                "enabled": row.2,
+                "description": &row.3,
+            })),
+    )
+    .await?;
+    Ok(Json(flag_json(row)))
 }
 
 async fn remove_flag(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::FeatureFlagsManage)?;
 
     let mut guard = guard(&tx).await?;
@@ -590,7 +645,19 @@ async fn remove_flag(
     .bind(&user.0.tenant_id)
     .fetch_optional(&mut **tx)
     .await?;
-    row.ok_or(ApiError::NotFound)?;
+    let removed = row.ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "FEATURE_FLAG_DELETED", "FeatureFlag")
+            .with_resource(&removed.0)
+            .with_old(json!({
+                "key": &removed.1,
+                "enabled": removed.2,
+                "description": &removed.3,
+            }))
+            .with_new(json!({ "deleted": true })),
+    )
+    .await?;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -605,8 +672,10 @@ async fn bulk_flags(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<BulkFlagBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::FeatureFlagsManage)?;
     if body.flags.len() > 100 {
         return Err(ApiError::BadRequest(
@@ -645,10 +714,22 @@ async fn bulk_flags(
         items.push(flag_json(row));
     }
 
+    let keys: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.get("key").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "FEATURE_FLAGS_BULK_UPDATED", "FeatureFlag")
+            .with_new(json!({ "count": items.len(), "keys": keys })),
+    )
+    .await?;
+
     Ok(Json(Value::Array(items)))
 }
 
-/// `(id, actor_id, actor_email, action, resource_type, resource_id, ip_address, created_at)`.
 type AuditRow = (
     String,
     String,
@@ -658,11 +739,11 @@ type AuditRow = (
     Option<String>,
     String,
     DbTime,
+    Option<String>,
+    Option<String>,
 );
 
 fn audit_json(row: Option<&str>) -> Value {
-    // `SystemAuditLog` có thêm oldValues/newValues; hiện chưa đọc vì bảng
-    // audit trong schema tenant không đảm bảo có hai cột này ở mọi bản.
     match row {
         Some(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
         None => Value::Null,
@@ -685,13 +766,12 @@ async fn list_audit_logs(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    // Nest `take = Number(limit || 20)` không clamp — tựa audit platform.
     let limit = query.limit.max(1);
     let offset = (query.page.max(1) - 1) * limit;
 
     let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT id, actor_id, actor_email, action, resource_type, resource_id, \
-                ip_address, created_at \
+                ip_address, created_at, old_values, new_values \
          FROM system_audit_logs \
          WHERE tenant_id = $1 \
            AND ($2 = '' OR action = $2) \
@@ -729,6 +809,8 @@ async fn list_audit_logs(
                 resource_id,
                 ip_address,
                 created_at,
+                old_values,
+                new_values,
             ) = row;
             json!({
                 "id": id,
@@ -739,8 +821,8 @@ async fn list_audit_logs(
                 "resourceId": resource_id,
                 "ipAddress": ip_address,
                 "createdAt": iso(created_at),
-                "oldValues": audit_json(None),
-                "newValues": audit_json(None),
+                "oldValues": audit_json(old_values.as_deref()),
+                "newValues": audit_json(new_values.as_deref()),
             })
         })
         .collect();
@@ -771,12 +853,12 @@ async fn audit_actions(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    // Nest `distinctActions` chạy raw SQL **không** lọc `tenant_id`, nên trả
-    // hành động của mọi tenant. Giữ đúng hành vi đó.
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT DISTINCT action FROM system_audit_logs ORDER BY action")
-            .fetch_all(&mut **tx)
-            .await?;
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT action FROM system_audit_logs WHERE tenant_id = $1 ORDER BY action",
+    )
+    .bind(&user.0.tenant_id)
+    .fetch_all(&mut **tx)
+    .await?;
 
     Ok(Json(Value::Array(
         rows.into_iter()
@@ -785,16 +867,12 @@ async fn audit_actions(
     )))
 }
 
-/// Đếm một nhóm cho dashboard. Danh sách trạng thái viết thẳng trong SQL:
-/// bind chuỗi vào `= ANY($1)` sai kiểu (tham số là `text[]`, không phải `text`).
 async fn count(tx: &mut sqlx::Transaction<'static, Postgres>, sql: &str) -> Result<i64, ApiError> {
     Ok(sqlx::query_scalar::<_, i64>(sql)
         .fetch_one(&mut **tx)
         .await?)
 }
 
-/// Như `count` nhưng bind timezone tenant vào `$1` — dùng cho câu có
-/// `DAY_START_SQL`.
 async fn count_tz(
     tx: &mut sqlx::Transaction<'static, Postgres>,
     sql: &str,
@@ -806,16 +884,8 @@ async fn count_tz(
         .await?)
 }
 
-/// Trạng thái xe được tính là "đang hoạt động" trong dashboard.
-///
-/// Bảng `vehicles` chỉ có `AVAILABLE|IN_USE|MAINTENANCE`; **không** có `ACTIVE`.
-/// Nest (và bản Rust cũ) lọc `status = 'ACTIVE'` nên con số luôn bằng 0. Danh
-/// sách đặt ở đây để test và SQL dùng cùng một nguồn.
 const ACTIVE_VEHICLE_STATUSES: &[&str] = &["AVAILABLE", "IN_USE"];
 
-/// Trạng thái wave đang mở. `wave_picking` chỉ có `ALLOCATING|READY` (wave tạo ở
-/// `ALLOCATING`, cấp phát xong đổi `READY` — xem `tenant_wms_ops.rs`), **không**
-/// có `ALLOCATED`/`PICKING`. Đặt ở đây để test và SQL dùng cùng một nguồn.
 const ACTIVE_WAVE_STATUSES: &[&str] = &["ALLOCATING", "READY"];
 
 async fn dashboard_stats(
@@ -830,7 +900,6 @@ async fn dashboard_stats(
         .as_mut()
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))?;
 
-    // Mọi mốc "hôm nay" neo theo timezone tenant, không theo UTC của session.
     let timezone = tenant_timezone(tx, &user.0.tenant_id).await?;
 
     let total_orders = count(tx, "SELECT count(*) FROM orders WHERE deleted_at IS NULL").await?;
@@ -866,12 +935,7 @@ async fn dashboard_stats(
         r#"SELECT count(*) FROM orders WHERE deleted_at IS NULL AND status IN ('NEW','UNASSIGNED')"#,
     )
     .await?;
-    // "Đang hoạt động" của xe = AVAILABLE hoặc IN_USE. `vehicles` **không** có
-    // trạng thái `ACTIVE` (chỉ `AVAILABLE|IN_USE|MAINTENANCE`, xem
-    // `valid_vehicle_status` ở `tenant_fleet.rs`); Nest lọc `status = 'ACTIVE'`
-    // nên luôn trả 0 và dashboard hiện "0/150 xe hoạt động". Đây là lỗi nghiệp
-    // vụ của Nest, Rust cố ý trả số đúng — harness parity đánh dấu route này đã
-    // biết lệch (xem `NEST_DEFECTS` trong `scripts/rust/parity.mjs`).
+
     let active_vehicles = count(
         tx,
         &format!(
@@ -882,10 +946,7 @@ async fn dashboard_stats(
     .await?;
     let total_vehicles =
         count(tx, "SELECT count(*) FROM vehicles WHERE deleted_at IS NULL").await?;
-    // `wave_picking` chỉ có `ALLOCATING|READY` (`tenant_wms_ops.rs`: wave tạo ở
-    // `ALLOCATING`, cấp phát xong đổi `READY`). Lọc `ALLOCATED`/`PICKING` — hai
-    // trạng thái không tồn tại — khiến bộ lọc trông như đang đếm thêm nhóm
-    // nhưng thực tế không bao giờ khớp; bỏ đi để SQL nói đúng sự thật.
+
     let active_waves = count(
         tx,
         &format!(
@@ -924,14 +985,6 @@ async fn dashboard_stats(
     )
     .await?;
 
-    // "COD đang chờ" = tiền **phải thu** còn giữ, không phải tiền **đã nộp**.
-    //
-    // Nest cộng `amount_remitted` (tiền đã nộp) cho các phiếu PENDING/SUBMITTED/
-    // DISPUTED, nên phiếu chưa nộp (amount_remitted = 0) đóng góp 0 dù tài xế
-    // đang giữ tiền, còn phiếu đã nộp lại bị tính là "đang chờ" ⇒ con số ngược
-    // nghĩa. Đúng phải là `total_cod_collected - total_expenses_deducted` của các
-    // phiếu **chưa** chốt (APPROVED/SETTLED). Lỗi của Nest; parity bỏ field này
-    // (`NEST_FIELD_DEFECTS`).
     let cod_pending: f64 = sqlx::query_scalar(
         r#"SELECT COALESCE(sum(total_cod_collected - total_expenses_deducted), 0)::float8
            FROM cod_remittances
@@ -947,17 +1000,37 @@ async fn dashboard_stats(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Nest lọc chi phí **trong ngày** (`createdAt >= startOfDay`), không phải
-    // trong tháng; `revenueMonth` mới là tổng hoá đơn chưa PAID/VOID. Tên
-    // `costMonth` giữ nguyên để không phá consumer, nhưng mốc ngày phải theo
-    // timezone tenant như các KPI "hôm nay" khác (Nest dùng `setHours`, tức giờ
-    // của process — Rust chọn tz tenant cho nhất quán).
     let cost_month: f64 = sqlx::query_scalar(&format!(
         "SELECT COALESCE(sum(amount), 0)::float8 FROM driver_expenses \
          WHERE created_at >= {DAY_START_SQL}"
     ))
     .bind(&timezone)
     .fetch_one(&mut **tx)
+    .await?;
+
+    // Chuỗi 7 ngày gần nhất (theo múi giờ tenant) cho biểu đồ trên dashboard.
+    // Sinh đủ 7 ngày kể cả ngày không có đơn: nếu chỉ trả ngày có dữ liệu thì
+    // biểu đồ co giãn sai và người dùng không thấy khoảng trống thật.
+    let trend_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        r#"WITH days AS (
+               SELECT generate_series(
+                   (date_trunc('day', now() AT TIME ZONE $1) - interval '6 days')::date,
+                   (date_trunc('day', now() AT TIME ZONE $1))::date,
+                   interval '1 day'
+               )::date AS day
+           )
+           SELECT to_char(d.day, 'YYYY-MM-DD'),
+                  count(o.id)::int8,
+                  count(o.id) FILTER (WHERE o.status = 'DELIVERED')::int8
+           FROM days d
+           LEFT JOIN orders o
+             ON (o.created_at AT TIME ZONE $1)::date = d.day
+            AND o.deleted_at IS NULL
+           GROUP BY d.day
+           ORDER BY d.day"#,
+    )
+    .bind(&timezone)
+    .fetch_all(&mut **tx)
     .await?;
 
     let fleet_utilization = if total_vehicles > 0 {
@@ -979,12 +1052,18 @@ async fn dashboard_stats(
         "—".to_string()
     };
 
+    let trend: Vec<Value> = trend_rows
+        .into_iter()
+        .map(|(date, orders, delivered)| {
+            json!({ "date": date, "orders": orders, "delivered": delivered })
+        })
+        .collect();
+
     Ok(Json(json!({
         "openOrders": open_orders,
         "ordersToday": orders_today,
         "deliveredToday": delivered_today,
         "lateOrders": late_orders,
-        "inventoryAccuracy": 0,
         "outOfStockSkus": (product_count - in_stock).max(0),
         "activeWaves": active_waves,
         "activeTrips": active_trips,
@@ -996,9 +1075,8 @@ async fn dashboard_stats(
         "returnsOpen": returns_open,
         "revenueMonth": revenue_month,
         "costMonth": cost_month,
-        // Field cũ, giữ để không phá consumer khác.
-        // Nest: `totalDeliveries` = **tổng đơn** (không phải số đã giao), và
-        // `avgOptimization` = tỉ lệ đã giao / tổng đơn.
+        "trend": trend,
+
         "totalDeliveries": total_orders,
         "activeVehicles": active_vehicles,
         "delayedTrips": late_orders,
@@ -1054,14 +1132,6 @@ async fn report_summary(
     .await
     .unwrap_or(0.0);
 
-    // "COD đang chờ" = tiền **phải thu** còn giữ, không phải tiền **đã nộp**.
-    //
-    // Nest cộng `amount_remitted` (tiền đã nộp) cho các phiếu PENDING/SUBMITTED/
-    // DISPUTED, nên phiếu chưa nộp (amount_remitted = 0) đóng góp 0 dù tài xế
-    // đang giữ tiền, còn phiếu đã nộp lại bị tính là "đang chờ" ⇒ con số ngược
-    // nghĩa. Đúng phải là `total_cod_collected - total_expenses_deducted` của các
-    // phiếu **chưa** chốt (APPROVED/SETTLED). Lỗi của Nest; parity bỏ field này
-    // (`NEST_FIELD_DEFECTS`).
     let cod_pending: f64 = sqlx::query_scalar(
         r#"SELECT COALESCE(sum(total_cod_collected - total_expenses_deducted), 0)::float8
            FROM cod_remittances
@@ -1102,13 +1172,6 @@ async fn report_summary(
     })))
 }
 
-/// Gom `(order_id, vehicle_id, late)` của nhóm `groupBy=vehicle` thành các dòng
-/// `(vehicle_id, late, count)`.
-///
-/// Tách khỏi SQL để test được: `deliveries` không unique trên `order_id`, và
-/// Nest (`TenantReportsController.onTime`) gom **theo đơn** — một đơn đi qua hai
-/// xe được tính ở cả hai nhóm (tổng nhóm có thể > số đơn, đúng ý đồ), còn đơn
-/// không chuyến nào có xe mới rơi vào nhóm "Chưa gán xe".
 fn bucket_vehicle_rows(
     pairs: Vec<(String, Option<String>, bool)>,
 ) -> Vec<(Option<String>, bool, i64)> {
@@ -1120,8 +1183,7 @@ fn bucket_vehicle_rows(
         let entry = per_order
             .entry(order_id)
             .or_insert((late, Default::default()));
-        // Mọi dòng của cùng một đơn mang cùng cờ `late` (cùng hai cột thời gian),
-        // gán lại chỉ để kết quả không phụ thuộc thứ tự dòng trả về.
+
         entry.0 = late;
         if let Some(vehicle_id) = vehicle_id {
             entry.1.insert(vehicle_id);
@@ -1176,14 +1238,6 @@ async fn report_on_time(
         .fetch_all(&mut **tx)
         .await?
     } else if group == "vehicle" {
-        // `deliveries` không unique trên `order_id`: đơn giao lại ở hai chuyến có
-        // hai bản ghi, nên `count(*)` trên JOIN thường đếm đơn đó hai lần (tổng
-        // nhóm > số đơn). Ở đây lấy cặp (đơn, xe) **distinct** rồi gom theo đơn
-        // trong Rust: mỗi đơn vào nhóm xe của mọi chuyến nó đi qua, và chỉ vào
-        // "Chưa gán xe" khi **không** chuyến nào có xe — đúng `onTime()` của Nest.
-        //
-        // `LEFT JOIN` là bắt buộc: đơn `DELIVERED` không có bản ghi `deliveries`
-        // (hoặc chuyến chưa gán xe) vẫn phải xuất hiện, trước đây bị loại hẳn.
         let pairs: Vec<(String, Option<String>, bool)> = sqlx::query_as(
             r#"SELECT DISTINCT o.id, t.vehicle_id,
                       (o.actual_delivery_time IS NOT NULL AND o.estimated_delivery_date IS NOT NULL
@@ -1201,7 +1255,6 @@ async fn report_on_time(
 
         bucket_vehicle_rows(pairs)
     } else {
-        // Schema không có đường order → warehouse; gom một nhóm như Nest.
         let (total, late): (i64, i64) = sqlx::query_as(
             r#"SELECT count(*),
                       count(*) FILTER (WHERE actual_delivery_time IS NOT NULL
@@ -1220,7 +1273,6 @@ async fn report_on_time(
         ]
     };
 
-    // Tên hiển thị: tra bảng tương ứng để FE không phải tự map id.
     let mut buckets: std::collections::BTreeMap<String, (String, i64, i64)> =
         std::collections::BTreeMap::new();
 
@@ -1344,14 +1396,10 @@ async fn report_costs(
     })))
 }
 
-/// `(id, vehicle_id, actual_distance_km, estimated_distance_km, created_at)`.
 type TripRow = (String, Option<String>, Option<f64>, Option<f64>, DbTime);
 
-/// `(id, name, code, price_monthly, max_users, max_warehouses, max_vehicles,
-/// features_json, is_active)`.
 type PlanRow = (String, String, String, f64, i32, i32, i32, String, bool);
 
-/// `(id, invoice_number, client_name, total_amount, issued_at, due_at, status)`.
 type InvoiceRow = (
     String,
     String,
@@ -1503,7 +1551,7 @@ async fn report_fleet(
                 "maintenanceCost": bucket.map(|bucket| bucket.maintenance_cost).unwrap_or(0.0),
                 "revenue": bucket.map(|bucket| bucket.revenue).unwrap_or(0.0),
                 "utilizableDays": days,
-                "downtimeDays": 0,
+                "downtimeDays": (days - days_with_trip).max(0),
                 "rate": rate,
             })
         })
@@ -1617,8 +1665,10 @@ async fn record_payment(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<PaymentBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["fin", "oms"])?;
     user.require(Permission::BillingRead)?;
     if body.invoice_id.trim().is_empty() || body.method.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -1657,11 +1707,6 @@ async fn record_payment(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Tất toán theo **tổng các giao dịch** đã nhận, không phải riêng lần này.
-    //
-    // So riêng lần trả với tổng hoá đơn (như Nest) khiến khách trả nhiều đợt nhỏ
-    // không bao giờ tất toán, và `revenueMonth` (lọc `NOT IN ('PAID','VOID')`)
-    // tiếp tục cộng hoá đơn đã trả hết. Đồng thời chặn trả vượt phần còn nợ.
     let paid_so_far: f64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(amount), 0)::float8 FROM payment_transactions \
          WHERE invoice_id = $1 AND status NOT IN ('FAILED','CANCELLED')",
@@ -1683,6 +1728,22 @@ async fn record_payment(
             .execute(&mut **tx)
             .await?;
     }
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "PAYMENT_RECORDED", "PaymentTransaction")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "invoiceId": &row.2,
+                "amount": row.3,
+                "method": &row.4,
+                "status": "INITIATED",
+                "transactionId": &row.5,
+                "totalAmount": total_amount,
+                "invoicePaid": paid_so_far + 0.01 >= total_amount,
+            })),
+    )
+    .await?;
 
     Ok(Json(json!({
         "id": row.0,
@@ -1739,7 +1800,7 @@ mod tests {
             settings.get("currency").and_then(Value::as_str),
             Some("VND")
         );
-        // Mảng có phần tử không phải chuỗi bị bỏ toàn bộ.
+
         assert_eq!(
             settings
                 .get("notifyChannels")
@@ -1805,35 +1866,25 @@ mod tests {
         assert_eq!(days, 31);
     }
 
-    /// Hồi quy: `activeVehicles` từng lọc `status = 'ACTIVE'`, giá trị **không
-    /// tồn tại** trong `vehicles` (`AVAILABLE|IN_USE|MAINTENANCE`), nên dashboard
-    /// luôn hiện 0/150 xe hoạt động dù dữ liệu đúng. Parity không bắt được vì
-    /// Nest cũng sai y hệt; đây là điểm mù "cùng sai = khớp".
     #[test]
     fn active_vehicle_statuses_exist_and_exclude_active() {
-        // Mọi trạng thái dùng trong SQL phải là trạng thái thật của `vehicles`.
         for status in ACTIVE_VEHICLE_STATUSES {
             assert!(
                 crate::routes::tenant_fleet::valid_vehicle_status(status),
                 "{status} không phải trạng thái hợp lệ của bảng vehicles"
             );
         }
-        // `ACTIVE` không phải trạng thái xe — trấn an rằng nó không quay lại.
+
         assert!(!ACTIVE_VEHICLE_STATUSES.contains(&"ACTIVE"));
         assert!(!crate::routes::tenant_fleet::valid_vehicle_status("ACTIVE"));
     }
 
-    /// `sql_status_list` chỉ dựng literal từ hằng; trích dấu nháy để không vỡ SQL
-    /// nếu một ngày có trạng thái chứa `'`.
     #[test]
     fn sql_status_list_quotes_values() {
         assert_eq!(sql_list(&["AVAILABLE", "IN_USE"]), "'AVAILABLE','IN_USE'");
         assert_eq!(sql_list(&["a'b"]), "'a''b'");
     }
 
-    /// `wave_picking` chỉ có hai trạng thái (`ALLOCATING` khi tạo, `READY` sau khi
-    /// cấp phát). Hồi quy: bộ lọc từng chứa `ALLOCATED`/`PICKING` — không tồn tại
-    /// nên không bao giờ khớp, chỉ gây hiểu nhầm là đang đếm thêm nhóm.
     #[test]
     fn active_wave_statuses_are_the_ones_wms_ops_writes() {
         assert_eq!(ACTIVE_WAVE_STATUSES, &["ALLOCATING", "READY"]);
@@ -1846,8 +1897,6 @@ mod tests {
         assert_eq!(sql_list(ACTIVE_WAVE_STATUSES), "'ALLOCATING','READY'",);
     }
 
-    /// Timezone bind vào `DAY_START_SQL` phải là tên IANA hợp lệ; giá trị rác
-    /// hoặc chuỗi có ký tự lạ rơi về mặc định thay vì làm hỏng câu SQL.
     #[test]
     fn valid_timezone_accepts_iana_names_only() {
         assert!(valid_timezone("Asia/Ho_Chi_Minh"));
@@ -1860,35 +1909,24 @@ mod tests {
         assert!(!valid_timezone(&"a".repeat(65)));
     }
 
-    /// Mốc "hôm nay" phải cắt ngày theo tz tenant, không theo UTC của session:
-    /// `now() AT TIME ZONE $1` → `date_trunc` → `AT TIME ZONE $1` quy lại
-    /// `timestamptz` để so được với cột lưu UTC.
     #[test]
     fn day_start_sql_anchors_on_tenant_timezone() {
         assert_eq!(
             DAY_START_SQL,
             "(date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $1)"
         );
-        // Timezone là **tham số** `$1`, không nhúng literal vào SQL — bind an toàn
-        // và Postgres còn kiểm được tên tz.
+
         assert!(DAY_START_SQL.contains("now() AT TIME ZONE $1"));
-        // Không phải dạng cắt ngày theo UTC của session (lỗi cũ).
+
         assert!(!DAY_START_SQL.contains("date_trunc('day', now())"));
     }
 
-    /// Hồi quy `groupBy=vehicle`: đơn có hai bản ghi `deliveries` (giao lại hai
-    /// chuyến cùng xe) chỉ đếm **một** lần, đơn không có chuyến vẫn vào nhóm
-    /// "Chưa gán xe" thay vì biến mất, và đơn đi hai xe khác nhau được tính ở cả
-    /// hai nhóm như Nest.
     #[test]
     fn vehicle_buckets_dedupe_orders_and_keep_unassigned() {
         let rows = bucket_vehicle_rows(vec![
-            // Cùng đơn, cùng xe, hai chuyến → đếm 1.
             ("o1".into(), Some("v1".into()), false),
             ("o1".into(), Some("v1".into()), false),
-            // Đơn không có bản ghi deliveries / chuyến chưa gán xe.
             ("o2".into(), None, true),
-            // Đơn đi hai xe → có mặt ở cả hai nhóm.
             ("o3".into(), Some("v1".into()), false),
             ("o3".into(), Some("v2".into()), false),
         ]);
@@ -1900,16 +1938,14 @@ mod tests {
                 .sum::<i64>()
         };
 
-        assert_eq!(count(&rows, Some("v1"), false), 2); // o1 + o3, không phải 3
+        assert_eq!(count(&rows, Some("v1"), false), 2);
         assert_eq!(count(&rows, Some("v2"), false), 1);
         assert_eq!(count(&rows, None, true), 1);
         assert_eq!(count(&rows, None, false), 0);
-        // 3 đơn × (số xe của đơn) = 4 dòng, và không đơn nào bị mất.
+
         assert_eq!(rows.len(), 4);
     }
 
-    /// `?groupBy=` (camelCase, như Nest) phải được serde đọc — từng bị rơi vì
-    /// field khai `group_by` mà không có `rename`.
     #[test]
     fn query_reads_camel_case_params() {
         let query: Query0 = serde_json::from_str(r#"{"groupBy":"vehicle","actorEmail":"a@b.vn"}"#)

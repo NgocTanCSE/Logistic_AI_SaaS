@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Đăng nhập Super Admin: `POST /admin/auth/login`.
 
 use leptos::prelude::*;
@@ -51,10 +65,13 @@ pub fn Login() -> impl IntoView {
                                 role: login.role,
                                 slug: String::new(),
                                 email: email_value.trim().to_string(),
+                                permissions: login.permissions,
+                                apps: login.apps,
                             },
                         );
                         if let Some(window) = web_sys::window() {
-                            let _ = window.location().set_href("/admin/dashboard");
+                            let target = auth::landing_target_own(Portal::Admin, &login.landing);
+                            let _ = window.location().set_href(&target);
                         }
                     }
                     Ok(_) => set_error.set(Some("Máy chủ không trả access token.".to_string())),
@@ -72,14 +89,28 @@ pub fn Login() -> impl IntoView {
     };
 
     view! {
-        <section class="mx-auto flex min-h-[100dvh] max-w-md flex-col justify-center px-4">
-            <p class="text-[10px] font-semibold uppercase tracking-[0.18em] text-ink-faint">"SUPER ADMIN"</p>
-            <h1 class="mt-2 font-editorial text-[32px] font-semibold leading-none text-ink">"Đăng nhập"</h1>
-            <p class="mt-3 text-[12px] leading-5 text-ink-soft">
-                "Tài khoản quản trị nền tảng. Không dùng tài khoản tenant."
-            </p>
-
-            <form class="mt-8 flex flex-col gap-4" on:submit=move |event| { event.prevent_default(); submit(()); }>
+        <shell::LoginSplit
+            title="Quản trị toàn bộ nền tảng từ một sổ — tenant, đơn hàng và doanh thu."
+            description="Tài khoản quản trị nền tảng. Không dùng tài khoản tenant."
+            proofs=vec![
+                (
+                    "Xem xuyên tenant".to_string(),
+                    "Danh sách tenant, đơn hàng và doanh thu toàn nền tảng ở một chỗ.".to_string(),
+                ),
+                (
+                    "Tạo đơn thay khách".to_string(),
+                    "Nhập người nhận, chọn sản phẩm — mã vận đơn do hệ thống sinh.".to_string(),
+                ),
+                (
+                    "Tải hàng loạt".to_string(),
+                    "Chọn file .csv/.xlsx, chọn tenant đích, kết quả từng dòng.".to_string(),
+                ),
+            ]
+            badge="SUPER ADMIN"
+            heading="Đăng nhập quản trị"
+            hint="Quản trị tenant, đơn hàng và doanh thu nền tảng."
+        >
+            <form class="flex flex-col gap-4" on:submit=move |event| { event.prevent_default(); submit(()); }>
                 <Input id="admin-email" label="Email" value=email.get()
                     on_input=Callback::new(move |value: String| set_email.set(value)) />
                 <Input id="admin-password" label="Mật khẩu" type_="password" value=password.get()
@@ -93,10 +124,10 @@ pub fn Login() -> impl IntoView {
                     on_click=Callback::new(move |_| submit(()))>
                     {if loading.get() { "Đang đăng nhập…" } else { "Đăng nhập" }}
                 </Button>
-                <a href="/admin/forgot-password" class="text-center text-[11px] font-medium text-accent underline decoration-accent/30 underline-offset-2">
+                <a href=Portal::Admin.href("/forgot-password") class="text-center text-[11px] font-medium text-accent underline decoration-accent/30 underline-offset-2">
                     "Quên mật khẩu?"
                 </a>
             </form>
-        </section>
+        </shell::LoginSplit>
     }
 }

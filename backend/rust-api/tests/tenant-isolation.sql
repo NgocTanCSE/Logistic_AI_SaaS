@@ -1,3 +1,18 @@
+-- Copyright 2026 SmartLogi contributors
+
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+
+--     http://www.apache.org/licenses/LICENSE-2.0
+
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+
 -- ---------------------------------------------------------------------------
 -- Tenant isolation test (row-level security)
 --
@@ -239,6 +254,35 @@ BEGIN
 
   RAISE NOTICE 'write isolation: stamped=% updated=%, deleted=%',
     stamped_tenant, updated_rows, deleted_rows;
+END $$;
+
+-- ---------------------------------------------------------------------------
+-- 8) Every table that carries tenant_id must enforce RLS. Only the documented
+--    platform tables (outbox_events, tenant_api_keys) are intentionally exempt:
+--    outbox dispatcher and API-key authentication look up across tenants.
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  missing text;
+BEGIN
+  SELECT string_agg(c.relname, ', ' ORDER BY c.relname) INTO missing
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relkind = 'r'
+    AND NOT c.relrowsecurity
+    AND c.relname NOT IN ('outbox_events', 'tenant_api_keys')
+    AND EXISTS (
+      SELECT 1 FROM information_schema.columns col
+      WHERE col.table_schema = 'public'
+        AND col.table_name = c.relname
+        AND col.column_name = 'tenant_id'
+    );
+
+  IF missing IS NOT NULL THEN
+    RAISE EXCEPTION
+      'Tenant tables missing row-level security: %', missing;
+  END IF;
 END $$;
 
 ROLLBACK;

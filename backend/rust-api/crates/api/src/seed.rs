@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Seed dữ liệu mẫu (thay bộ seed TypeScript/Prisma trước đây).
 //!
 //! Chạy bằng chính binary: `smartlogi-api --seed` (hoặc `--migrate` khi
@@ -15,15 +29,70 @@
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
 
-/// Tenant demo dùng chung schema `public` (khớp seed TS cũ).
 pub const DEMO_TENANT_ID: &str = "11111111-1111-4111-8111-111111111111";
 pub const DEMO_TENANT_SLUG: &str = "demo-logistics-vn";
 
-/// Bảng nghiệp vụ theo thứ tự xoá an toàn (con trước, cha sau).
+/// Năm geofence demo quanh TP.HCM — đa giác khép kín, **không chồng nhau** và
+/// không phải các hình chữ nhật trùng lưới như bản seed cũ. Tọa độ lấy vùng
+/// trung tâm Quận 1/3/10, Phú Nhuận và Quận 7 để bản đồ đội xe nhìn rõ từng
+/// vùng riêng. Test `demo_geofences_are_valid_and_non_overlapping` kiểm lại
+/// tính hợp lệ/không chồng lấn khi sửa dữ liệu.
+const DEMO_GEOFENCES: &[(&str, &str)] = &[
+    (
+        "Geofence kho Quận 1",
+        r#"{"type":"Polygon","coordinates":[[[106.6905,10.7780],[106.7010,10.7775],[106.7060,10.7820],[106.7045,10.7875],[106.6940,10.7880],[106.6895,10.7830],[106.6905,10.7780]]]}"#,
+    ),
+    (
+        "Geofence kho Quận 3",
+        r#"{"type":"Polygon","coordinates":[[[106.6720,10.7765],[106.6820,10.7760],[106.6865,10.7805],[106.6850,10.7860],[106.6750,10.7865],[106.6705,10.7810],[106.6720,10.7765]]]}"#,
+    ),
+    (
+        "Geofence kho Quận 10",
+        r#"{"type":"Polygon","coordinates":[[[106.6550,10.7640],[106.6650,10.7635],[106.6695,10.7680],[106.6680,10.7735],[106.6580,10.7740],[106.6535,10.7685],[106.6550,10.7640]]]}"#,
+    ),
+    (
+        "Geofence kho Phú Nhuận",
+        r#"{"type":"Polygon","coordinates":[[[106.6740,10.7905],[106.6840,10.7900],[106.6885,10.7945],[106.6870,10.8000],[106.6770,10.8005],[106.6725,10.7950],[106.6740,10.7905]]]}"#,
+    ),
+    (
+        "Geofence kho Quận 7",
+        r#"{"type":"Polygon","coordinates":[[[106.7180,10.7310],[106.7290,10.7305],[106.7345,10.7350],[106.7330,10.7415],[106.7220,10.7420],[106.7175,10.7360],[106.7180,10.7310]]]}"#,
+    ),
+];
+
+/// GUC transaction-local ghim tenant demo khi seed; test đối chiếu hằng này.
+pub(crate) const SEED_TENANT_CONTEXT_SQL: &str = "SELECT set_config('app.tenant_id', $1, true)";
+
+/// Raw key demo chỉ dùng cho môi trường dev/test. Production không seed key.
+fn seed_api_key(env_key: &str, label: &str) -> Option<String> {
+    if std::env::var("APP_ENV").as_deref() == Ok("production") {
+        println!("[seed] APP_ENV=production — bỏ qua seed {label} demo");
+        return None;
+    }
+    if let Some(value) = env_opt(env_key) {
+        return Some(value);
+    }
+    let generated = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    println!(
+        "[seed] {env_key} chưa được đặt — dùng {label} tạm: {generated} (gửi qua X-API-Key, chỉ hiện một lần)"
+    );
+    Some(generated)
+}
+
 const WIPE_ORDER: &[&str] = &[
+    "webhook_deliveries",
+    "outbox_events",
+    "file_attachments",
     "user_roles",
     "role_permissions",
     "custom_roles",
+    "ai_feedbacks",
+    "ai_models",
+    "demand_forecasts",
     "scan_logs",
     "adjustments",
     "cycle_counts",
@@ -31,9 +100,10 @@ const WIPE_ORDER: &[&str] = &[
     "driver_expenses",
     "gps_tracking_logs",
     "geofences",
-    "return_items",
+    "route_optimization_jobs",
     "return_inspections",
     "refunds",
+    "return_items",
     "return_requests",
     "return_reasons",
     "payment_transactions",
@@ -41,22 +111,28 @@ const WIPE_ORDER: &[&str] = &[
     "invoices",
     "order_tracking_events",
     "deliveries",
-    "tasks",
     "task_items",
+    "tasks",
+    "wave_picking",
+    "pack_station_logs",
+    "trip_stops",
     "trips",
-    "orders",
-    "order_items",
     "sos_alerts",
     "client_webhooks",
     "client_api_keys",
     "client_users",
+    "orders",
+    "order_items",
     "clients",
+    "equipment_checkout",
+    "staff_shifts",
+    "shipping_rates",
+    "notification_templates",
+    "system_audit_logs",
     "drivers",
     "vehicles",
     "inventory",
     "stock_movements",
-    "wave_picking",
-    "pack_station_logs",
     "bins",
     "racks",
     "zones",
@@ -72,9 +148,9 @@ const WIPE_ORDER: &[&str] = &[
     "api_usage_daily",
     "tenant_users",
     "system_admins",
+    "Tenant",
     "subscription_plans",
     "system_settings",
-    "Tenant",
 ];
 
 fn env_opt(key: &str) -> Option<String> {
@@ -84,7 +160,6 @@ fn env_opt(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Mật khẩu seed: bắt buộc ở production, sinh tạm ở dev và in một lần.
 fn seed_password(key: &str) -> Result<String> {
     if let Some(value) = env_opt(key) {
         return Ok(value);
@@ -92,7 +167,7 @@ fn seed_password(key: &str) -> Result<String> {
     if std::env::var("APP_ENV").as_deref() == Ok("production") {
         anyhow::bail!("{key} is required in production");
     }
-    // 12 byte hex — đủ mạnh cho mật khẩu tạm, không cần crate `rand`.
+
     let generated = format!(
         "{}-{}",
         uuid::Uuid::new_v4().simple(),
@@ -105,7 +180,6 @@ fn seed_password(key: &str) -> Result<String> {
     Ok(generated)
 }
 
-/// Chạy seed. `force` = xoá dữ liệu trước khi seed (`FORCE_RESEED=true`).
 pub async fn run(pool: &PgPool, force: bool) -> Result<()> {
     println!("[seed] bắt đầu");
 
@@ -113,6 +187,13 @@ pub async fn run(pool: &PgPool, force: bool) -> Result<()> {
     sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
         .execute(&mut *tx)
         .await?;
+    // Ghim rõ tenant demo cho mọi cột `tenant_id` dùng default
+    // `app_current_tenant_id()` (mặc định cũ rơi về tenant cũ nhất trong DB).
+    sqlx::query(SEED_TENANT_CONTEXT_SQL)
+        .bind(DEMO_TENANT_ID)
+        .execute(&mut *tx)
+        .await
+        .context("ghim app.tenant_id cho seed")?;
 
     let (tenants,): (i64,) = sqlx::query_as(r#"SELECT count(*) FROM "Tenant""#)
         .fetch_one(&mut *tx)
@@ -147,6 +228,7 @@ pub async fn run(pool: &PgPool, force: bool) -> Result<()> {
     finance_returns(&mut tx).await?;
     advanced_fleet(&mut tx).await?;
     advanced_warehouse(&mut tx).await?;
+    demo_extras(&mut tx).await?;
     system_and_tenant(&mut tx).await?;
 
     tx.commit().await.context("commit seed")?;
@@ -155,7 +237,6 @@ pub async fn run(pool: &PgPool, force: bool) -> Result<()> {
 }
 
 async fn wipe(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
-    // Bảng nào không tồn tại thì bỏ qua: DB cũ có thể thiếu vài bảng phụ.
     for table in WIPE_ORDER {
         let ident = if *table == "Tenant" {
             "\"Tenant\"".to_string()
@@ -194,14 +275,11 @@ async fn roles(
 
     let mut ids = std::collections::HashMap::new();
     for role in Role::ALL {
-        // SUPER_ADMIN là bảng `system_admins`, không phải vai trò tenant.
         if role == Role::SuperAdmin {
             continue;
         }
         let name = role.as_str();
-        // `custom_roles` không có unique (tenant_id, name) — Prisma cũng
-        // findFirst rồi create. Không dùng ON CONFLICT: Postgres không suy ra
-        // được arbiter index và câu lệnh sẽ lỗi.
+
         let existing: Option<String> =
             sqlx::query_scalar("SELECT id FROM custom_roles WHERE name = $1 LIMIT 1")
                 .bind(name)
@@ -251,18 +329,35 @@ async fn users(
     password_hash: &str,
     role_ids: &std::collections::HashMap<&'static str, String>,
 ) -> Result<()> {
-    // 7 tài khoản đăng nhập nhanh, mỗi vai trò một tài khoản.
-    let demo = [
-        ("tenant.admin@smartlogi.vn", "Tenant Admin", "TENANT_ADMIN"),
-        ("manager@warehouse.vn", "WH Manager", "WAREHOUSE_MANAGER"),
-        ("staff@warehouse.vn", "WH Staff", "WAREHOUSE_STAFF"),
-        ("dispatch@logistics.vn", "Log Manager", "LOGISTICS_MANAGER"),
-        ("driver@smartlogi.vn", "Driver User", "DRIVER"),
-        ("client@customer.vn", "Client User", "CUSTOMER_CLIENT"),
-        ("user@smartlogi.vn", "Basic User", "TENANT_USER"),
+    // Mỗi dòng là một tài khoản demo + **danh sách** vai trò: tài khoản nhiều
+    // vai trò cần thiết để thử app switcher (một lần đăng nhập, nhiều app).
+    let demo: [(&str, &str, &[&str]); 9] = [
+        (
+            "tenant.admin@smartlogi.vn",
+            "Tenant Admin",
+            &["TENANT_ADMIN"],
+        ),
+        ("manager@warehouse.vn", "WH Manager", &["WAREHOUSE_MANAGER"]),
+        ("staff@warehouse.vn", "WH Staff", &["WAREHOUSE_STAFF"]),
+        (
+            "dispatch@logistics.vn",
+            "Log Manager",
+            &["LOGISTICS_MANAGER"],
+        ),
+        ("driver@smartlogi.vn", "Driver User", &["DRIVER"]),
+        ("client@customer.vn", "Client User", &["CUSTOMER_CLIENT"]),
+        ("user@smartlogi.vn", "Basic User", &["TENANT_USER"]),
+        ("accountant@smartlogi.vn", "Accountant", &["ACCOUNTANT"]),
+        // Quản lý kho kiêm điều phối: đăng nhập một lần, thấy app Kho, Đóng gói
+        // và Điều phối. Dùng để kiểm tra `apps[]` trong token và app switcher.
+        (
+            "ops.multi@smartlogi.vn",
+            "Ops Multi",
+            &["WAREHOUSE_MANAGER", "LOGISTICS_MANAGER"],
+        ),
     ];
 
-    for (email, full_name, role) in demo {
+    for (email, full_name, role_names) in demo {
         let id: String = sqlx::query_scalar(
             r#"INSERT INTO tenant_users (id, email, password_hash, full_name, status, updated_at)
                VALUES (gen_random_uuid(), $1, $2, $3, 'ACTIVE', now())
@@ -277,7 +372,10 @@ async fn users(
         .await
         .with_context(|| format!("tạo user {email}"))?;
 
-        if let Some(role_id) = role_ids.get(role) {
+        for role in role_names {
+            let Some(role_id) = role_ids.get(role) else {
+                continue;
+            };
             sqlx::query(
                 r#"INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)
                    ON CONFLICT (user_id, role_id) DO NOTHING"#,
@@ -289,8 +387,6 @@ async fn users(
         }
     }
 
-    // ~400 nhân viên: 10 admin, 40 quản lý kho, 100 nhân viên kho,
-    // 20 điều phối, 200 tài xế, 30 người dùng cơ bản.
     sqlx::query(
         r#"INSERT INTO tenant_users (id, email, password_hash, full_name, status, updated_at)
            SELECT gen_random_uuid(),
@@ -311,7 +407,6 @@ async fn users(
     .await
     .context("tạo 400 nhân viên")?;
 
-    // Gán vai trò theo dải số thứ tự (`nv001`..`nv400`).
     sqlx::query(
         r#"INSERT INTO user_roles (user_id, role_id)
            SELECT u.id, r.id
@@ -334,12 +429,11 @@ async fn users(
     .await
     .context("gán vai trò cho nhân viên")?;
 
-    println!("[seed] 7 tài khoản demo + 400 nhân viên");
+    println!("[seed] 9 tài khoản demo + 400 nhân viên");
     Ok(())
 }
 
 async fn warehouses(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
-    // 5 chi nhánh + 5 kho, quản lý lấy từ nhóm WAREHOUSE_MANAGER.
     sqlx::query(
         r#"INSERT INTO branches (id, type, code, name, address, lat, lng, capacity_cbm, manager_id, status, updated_at)
            SELECT gen_random_uuid(),
@@ -380,7 +474,6 @@ async fn warehouses(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
     .await
     .context("tạo kho")?;
 
-    // 5 khu mỗi kho.
     sqlx::query(
         r#"INSERT INTO zones (id, warehouse_id, code, type, updated_at)
            SELECT gen_random_uuid(), w.id, w.code || '-Z' || z.ord,
@@ -393,7 +486,6 @@ async fn warehouses(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
     .await
     .context("tạo zone")?;
 
-    // 10 rack cho mỗi khu STORAGE (2 khu × 5 kho × 10 = 100 rack).
     sqlx::query(
         r#"INSERT INTO racks (id, zone_id, code, aisle, rows, levels, updated_at)
            SELECT gen_random_uuid(), z.id, z.code || '-R' || r,
@@ -406,7 +498,6 @@ async fn warehouses(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
     .await
     .context("tạo rack")?;
 
-    // 5 hàng × 4 tầng = 20 bin mỗi rack.
     sqlx::query(
         r#"INSERT INTO bins (id, rack_id, warehouse_id, barcode, row_index, level_index,
                              max_weight_kg, max_volume_cbm, pos_x, pos_y, pos_z, updated_at)
@@ -466,7 +557,6 @@ async fn catalog_inventory(tx: &mut Transaction<'static, Postgres>) -> Result<()
     .await
     .context("tạo sản phẩm")?;
 
-    // ~1500 dòng tồn: mỗi sản phẩm 3 bin khác nhau.
     sqlx::query(
         r#"INSERT INTO inventory (id, warehouse_id, bin_id, product_id, quantity_on_hand,
                                   quantity_allocated, status, updated_at)
@@ -513,7 +603,6 @@ async fn catalog_inventory(tx: &mut Transaction<'static, Postgres>) -> Result<()
 }
 
 async fn fleet(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
-    // Mỗi user DRIVER có một bản ghi drivers.
     sqlx::query(
         r#"INSERT INTO drivers (id, user_id, license_class, license_expiry, status, updated_at)
            SELECT gen_random_uuid(), u.id,
@@ -565,7 +654,6 @@ async fn clients_orders(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
     .await
     .context("tạo khách hàng")?;
 
-    // Tài khoản customer portal phải trỏ tới một client thật.
     sqlx::query(
         r#"INSERT INTO client_users (id, client_id, email, full_name, status, updated_at)
            SELECT gen_random_uuid(), (SELECT id FROM clients ORDER BY name LIMIT 1),
@@ -578,23 +666,45 @@ async fn clients_orders(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
 
     sqlx::query(
         r#"INSERT INTO orders (id, tracking_code, client_id, status, recipient_name, recipient_phone,
-                               recipient_address, lat, lng, cod_amount, shipping_fee, updated_at)
+                               recipient_address, lat, lng, cod_amount, shipping_fee, created_at, updated_at)
+           WITH slots AS (
+             SELECT d.day_offset, n,
+                    row_number() OVER (ORDER BY d.day_offset, n) AS i,
+                    now() - d.day_offset * interval '1 day'
+                        - (n % 3) * interval '1 hour'
+                        - ((n * 17) % 60) * interval '1 minute' AS created_at
+               FROM generate_series(0, 29) AS d(day_offset)
+               CROSS JOIN LATERAL generate_series(
+                 1,
+                 (ARRAY[22,26,28,24,34,40,30])[1 + d.day_offset % 7]
+               ) AS n
+           )
            SELECT gen_random_uuid(),
                   'TRK-' || lpad(i::text, 8, '0'),
                   (SELECT id FROM clients ORDER BY name LIMIT 1 OFFSET (i % 50)),
-                  (ARRAY['UNASSIGNED','UNASSIGNED','PENDING_PICKUP','IN_TRANSIT','DELIVERED','RETURNED'])[1 + (i - 1) % 6],
+                  CASE
+                    WHEN day_offset = 0 THEN
+                      (ARRAY['UNASSIGNED','PENDING_PICKUP','IN_TRANSIT','DELIVERED'])[1 + (n % 4)::int]
+                    WHEN day_offset <= 2 THEN
+                      (ARRAY['PENDING_PICKUP','IN_TRANSIT','DELIVERED','DELIVERED'])[1 + (n % 4)::int]
+                    WHEN day_offset <= 6 THEN
+                      (ARRAY['IN_TRANSIT','DELIVERED','DELIVERED','RETURNED'])[1 + (n % 4)::int]
+                    ELSE
+                      (ARRAY['DELIVERED','DELIVERED','DELIVERED','RETURNED'])[1 + (n % 4)::int]
+                  END,
                   (ARRAY['Nguyễn Văn An','Trần Thị Bình','Lê Minh Châu','Phạm Quốc Dũng','Hoàng Thu Hà',
-                         'Huỳnh Gia Hân','Vũ Đức Hải','Võ Thị Hạnh','Đặng Trung Hiếu','Bùi Thanh Hoa'])[1 + (i - 1) % 10],
+                         'Huỳnh Gia Hân','Vũ Đức Hải','Võ Thị Hạnh','Đặng Trung Hiếu','Bùi Thanh Hoa'])[1 + ((i - 1) % 10)::int],
                   '09' || lpad((10000000 + i * 137)::text, 8, '0'),
                   (ARRAY['12 Nguyễn Huệ, Quận 1','45 Lê Lợi, Quận 3','88 Cách Mạng Tháng 8, Quận 10',
-                         '21 Phan Xích Long, Phú Nhuận','167 Nguyễn Văn Linh, Quận 7'])[1 + (i - 1) % 5]
+                         '21 Phan Xích Long, Phú Nhuận','167 Nguyễn Văn Linh, Quận 7'])[1 + ((i - 1) % 5)::int]
                     || ', TP. Hồ Chí Minh',
-                  10.762622 + ((i % 30) - 15) * 0.003,
-                  106.660172 + ((i % 30) - 15) * 0.003,
+                  10.762622 + (((i % 30) - 15) * 0.003),
+                  106.660172 + (((i % 30) - 15) * 0.003),
                   (100000 + i * 7919) % 4900000 + 100000,
                   (15000 + i * 1031) % 135000 + 15000,
-                  now()
-             FROM generate_series(1, 600) AS i"#,
+                  created_at,
+                  created_at
+             FROM slots"#,
     )
     .execute(&mut **tx)
     .await
@@ -782,8 +892,6 @@ async fn finance_returns(tx: &mut Transaction<'static, Postgres>) -> Result<()> 
     .await
     .context("tạo lý do trả hàng")?;
 
-    // Tính `row_number()` trong subquery trước: Postgres không cho dùng window
-    // function ngay trong biểu thức `OFFSET`.
     sqlx::query(
         r#"INSERT INTO return_requests (id, return_code, order_id, client_id, reason_id, status,
                                        reason_note, updated_at)
@@ -838,28 +946,14 @@ async fn advanced_fleet(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
     .await
     .context("tạo GPS log")?;
 
-    // `polygon` là PostGIS geometry nên phải dùng ST_SetSRID/ST_GeomFromGeoJSON.
-    for (index, name) in [
-        "Geofence kho Quận 1",
-        "Geofence kho Quận 3",
-        "Geofence kho Quận 10",
-        "Geofence kho Phú Nhuận",
-        "Geofence kho Quận 7",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (name, geojson) in DEMO_GEOFENCES {
         sqlx::query(
             r#"INSERT INTO geofences (id, name, polygon, zone_type, is_active, updated_at)
                VALUES (gen_random_uuid(), $1,
                        ST_SetSRID(ST_GeomFromGeoJSON($2), 4326), 'WAREHOUSE', true, now())"#,
         )
         .bind(name)
-        .bind(format!(
-            r#"{{"type":"Polygon","coordinates":[[[{x},10.70],[{x2},10.70],[{x2},10.80],[{x},10.80],[{x},10.70]]]}}"#,
-            x = 106.60 + index as f64 * 0.01,
-            x2 = 106.65 + index as f64 * 0.01
-        ))
+        .bind(geojson)
         .execute(&mut **tx)
         .await
         .context("tạo geofence")?;
@@ -937,6 +1031,471 @@ async fn advanced_warehouse(tx: &mut Transaction<'static, Postgres>) -> Result<(
     Ok(())
 }
 
+async fn demo_extras(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
+    // Gói dịch vụ + cấu hình tenant để trang /admin/billing, /admin/pricing và
+    // /settings có dữ liệu thật thay vì trạng thái rỗng.
+    sqlx::query(
+        r#"INSERT INTO subscription_plans
+             (id, name, code, price_monthly, max_users, max_warehouses, max_vehicles,
+              features_json, price_currency, description, is_active, updated_at)
+           VALUES
+             (gen_random_uuid(), 'Khởi nghiệp', 'STARTER', 990000, 30, 2, 10,
+              '{"apiKeys":true,"webhooks":false,"aiForecast":false}', 'VND',
+              'Gói cho doanh nghiệp mới bắt đầu số hoá kho vận.', true, now()),
+             (gen_random_uuid(), 'Chuyên nghiệp', 'BUSINESS', 2990000, 500, 20, 200,
+              '{"apiKeys":true,"webhooks":true,"aiForecast":true}', 'VND',
+              'Gói tăng trưởng cho nhà bán hàng đa kho, đa tuyến.', true, now()),
+             (gen_random_uuid(), 'Doanh nghiệp', 'ENTERPRISE', 7900000, 5000, 100, 1000,
+              '{"apiKeys":true,"webhooks":true,"aiForecast":true,"sso":true}', 'VND',
+              'Gói mở rộng cho tập đoàn và đối tác tích hợp riêng.', true, now())"#,
+    )
+    .execute(&mut **tx)
+    .await
+    .context("tạo gói dịch vụ")?;
+
+    let plan_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM subscription_plans WHERE code = 'BUSINESS' LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?;
+    if let Some(plan_id) = plan_id {
+        sqlx::query(
+            r#"UPDATE "Tenant"
+                  SET plan_id = $2,
+                      max_users = 500,
+                      max_warehouses = 20,
+                      max_vehicles = 200,
+                      settings_json = $3,
+                      updated_at = now()
+                WHERE id = $1"#,
+        )
+        .bind(DEMO_TENANT_ID)
+        .bind(plan_id)
+        .bind(
+            r#"{"timezone":"Asia/Ho_Chi_Minh","currency":"VND","locale":"vi-VN","address":"12 Nguyễn Huệ, Quận 1, TP. Hồ Chí Minh","contactName":"Nguyễn Minh Anh","contactEmail":"admin@smartlogi.vn","autoAllocateStrategy":"FIFO","codCutoffHour":17,"lowStockThreshold":20,"notifyChannels":["email","sms"]}"#,
+        )
+        .execute(&mut **tx)
+        .await
+        .context("cập nhật cấu hình tenant")?;
+    }
+
+    sqlx::query(
+        r#"INSERT INTO feature_flags (id, tenant_id, key, enabled, description, updated_at)
+           VALUES
+             (gen_random_uuid(), $1, 'ai_forecast', true, 'Bật dự báo nhu cầu từ dữ liệu đơn hàng', now()),
+             (gen_random_uuid(), $1, 'auto_dispatch', true, 'Gợi ý điều phối chuyến tự động', now()),
+             (gen_random_uuid(), $1, 'cod_reconciliation', true, 'Bật đối soát COD theo ngày', now()),
+             (gen_random_uuid(), $1, 'customer_portal', true, 'Cho phép khách hàng tự tra cứu đơn', now()),
+             (gen_random_uuid(), $1, 'webhook_v2', false, 'Phiên bản webhook mới đang thử nghiệm', now()),
+             (gen_random_uuid(), $1, 'sms_reminder', true, 'Nhắc lịch giao hàng qua SMS', now())"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo feature flag")?;
+
+    sqlx::query(
+        r#"INSERT INTO tenant_settings (id, tenant_id, key, value, description, updated_at)
+           VALUES
+             (gen_random_uuid(), $1, 'timezone', 'Asia/Ho_Chi_Minh', 'Múi giờ vận hành', now()),
+             (gen_random_uuid(), $1, 'currency', 'VND', 'Đơn vị tiền tệ', now()),
+             (gen_random_uuid(), $1, 'locale', 'vi-VN', 'Ngôn ngữ hiển thị', now()),
+             (gen_random_uuid(), $1, 'lowStockThreshold', '20', 'Ngưỡng cảnh báo tồn thấp', now()),
+             (gen_random_uuid(), $1, 'codCutoffHour', '17', 'Giờ chốt đối soát COD', now())"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo tenant settings")?;
+
+    sqlx::query(
+        r#"INSERT INTO shipping_rates
+             (id, name, base_fee, per_km_rate, per_kg_rate, min_fee, service_type, is_active, tenant_id, updated_at)
+           VALUES
+             (gen_random_uuid(), 'Tiêu chuẩn', 24000, 1800, 3500, 30000, 'STANDARD', true, $1, now()),
+             (gen_random_uuid(), 'Nhanh', 48000, 3600, 5000, 60000, 'EXPRESS', true, $1, now()),
+             (gen_random_uuid(), 'Trong ngày', 96000, 6000, 9000, 120000, 'SAME_DAY', true, $1, now())"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo bảng giá vận chuyển")?;
+
+    sqlx::query(
+        r#"INSERT INTO notification_templates
+             (id, code, name, channel, subject, body, variables, is_active, updated_at)
+           VALUES
+             (gen_random_uuid(), 'ORDER_CREATED', 'Đơn mới', 'EMAIL', 'Đơn {{trackingCode}} đã được tạo',
+              'Xin chào {{recipientName}}, đơn {{trackingCode}} đang được chuẩn bị.', '["trackingCode","recipientName"]', true, now()),
+             (gen_random_uuid(), 'ORDER_DELIVERED', 'Giao thành công', 'SMS', NULL,
+              'Đơn {{trackingCode}} đã giao thành công. Cảm ơn bạn đã sử dụng SmartLogi.', '["trackingCode"]', true, now()),
+             (gen_random_uuid(), 'SOS_ALERT', 'Cảnh báo SOS', 'PUSH', 'Cảnh báo khẩn từ tài xế',
+              'Tài xế {{driverName}} gửi cảnh báo trên chuyến {{tripCode}}.', '["driverName","tripCode"]', true, now())"#,
+    )
+    .execute(&mut **tx)
+    .await
+    .context("tạo mẫu thông báo")?;
+
+    sqlx::query(
+        r#"INSERT INTO system_settings (id, key, value, description, updated_at)
+           VALUES
+             (gen_random_uuid(), 'platform_name', 'SmartLogi', 'Tên nền tảng', now()),
+             (gen_random_uuid(), 'support_email', 'support@smartlogi.vn', 'Email hỗ trợ khách hàng', now()),
+             (gen_random_uuid(), 'default_currency', 'VND', 'Tiền tệ mặc định', now())"#,
+    )
+    .execute(&mut **tx)
+    .await
+    .context("tạo system settings")?;
+
+    // Ca làm việc: một ca đang mở của tenant admin + lịch sử ca đã đóng.
+    sqlx::query(
+        r#"INSERT INTO staff_shifts
+             (id, warehouse_id, staff_id, shift_start, shift_end, status, created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), w.id, u.id, now() - interval '2 hours', NULL, 'OPEN',
+                  now() - interval '2 hours', now(), $1
+             FROM (SELECT id FROM warehouses ORDER BY code LIMIT 1) w
+             JOIN (SELECT id FROM tenant_users WHERE email = 'tenant.admin@smartlogi.vn' LIMIT 1) u ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo ca đang mở")?;
+
+    sqlx::query(
+        r#"INSERT INTO staff_shifts
+             (id, warehouse_id, staff_id, shift_start, shift_end, status, created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), w.id, u.id,
+                  now() - (g.n * interval '1 day') - interval '8 hours',
+                  now() - (g.n * interval '1 day') - interval '1 hour',
+                  'CLOSED', now() - (g.n * interval '1 day') - interval '8 hours', now(), $1
+             FROM generate_series(1, 12) AS g(n)
+             JOIN LATERAL (
+               SELECT id FROM warehouses ORDER BY code LIMIT 1 OFFSET (g.n % 5)
+             ) w ON true
+             JOIN LATERAL (
+               SELECT id FROM tenant_users
+                WHERE email IN ('manager@warehouse.vn','staff@warehouse.vn','ops.multi@smartlogi.vn')
+                ORDER BY email LIMIT 1 OFFSET (g.n % 3)
+             ) u ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo lịch sử ca")?;
+
+    sqlx::query(
+        r#"INSERT INTO equipment_checkout
+             (id, warehouse_id, equipment_code, staff_id, checked_out_at, returned_at, status,
+              created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), w.id, 'SCAN-' || lpad((10 + g.n)::text, 3, '0'), u.id,
+                  now() - (g.n % 4) * interval '1 day' - interval '2 hours',
+                  CASE WHEN g.n % 3 = 0 THEN NULL ELSE now() - (g.n % 4) * interval '1 day' END,
+                  CASE WHEN g.n % 3 = 0 THEN 'OUT' ELSE 'RETURNED' END,
+                  now() - (g.n % 4) * interval '1 day' - interval '2 hours', now(), $1
+             FROM generate_series(1, 15) AS g(n)
+             JOIN LATERAL (
+               SELECT id FROM warehouses ORDER BY code LIMIT 1 OFFSET (g.n % 5)
+             ) w ON true
+             JOIN LATERAL (
+               SELECT id FROM tenant_users
+                WHERE email IN ('manager@warehouse.vn','staff@warehouse.vn','tenant.admin@smartlogi.vn')
+                ORDER BY email LIMIT 1 OFFSET (g.n % 3)
+             ) u ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo phiếu thiết bị")?;
+
+    // Wave picking + gắn tác vụ vào wave để màn Soạn hàng có dữ liệu.
+    sqlx::query(
+        r#"INSERT INTO wave_picking
+             (id, warehouse_id, wave_number, status, total_orders, total_items, created_by,
+              created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), w.id, 'WAV-' || lpad(g.n::text, 4, '0'),
+                  CASE WHEN g.n % 2 = 0 THEN 'READY' ELSE 'ALLOCATING' END,
+                  3 + g.n % 6, 8 + g.n * 3, u.id,
+                  now() - (9 - g.n) * interval '6 hours', now(), $1
+             FROM generate_series(1, 8) AS g(n)
+             JOIN LATERAL (
+               SELECT id FROM warehouses ORDER BY code LIMIT 1 OFFSET (g.n % 5)
+             ) w ON true
+             JOIN LATERAL (
+               SELECT id FROM tenant_users WHERE email = 'tenant.admin@smartlogi.vn' LIMIT 1
+             ) u ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo wave")?;
+
+    sqlx::query(
+        r#"UPDATE tasks
+              SET wave_id = (
+                    SELECT w.id FROM wave_picking w
+                     ORDER BY w.wave_number
+                    OFFSET (abs(hashtext(tasks.id)) % 8) LIMIT 1
+                  ),
+                  updated_at = now()
+            WHERE wave_id IS NULL AND abs(hashtext(tasks.id)) % 4 <> 0"#,
+    )
+    .execute(&mut **tx)
+    .await
+    .context("gắn tác vụ vào wave")?;
+
+    sqlx::query(
+        r#"INSERT INTO task_items (id, task_id, product_id, quantity, tenant_id, updated_at)
+           SELECT gen_random_uuid(), t.id, t.product_id, t.quantity_requested, $1, now()
+             FROM tasks t WHERE t.product_id IS NOT NULL"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo dòng tác vụ")?;
+
+    sqlx::query(
+        r#"WITH picked AS (
+             SELECT id, row_number() OVER (ORDER BY created_at DESC)::int AS n
+               FROM orders
+              WHERE status IN ('IN_TRANSIT','DELIVERED')
+              ORDER BY created_at DESC
+              LIMIT 30
+           )
+           INSERT INTO pack_station_logs
+             (id, warehouse_id, order_id, weight_grams, dimension_cm, device_id, created_at, tenant_id)
+           SELECT gen_random_uuid(), w.id, p.id,
+                  500 + (p.n * 137) % 9000,
+                  (15 + p.n % 20) || 'x' || (10 + p.n % 15) || 'x' || (8 + p.n % 10) || ' cm',
+                  'PACK-DEV-0' || (1 + p.n % 3),
+                  now() - (p.n % 12) * interval '1 hour' - ((p.n * 7) % 60) * interval '1 minute',
+                  $1
+             FROM picked p
+             JOIN LATERAL (
+               SELECT id FROM warehouses ORDER BY code LIMIT 1 OFFSET (p.n % 5)
+             ) w ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo nhật ký đóng gói")?;
+
+    sqlx::query(
+        r#"INSERT INTO sos_alerts
+             (id, driver_id, trip_id, message, status, created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), t.driver_id, t.id,
+                  (ARRAY['Xe gặp sự cố lốp','Khách từ chối nhận hàng','Tắc đường kéo dài',
+                         'Hỏng động cơ','Cần hỗ trợ giao lại'])[1 + (t.n % 5)::int],
+                  (ARRAY['OPEN','ACKNOWLEDGED','RESOLVED'])[1 + (t.n % 3)::int],
+                  now() - t.n * interval '7 hours', now() - t.n * interval '7 hours', $1
+             FROM (
+               SELECT id, driver_id, row_number() OVER (ORDER BY trip_code)::int AS n
+                 FROM trips WHERE driver_id IS NOT NULL ORDER BY trip_code LIMIT 6
+             ) t"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo cảnh báo SOS")?;
+
+    sqlx::query(
+        r#"WITH trip_list AS (
+             SELECT id, row_number() OVER (ORDER BY trip_code)::int AS n
+               FROM trips ORDER BY trip_code LIMIT 20
+           ), stop_orders AS (
+             SELECT id, recipient_address, row_number() OVER (ORDER BY tracking_code)::int AS n
+               FROM orders WHERE recipient_address IS NOT NULL
+               ORDER BY tracking_code LIMIT 60
+           )
+           INSERT INTO trip_stops
+             (id, trip_id, order_id, stop_type, sequence, location, address, status,
+              planned_eta, actual_arrival_time, created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), t.id, o.id, 'DELIVERY', s.seq,
+                  'Điểm giao ' || s.seq, o.recipient_address,
+                  CASE WHEN s.seq = 1 AND t.n % 3 = 0 THEN 'ARRIVED' ELSE 'PENDING' END,
+                  now() + (t.n + s.seq) * interval '1 hour',
+                  CASE WHEN s.seq = 1 AND t.n % 3 = 0 THEN now() - interval '20 minutes' END,
+                  now(), now(), $1
+             FROM trip_list t
+             CROSS JOIN generate_series(1, 3) AS s(seq)
+             JOIN stop_orders o ON o.n = ((t.n - 1) * 3 + s.seq - 1) % 60 + 1"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo điểm dừng chuyến")?;
+
+    sqlx::query(
+        r#"INSERT INTO route_optimization_jobs
+             (id, status, payload, result, created_at, completed_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(),
+                  CASE WHEN g.n % 4 = 0 THEN 'FAILED' WHEN g.n % 5 = 0 THEN 'PENDING' ELSE 'COMPLETED' END,
+                  '{"tripId":null,"orderIds":[]}',
+                  CASE WHEN g.n % 4 = 0 THEN NULL ELSE '{"tripId":null,"routes":[]}' END,
+                  now() - g.n * interval '1 day',
+                  CASE WHEN g.n % 4 = 0 THEN NULL
+                       ELSE now() - g.n * interval '1 day' + interval '2 minutes' END,
+                  now(), $1
+             FROM generate_series(1, 8) AS g(n)"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo job tối ưu tuyến")?;
+
+    sqlx::query(
+        r#"INSERT INTO return_inspections
+             (id, return_request_id, inspector_id, condition, damage_notes, images_json,
+              approved_refund, warehouse_id, bin_id, created_at, tenant_id)
+           SELECT gen_random_uuid(), rr.id, u.id,
+                  CASE WHEN rr.n % 2 = 0 THEN 'GOOD' ELSE 'DAMAGED' END,
+                  CASE WHEN rr.n % 2 = 0 THEN NULL ELSE 'Móp góc kiện hàng' END,
+                  '[]',
+                  CASE WHEN rr.n % 2 = 0 THEN 120000 ELSE 45000 END,
+                  w.id, b.id,
+                  now() - (rr.n % 3) * interval '1 day', $1
+             FROM (
+               SELECT id, row_number() OVER (ORDER BY id)::int AS n
+                 FROM return_requests
+                WHERE status IN ('RECEIVED','INSPECTED')
+                LIMIT 5
+             ) rr
+             JOIN LATERAL (
+               SELECT id FROM tenant_users WHERE email = 'manager@warehouse.vn' LIMIT 1
+             ) u ON true
+             JOIN LATERAL (
+               SELECT id FROM warehouses ORDER BY code LIMIT 1 OFFSET (rr.n % 5)
+             ) w ON true
+             JOIN LATERAL (
+               SELECT id FROM bins WHERE warehouse_id = w.id ORDER BY barcode LIMIT 1
+             ) b ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo kết quả kiểm hàng trả")?;
+
+    sqlx::query(
+        r#"INSERT INTO refunds
+             (id, return_request_id, invoice_id, amount, method, status, transaction_id,
+              processed_at, created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), rr.id, NULL, 50000 + rr.n * 10000, 'ORIGINAL', 'PROCESSED',
+                  'RFD-' || lpad(rr.n::text, 6, '0'),
+                  now() - interval '1 day', now() - interval '2 day', now(), $1
+             FROM (
+               SELECT id, row_number() OVER (ORDER BY id)::int AS n
+                 FROM return_requests WHERE status = 'INSPECTED' LIMIT 2
+             ) rr"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo hoàn tiền")?;
+
+    sqlx::query(
+        r#"INSERT INTO client_webhooks
+             (id, client_id, url, events, secret_token, is_active, created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(), (SELECT id FROM clients ORDER BY name LIMIT 1),
+                  'https://hooks.demo.smartlogi.vn/orders',
+                  '["order.created","order.updated","return.requested"]',
+                  'whsec_demo_order_events', true,
+                  now() - interval '5 days', now(), $1"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo webhook mẫu")?;
+
+    if let Some(client_raw) = seed_api_key("SEED_CLIENT_API_KEY", "client API key") {
+        let client_hash = crate::auth::hash_api_key(&client_raw);
+        sqlx::query(
+            r#"INSERT INTO client_api_keys
+                 (id, client_id, key_hash, name, scopes, created_at, updated_at)
+               SELECT gen_random_uuid(), (SELECT id FROM clients ORDER BY name LIMIT 1),
+                      $1, 'Tích hợp ERP khách hàng', ARRAY['orders:read','returns:read'],
+                      now() - interval '10 days', now()
+               ON CONFLICT (key_hash) DO NOTHING"#,
+        )
+        .bind(&client_hash)
+        .execute(&mut **tx)
+        .await
+        .context("tạo client api key")?;
+    }
+
+    if let Some(tenant_raw) = seed_api_key("SEED_TENANT_API_KEY", "tenant API key") {
+        let tenant_hash = crate::auth::hash_api_key(&tenant_raw);
+        sqlx::query(
+            r#"INSERT INTO tenant_api_keys
+                 (id, tenant_id, key_hash, name, scopes, created_at, updated_at)
+               VALUES (gen_random_uuid(), $1, $2,
+                       'Tích hợp ERP nội bộ',
+                       ARRAY['orders:read','orders:create','inventory:read','trips:read'],
+                       now() - interval '12 days', now())
+               ON CONFLICT (key_hash) DO NOTHING"#,
+        )
+        .bind(DEMO_TENANT_ID)
+        .bind(&tenant_hash)
+        .execute(&mut **tx)
+        .await
+        .context("tạo tenant api key")?;
+    }
+
+    sqlx::query(
+        r#"INSERT INTO ai_feedbacks
+             (id, model_id, resource_type, resource_id, ai_prediction, human_corrected,
+              confidence, is_used_for_train, created_at, updated_at, tenant_id)
+           SELECT gen_random_uuid(),
+                  (SELECT id FROM ai_models WHERE type = 'DEMAND_FORECAST' ORDER BY updated_at DESC LIMIT 1),
+                  'ORDER', o.tracking_code, '18 đơn', '20 đơn', 0.86, g.n % 4 = 0,
+                  now() - g.n * interval '1 day', now(), $1
+             FROM generate_series(1, 12) AS g(n)
+             JOIN LATERAL (
+               SELECT tracking_code FROM orders ORDER BY tracking_code LIMIT 1 OFFSET g.n
+             ) o ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo phản hồi AI")?;
+
+    sqlx::query(
+        r#"INSERT INTO api_usage_daily (id, tenant_id, date, endpoint, method, count)
+           SELECT gen_random_uuid(), $1, (current_date - d)::timestamp,
+                  (ARRAY['/api/v1/orders','/api/v1/inventory','/api/v1/trips'])[1 + e],
+                  (ARRAY['GET','POST','GET'])[1 + e],
+                  80 + d * 17 + e * 11
+             FROM generate_series(0, 6) AS d
+             CROSS JOIN generate_series(0, 2) AS e"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo thống kê API")?;
+
+    sqlx::query(
+        r#"INSERT INTO system_audit_logs
+             (id, tenant_id, actor_id, actor_email, action, resource_type, resource_id,
+              old_values, new_values, ip_address, created_at)
+           SELECT gen_random_uuid(), $1, a.id, a.email,
+                  (ARRAY['TENANT_UPDATED','PLAN_UPDATED','API_KEY_CREATED','ORDER_STATUS_CHANGED','USER_ROLE_UPDATED'])[1 + (g.n % 5)],
+                  (ARRAY['Tenant','SubscriptionPlan','ApiKey','Order','TenantUser'])[1 + (g.n % 5)],
+                  (ARRAY['demo-logistics-vn','BUSINESS','Tích hợp ERP nội bộ','TRK-00000001','tenant.admin@smartlogi.vn'])[1 + (g.n % 5)],
+                  '{"status":"before"}', '{"status":"after"}', '127.0.0.1',
+                  now() - g.n * interval '7 hours'
+             FROM generate_series(1, 30) AS g(n)
+             JOIN LATERAL (
+               SELECT id, email FROM tenant_users WHERE email = 'tenant.admin@smartlogi.vn' LIMIT 1
+             ) a ON true"#,
+    )
+    .bind(DEMO_TENANT_ID)
+    .execute(&mut **tx)
+    .await
+    .context("tạo audit log")?;
+
+    println!(
+        "[seed] gói dịch vụ, cấu hình, ca, thiết bị, wave, đóng gói, SOS, trả hàng, webhook, audit"
+    );
+    Ok(())
+}
+
 async fn system_and_tenant(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
     let super_password = seed_password("SEED_SUPER_ADMIN_PASSWORD")?;
     let super_hash = tokio::task::spawn_blocking(move || bcrypt::hash(super_password, 10))
@@ -955,8 +1514,6 @@ async fn system_and_tenant(tx: &mut Transaction<'static, Postgres>) -> Result<()
     .await
     .context("tạo super admin")?;
 
-    // Gắn vào 7 tài khoản demo để badge trên nav có số ngay khi đăng nhập thử
-    // (tài khoản seed ngẫu nhiên thì không ai đăng nhập để thấy).
     sqlx::query(
         r#"INSERT INTO notifications (id, user_id, type, title, body, is_read, created_at)
            SELECT gen_random_uuid(), u.id,
@@ -992,7 +1549,6 @@ async fn system_and_tenant(tx: &mut Transaction<'static, Postgres>) -> Result<()
     Ok(())
 }
 
-/// Tập bảng seed đã ghi — dùng trong test để bắt lỗi gõ sai tên bảng.
 #[cfg(test)]
 fn seeded_tables() -> std::collections::HashSet<&'static str> {
     WIPE_ORDER.iter().copied().collect()
@@ -1004,13 +1560,11 @@ mod tests {
 
     #[test]
     fn password_is_never_hardcoded() {
-        // Ghép chuỗi để chính test không chứa mật khẩu literal (nếu không,
-        // `contains` luôn đúng và test vô nghĩa).
         let banned = [
             ["Tenant", "@", "12345"].concat(),
             ["SuperAdmin", "@", "12345"].concat(),
         ];
-        // Chỉ soi phần code (bỏ khối test này).
+
         let source = include_str!("seed.rs");
         let code = source
             .split_once("#[cfg(test)]")
@@ -1031,5 +1585,85 @@ mod tests {
     fn wipe_list_has_no_duplicates() {
         let tables = seeded_tables();
         assert_eq!(tables.len(), WIPE_ORDER.len());
+    }
+
+    #[test]
+    fn api_keys_are_seeded_as_sha256_not_md5() {
+        let source = include_str!("seed.rs");
+        let code = source
+            .split_once("#[cfg(test)]")
+            .map(|(code, _)| code)
+            .unwrap_or(source);
+        assert!(!code.contains("md5("), "seed không được tạo hash md5 nữa");
+        assert!(code.contains("hash_api_key"));
+        assert!(code.contains("SEED_TENANT_API_KEY"));
+        assert!(code.contains("SEED_CLIENT_API_KEY"));
+        assert!(code.contains("APP_ENV"));
+    }
+
+    #[test]
+    fn seed_pins_demo_tenant_instead_of_relying_on_default() {
+        let source = include_str!("seed.rs");
+        let code = source
+            .split_once("#[cfg(test)]")
+            .map(|(code, _)| code)
+            .unwrap_or(source);
+        assert!(SEED_TENANT_CONTEXT_SQL.contains("app.tenant_id"));
+        assert!(
+            code.contains("SEED_TENANT_CONTEXT_SQL"),
+            "run() phải ghim app.tenant_id = DEMO_TENANT_ID"
+        );
+        assert!(
+            code.contains(".bind(DEMO_TENANT_ID)\n        .execute(&mut *tx)"),
+            "UDF ghim tenant phải bind đúng DEMO_TENANT_ID"
+        );
+        assert!(
+            code.contains("ARRAY['orders:read','orders:create','inventory:read','trips:read']"),
+            "tenant key seed có scope dùng được route đơn/tồn/chuyến"
+        );
+    }
+
+    #[test]
+    fn demo_geofences_are_valid_and_non_overlapping() {
+        let mut bounds: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+        for (name, raw) in DEMO_GEOFENCES {
+            let value: serde_json::Value =
+                serde_json::from_str(raw).expect("geofence seed phải là JSON hợp lệ");
+            assert_eq!(value["type"], "Polygon", "{name}: phải là Polygon");
+            let ring = value["coordinates"][0]
+                .as_array()
+                .expect("polygon phải có ring");
+            assert!(ring.len() >= 4, "{name}: ring phải có ít nhất 4 điểm");
+            let first = &ring[0];
+            let last = ring.last().expect("ring có phần tử");
+            assert_eq!(first, last, "{name}: ring phải khép kín");
+
+            let (mut min_lng, mut max_lng, mut min_lat, mut max_lat) =
+                (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+            for point in ring {
+                let lng = point[0].as_f64().expect("lng");
+                let lat = point[1].as_f64().expect("lat");
+                min_lng = min_lng.min(lng);
+                max_lng = max_lng.max(lng);
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+            }
+            bounds.push(((*name).to_string(), min_lng, max_lng, min_lat, max_lat));
+        }
+
+        for i in 0..bounds.len() {
+            for j in (i + 1)..bounds.len() {
+                let (_, a_min_lng, a_max_lng, a_min_lat, a_max_lat) = &bounds[i];
+                let (_, b_min_lng, b_max_lng, b_min_lat, b_max_lat) = &bounds[j];
+                let overlaps_lng = a_min_lng < b_max_lng && b_min_lng < a_max_lng;
+                let overlaps_lat = a_min_lat < b_max_lat && b_min_lat < a_max_lat;
+                assert!(
+                    !(overlaps_lng && overlaps_lat),
+                    "geofence seed {} và {} chồng lấn nhau",
+                    bounds[i].0,
+                    bounds[j].0
+                );
+            }
+        }
     }
 }

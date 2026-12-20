@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Toast: thông báo ngắn, tự tắt sau 4 giây.
 //!
 //! Không dùng crate ngoài. `set_timeout` của `leptos` là WASM-safe và tự huỷ
@@ -6,6 +20,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::icon::{Icon, IconName};
 use crate::tone::StatusTone;
 
 /// Một thông báo.
@@ -100,18 +115,19 @@ pub fn ToastHost(toasts: Toasts) -> impl IntoView {
                         view! {
                             <div
                                 class=format!(
-                                    "pointer-events-auto flex items-start justify-between gap-3 rounded-md border border-line px-3 py-2 text-[12px] shadow-floating {tone_class}",
+                                    "sl-toast pointer-events-auto flex items-start justify-between gap-3 rounded-[12px] border border-line px-4 py-3.5 text-[13px] shadow-floating {tone_class}",
                                 )
                                 role="status"
                             >
                                 <span>{item.message}</span>
                                 <button
                                     type="button"
-                                    class="shrink-0 text-[14px] leading-none opacity-60 hover:opacity-100"
+                                    class="sl-icon-btn flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] opacity-75 hover:opacity-100"
                                     aria-label="Đóng thông báo"
+                                    title="Đóng thông báo"
                                     on:click=move |_| toasts.dismiss(dismiss_id)
                                 >
-                                    "×"
+                                    <Icon name=IconName::Close class="h-3.5 w-3.5" />
                                 </button>
                             </div>
                         }

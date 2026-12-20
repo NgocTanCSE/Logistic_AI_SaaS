@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Nhận điểm GPS từ thiết bị — thay `backend/gps-ingestion-service` (Go).
 //!
 //! Giữ nguyên hợp đồng hiện có:
@@ -236,26 +250,9 @@ pub async fn find_tenant_for(
         return None;
     }
 
-    let schemas: Vec<(String,)> =
-        match sqlx::query_as(r#"SELECT "db_schema_name" FROM "Tenant" WHERE "deleted_at" IS NULL"#)
-            .fetch_all(pool)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::error!(error = %error, "service: không đọc được danh sách tenant");
-                return None;
-            }
-        };
-
-    // Tra tenant **phải** bật `bypass_rls`: đây là truy vấn trên danh sách schema
-    // mà ta chưa biết tenant nào, nên không thể đặt `app.tenant_id` trước. Role
-    // ứng dụng (`smartlogi_app`) là NOBYPASSRLS còn bảng nghiệp vụ `FORCE ROW
-    // LEVEL SECURITY`, nên nếu để trống GUC thì `tenant_id = NULL` và **mọi**
-    // schema trả 0 dòng — GPS và webhook lặng lẽ bỏ toàn bộ dữ liệu.
-    //
-    // Bản Go cũ tra tenant trong `withPlatform` (bypass) đúng như vậy. Cờ đặt
-    // transaction-local nên không rò sang request khác qua pool.
+    // Mọi tenant dùng chung schema `public` + RLS. Tra tenant cho service
+    // (GPS/webhook) chưa biết `app.tenant_id` nên phải bật bypass RLS trong
+    // transaction ngắn; cờ transaction-local nên không rò sang request khác.
     let mut tx = match pool.begin().await {
         Ok(tx) => tx,
         Err(error) => {
@@ -272,36 +269,26 @@ pub async fn find_tenant_for(
         return None;
     }
 
-    let mut found = None;
-    for (schema,) in schemas {
-        let Ok(schema) = infra::safe_schema_name(&schema) else {
-            tracing::warn!(raw = %schema, "gps: bỏ qua schema không hợp lệ");
-            continue;
-        };
-
-        let query =
-            format!("SELECT tenant_id::text FROM \"{schema}\".{table} WHERE {column} = $1 LIMIT 1");
-        match sqlx::query(&query)
-            .bind(value)
-            .fetch_optional(&mut *tx)
-            .await
-        {
-            Ok(Some(row)) => {
-                let tenant_id: String = row
-                    .try_get::<String, _>("tenant_id")
-                    .unwrap_or_else(|_| String::new());
-                found = Some(TenantTarget { tenant_id, schema });
-                break;
-            }
-            Ok(None) => continue,
-            Err(error) => {
-                // Schema chưa có bảng này (tenant mới provision một phần) là bình
-                // thường; nhưng lỗi quyền/quá tải cần thấy được, không chỉ debug.
-                tracing::warn!(%schema, error = %error, "gps: bỏ qua schema không đọc được");
-                continue;
-            }
+    let query =
+        format!("SELECT tenant_id::text FROM public.\"{table}\" WHERE \"{column}\" = $1 LIMIT 1");
+    let found = match sqlx::query(&query)
+        .bind(value)
+        .fetch_optional(&mut *tx)
+        .await
+    {
+        Ok(Some(row)) => {
+            let tenant_id: String = row.try_get("tenant_id").unwrap_or_default();
+            Some(TenantTarget {
+                tenant_id,
+                schema: "public".to_string(),
+            })
         }
-    }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%table, %column, error = %error, "service: không tra được tenant");
+            None
+        }
+    };
 
     let _ = tx.rollback().await;
     found

@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Đơn hàng + trả hàng.
 //!
 //! Bám controller `orders` + `returns` của bản Nest cũ:
@@ -6,8 +20,8 @@
 //! - ghi outbox **trong cùng transaction** (bảng platform `public.outbox_events`)
 //!   để không có event cho thay đổi đã rollback.
 //!
-//! `POST /orders/bulk/upload` cần đọc Excel/CSV (multipart + thư viện đọc file)
-//! nên **chưa port**, vẫn 501 qua contract router — gói B9b.
+//! `POST /orders/bulk/upload` (CSV/Excel multipart) được xử lý ở
+//! `tenant_upload.rs` cùng luồng kiểm cột và ghi đơn.
 
 use axum::{
     extract::{Path, Query, State},
@@ -20,7 +34,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Postgres, Row};
 
-use crate::{auth::AuthUser, error::ApiError, routes::support::cell, state::AppState};
+use crate::{
+    auth::AuthUser,
+    error::ApiError,
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::cell,
+    },
+    state::AppState,
+};
 
 use infra::{DbTime, TenantTx};
 
@@ -103,7 +126,6 @@ fn iso_at(value: DbTime) -> Value {
     Value::String(value.to_rfc3339())
 }
 
-/// `(id, product_id, sku, name, quantity, returned_quantity, weight_kg, volume_cbm)`.
 type ItemRow = (
     String,
     String,
@@ -118,11 +140,8 @@ type ItemRow = (
     DbTime,
 );
 
-/// `(id, status, location, description, timestamp)`.
 type EventRow = (String, String, Option<String>, String, DbTime);
 
-/// `(tracking_code, status, recipient_name, recipient_address, lat, lng, eta,
-/// driver_id, driver_name, driver_phone)`.
 type LiveOrderRow = (
     String,
     String,
@@ -136,11 +155,8 @@ type LiveOrderRow = (
     Option<String>,
 );
 
-/// `(tracking_code, status, promised_at, actual_at)`.
 type SlaRow = (String, String, Option<DbTime>, Option<DbTime>);
 
-/// `(id, product_id, quantity_requested, quantity_approved, condition,
-/// unit_refund_amount, notes)`.
 type ReturnItemRow = (
     String,
     String,
@@ -151,7 +167,6 @@ type ReturnItemRow = (
     Option<String>,
 );
 
-/// `(id, condition, damage_notes, images_json, approved_refund, created_at)`.
 type InspectionRow = (
     String,
     String,
@@ -161,7 +176,6 @@ type InspectionRow = (
     DbTime,
 );
 
-/// `(id, amount, method, status, transaction_id, processed_at, created_at)`.
 type RefundRow = (
     String,
     f64,
@@ -172,7 +186,6 @@ type RefundRow = (
     DbTime,
 );
 
-/// `(id, code, name, description, created_at, updated_at)`.
 type ReasonRow = (
     String,
     String,
@@ -185,7 +198,6 @@ type ReasonRow = (
     Option<DbTime>,
 );
 
-/// Các cột đọc của một đơn, giữ đúng shape Prisma trả cho portal.
 const ORDER_SELECT: &str = "o.id, o.tracking_code, o.client_id, o.client_order_ref, o.status, \
      o.recipient_name, o.recipient_phone, o.recipient_address, \
      o.lat::float8 AS lat, o.lng::float8 AS lng, \
@@ -196,8 +208,6 @@ const ORDER_SELECT: &str = "o.id, o.tracking_code, o.client_id, o.client_order_r
      o.created_at, o.updated_at, o.deleted_at";
 
 fn order_json(row: &PgRow) -> Result<Value, ApiError> {
-    // Đọc theo kiểu thật của cột: bảng có TIMESTAMP và FLOAT8, nên decode cứng
-    // sang TEXT làm cả danh sách trả 500 dù dữ liệu tốt.
     let read = |column: &str| -> Result<Value, ApiError> { cell(row, column) };
 
     let value = json!({
@@ -249,8 +259,6 @@ fn order_items_json(items: Vec<ItemRow>) -> Value {
                     volume,
                     created_at,
                 )| {
-                    // Nest `items: { include: { product: { select: {...} } } }` trả
-                    // row `order_items` đầy đủ + `product` rút gọn.
                     json!({
                         "id": id,
                         "tenantId": tenant_id,
@@ -334,10 +342,7 @@ async fn load_events(
     ))
 }
 
-/// Ghi outbox **trong cùng transaction** với thay đổi nghiệp vụ. Bảng là
-/// platform nên phải ghi đích danh `public` — `search_path` đang trỏ schema
-/// tenant, để trống sẽ ghi vào bản sao của tenant và dispatcher không thấy.
-async fn enqueue_outbox(
+pub(crate) async fn enqueue_outbox(
     tx: &mut sqlx::Transaction<'static, Postgres>,
     tenant_id: &str,
     topic: &str,
@@ -352,7 +357,7 @@ async fn enqueue_outbox(
     sqlx::query(
         r#"INSERT INTO public."outbox_events"
              ("id", "tenant_id", "channel", "topic", "payload", "status", "attempts", "created_at", "updated_at")
-           VALUES ($1, $2, 'KAFKA', $3, $4, 'PENDING', 0, now(), now())"#,
+           VALUES ($1, $2, 'EVENT', $3, $4, 'PENDING', 0, now(), now())"#,
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(tenant)
@@ -383,8 +388,6 @@ async fn write_event(
     Ok(())
 }
 
-/// Mã tracking công khai: `SLG-YYYYMMDD-XXXXXX`, 6 ký tự Crockford base32.
-/// Khách chỉ có mã này để tra cứu nên phải không đoán được.
 fn generate_tracking_code() -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let bytes = uuid::Uuid::new_v4().into_bytes();
@@ -397,10 +400,9 @@ fn generate_tracking_code() -> String {
     format!("SLG-{}-{suffix}", DbTime::now().format("%Y%m%d"))
 }
 
-/// `RMA-YYYYMMDD-8 hex`, như `generateReturnCode` của Nest.
 fn generate_return_code() -> String {
     let hex = uuid::Uuid::new_v4().simple().to_string();
-    format!("RMA-{}-{}", DbTime::now().format("%Y%m%d"), &hex[..8])
+    format!("RET-{}", &hex[..8])
 }
 
 #[derive(Debug, Deserialize)]
@@ -588,8 +590,10 @@ async fn create_order(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateOrderBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::OrdersCreate)?;
     if body.items.is_empty() {
         return Err(ApiError::BadRequest(
@@ -613,8 +617,6 @@ async fn create_order(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Mọi sản phẩm phải tồn tại trong tenant; thiếu một cái là từ chối cả đơn
-    // thay vì tạo đơn thiếu dòng.
     for item in &body.items {
         let exists: Option<String> =
             sqlx::query_scalar("SELECT id FROM products WHERE id = $1 AND deleted_at IS NULL")
@@ -661,6 +663,20 @@ async fn create_order(
     }
 
     write_event(tx, &order_id, "NEW", "Order created via API").await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_CREATED", "Order")
+            .with_resource(&order_id)
+            .with_new(json!({
+                "trackingCode": &tracking_code,
+                "status": "NEW",
+                "clientId": &body.client_id,
+                "recipientName": body.recipient_name.trim(),
+                "codAmount": body.cod_amount.unwrap_or(0.0).max(0.0),
+            })),
+    )
+    .await?;
 
     let mut value = order_json(&row)?;
     enqueue_outbox(
@@ -709,9 +725,11 @@ async fn update_order(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateOrderBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::OrdersCreate)?;
 
     let mut guard = guard(&tx).await?;
@@ -739,6 +757,20 @@ async fn update_order(
 
     let row = row.ok_or(ApiError::NotFound)?;
     let value = order_json(&row)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_UPDATED", "Order")
+            .with_resource(&id)
+            .with_new(json!({
+                "recipientName": value.get("recipientName"),
+                "recipientPhone": value.get("recipientPhone"),
+                "recipientAddress": value.get("recipientAddress"),
+                "codAmount": value.get("codAmount"),
+                "shippingFee": value.get("shippingFee"),
+                "notes": value.get("notes"),
+            })),
+    )
+    .await?;
     enqueue_outbox(tx, &user.0.tenant_id, "order.updated", &value).await?;
     Ok(Json(value))
 }
@@ -747,12 +779,21 @@ async fn cancel_order(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::OrdersCreate)?;
 
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
+
+    let previous: Option<String> =
+        sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND deleted_at IS NULL")
+            .bind(&id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let previous = previous.ok_or(ApiError::NotFound)?;
 
     let row: Option<PgRow> = sqlx::query(&format!(
         "UPDATE orders o SET status = 'CANCELLED', updated_at = now() \
@@ -764,6 +805,14 @@ async fn cancel_order(
 
     let row = row.ok_or(ApiError::NotFound)?;
     let value = order_json(&row)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_CANCELLED", "Order")
+            .with_resource(&id)
+            .with_old(json!({ "status": previous }))
+            .with_new(json!({ "status": "CANCELLED" })),
+    )
+    .await?;
     enqueue_outbox(tx, &user.0.tenant_id, "order.cancelled", &value).await?;
     Ok(Json(value))
 }
@@ -834,7 +883,6 @@ async fn find_full_order(
     Ok(Json(value))
 }
 
-/// Bảng chuyển trạng thái, giống hệt `transitions` trong Nest.
 fn next_statuses(status: &str) -> &'static [&'static str] {
     match status {
         "NEW" => &["UNASSIGNED", "CANCELLED"],
@@ -865,9 +913,11 @@ async fn advance_status(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<AdvanceStatusBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::OrdersCreate)?;
 
     let mut guard = guard(&tx).await?;
@@ -913,6 +963,15 @@ async fn advance_status(
         .unwrap_or_else(|| format!("Order moved to {}", body.status));
     write_event(tx, &id, &body.status, &description).await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_STATUS_CHANGED", "Order")
+            .with_resource(&id)
+            .with_old(json!({ "status": current }))
+            .with_new(json!({ "status": body.status, "description": description })),
+    )
+    .await?;
+
     let value = order_json(&row)?;
     enqueue_outbox(
         tx,
@@ -941,8 +1000,10 @@ async fn assign_trip(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<AssignTripBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::TripsDispatch)?;
     if body.order_ids.is_empty() {
         return Err(ApiError::BadRequest(
@@ -980,10 +1041,44 @@ async fn assign_trip(
     .execute(&mut **tx)
     .await?;
 
+    let stops = sqlx::query(
+        "INSERT INTO trip_stops (trip_id, order_id, stop_type, sequence, address, id, updated_at) \
+         SELECT $1, o.id, 'DELIVERY', \
+                COALESCE((SELECT max(sequence) FROM trip_stops WHERE trip_id = $1), 0) \
+                  + row_number() OVER (ORDER BY o.created_at, o.id), \
+                COALESCE(o.recipient_address, ''), gen_random_uuid(), now() \
+         FROM orders o \
+         WHERE o.id = ANY($2) \
+           AND o.status = 'UNASSIGNED' \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM trip_stops s WHERE s.trip_id = $1 AND s.order_id = o.id \
+           )",
+    )
+    .bind(&body.trip_id)
+    .bind(&body.order_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    let assigned = updated.rows_affected();
+    let stops = stops.rows_affected();
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDERS_ASSIGNED_TO_TRIP", "Trip")
+            .with_resource(&body.trip_id)
+            .with_new(json!({
+                "orderIds": &body.order_ids,
+                "assigned": assigned,
+                "stops": stops,
+                "skipped": body.order_ids.len() as u64 - assigned,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "ok": true,
-        "assigned": updated.rows_affected(),
-        "skipped": body.order_ids.len() as u64 - updated.rows_affected(),
+        "assigned": assigned,
+        "stops": stops,
+        "skipped": body.order_ids.len() as u64 - assigned,
     })))
 }
 
@@ -997,9 +1092,11 @@ async fn partial_shipment(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<PartialBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::OrdersCreate)?;
 
     let note = body
@@ -1029,6 +1126,14 @@ async fn partial_shipment(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_PARTIAL_SHIPMENT", "Order")
+            .with_resource(&id)
+            .with_new(json!({ "status": &status, "note": &note, "eventId": &event_id })),
+    )
+    .await?;
+
     Ok(Json(
         json!({ "ok": true, "orderId": id, "note": note, "eventId": event_id }),
     ))
@@ -1046,9 +1151,11 @@ async fn reschedule(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<RescheduleBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::OrdersCreate)?;
 
     let promised_at = chrono::DateTime::parse_from_rfc3339(body.promised_at.trim())
@@ -1085,6 +1192,18 @@ async fn reschedule(
         None => format!("Đổi hẹn giao sang {promised_at}"),
     };
     write_event(tx, &id, &status, &description).await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_RESCHEDULED", "Order")
+            .with_resource(&id)
+            .with_new(json!({
+                "promisedAt": promised_at,
+                "reason": body.reason,
+                "description": description,
+            })),
+    )
+    .await?;
 
     Ok(Json(order_json(&row)?))
 }
@@ -1126,8 +1245,6 @@ async fn order_live(
         driver_phone,
     ) = order.ok_or(ApiError::NotFound)?;
 
-    // Điểm cuối trong GPS log của chuyến chở đơn; chưa có log thì dùng toạ độ
-    // người nhận. Không sinh toạ độ giả.
     let last_point: Option<(f64, f64, DbTime)> = sqlx::query_as(
         "SELECT g.lat::float8, g.lng::float8, g.\"timestamp\" \
          FROM gps_tracking_logs g \
@@ -1202,8 +1319,6 @@ async fn order_sla(
     let (tracking_code, status, promised, actual) = row.ok_or(ApiError::NotFound)?;
     let delivered = status == "DELIVERED" && actual.is_some();
 
-    // `satisfied` chỉ có giá trị khi có đủ cả hẹn giao và thời điểm giao thật.
-    // Thiếu một đầu thì trả `null`, không gán nhãn "đạt".
     let satisfied = match (promised, actual) {
         (Some(promised), Some(actual)) => Some(actual <= promised),
         _ => None,
@@ -1224,10 +1339,6 @@ async fn order_sla(
         "delivered": delivered,
     })))
 }
-
-// ---------------------------------------------------------------------------
-// Trả hàng
-// ---------------------------------------------------------------------------
 
 const RETURN_SELECT: &str = "r.id, r.return_code, r.order_id, r.client_id, r.status, \
      r.reason_id, r.reason_note, r.pickup_address, r.pickup_lat::float8 AS pickup_lat, \
@@ -1481,9 +1592,11 @@ async fn create_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(order_id): Path<String>,
     Json(body): Json<CreateReturnBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::ReturnsCreate)?;
     if body.items.is_empty() {
         return Err(ApiError::BadRequest(
@@ -1511,7 +1624,6 @@ async fn create_return(
         )));
     }
 
-    // Sản phẩm trả phải nằm trong chính đơn đó.
     for item in &body.items {
         let found: Option<String> = sqlx::query_scalar(
             "SELECT id FROM order_items WHERE order_id = $1 AND product_id = $2 LIMIT 1",
@@ -1530,7 +1642,9 @@ async fn create_return(
 
     let code = generate_return_code();
     let row: Option<PgRow> = sqlx::query(&format!(
-        "INSERT INTO return_requests (return_code, order_id, client_id, reason_id, reason_note, \
+        // Khai `AS r` để `RETURN_SELECT` (đầy alias `r.`) dùng được trong
+        // RETURNING; thiếu alias thì Postgres báo `undefined_table`.
+        "INSERT INTO return_requests AS r (return_code, order_id, client_id, reason_id, reason_note, \
              \"returnType\", status, id, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', gen_random_uuid(), now()) RETURNING {RETURN_SELECT}"
     ))
@@ -1580,6 +1694,19 @@ async fn create_return(
     .await?;
 
     let value = full_return(tx, &row, true).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_REQUESTED", "ReturnRequest")
+            .with_resource(&return_id)
+            .with_new(json!({
+                "returnCode": code,
+                "orderId": order_id,
+                "status": "PENDING",
+                "reasonNote": body.reason_note,
+                "items": body.items.len(),
+            })),
+    )
+    .await?;
     enqueue_outbox(tx, &user.0.tenant_id, "return.requested", &value).await?;
     Ok(Json(value))
 }
@@ -1592,9 +1719,11 @@ async fn approve_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::ReturnsApprove)?;
 
     let mut guard = guard(&tx).await?;
@@ -1612,8 +1741,6 @@ async fn approve_return(
         )));
     }
 
-    // `approvedItems` do client gửi: mỗi dòng phải thuộc yêu cầu này, và số
-    // lượng duyệt không vượt số lượng yêu cầu.
     let approved = body
         .get("approvedItems")
         .and_then(Value::as_array)
@@ -1688,6 +1815,18 @@ async fn approve_return(
     .await?;
 
     let value = full_return(tx, &row, true).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_APPROVED", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({
+                "returnCode": return_code,
+                "orderId": order_id,
+                "status": "APPROVED",
+            })),
+    )
+    .await?;
     enqueue_outbox(tx, &user.0.tenant_id, "return.approved", &value).await?;
     Ok(Json(value))
 }
@@ -1702,9 +1841,11 @@ async fn reject_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<RejectBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::ReturnsApprove)?;
     let reason = body.rejection_reason.trim();
     if reason.is_empty() {
@@ -1747,6 +1888,19 @@ async fn reject_return(
     .await?;
 
     let value = full_return(tx, &row, true).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_REJECTED", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({
+                "returnCode": return_code,
+                "orderId": order_id,
+                "status": "REJECTED",
+                "rejectionReason": reason,
+            })),
+    )
+    .await?;
     enqueue_outbox(tx, &user.0.tenant_id, "return.rejected", &value).await?;
     Ok(Json(value))
 }
@@ -1769,9 +1923,11 @@ async fn schedule_pickup(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<PickupBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::ReturnsApprove)?;
     if body.pickup_address.trim().is_empty() || body.pickup_driver_id.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -1824,6 +1980,19 @@ async fn schedule_pickup(
     let row = row.ok_or(ApiError::NotFound)?;
 
     let value = full_return(tx, &row, true).await?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_PICKUP_SCHEDULED", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({
+                "status": "PICKUP_SCHEDULED",
+                "pickupAddress": body.pickup_address.trim(),
+                "pickupDriverId": body.pickup_driver_id.trim(),
+                "pickupScheduledAt": scheduled,
+            })),
+    )
+    .await?;
     enqueue_outbox(tx, &user.0.tenant_id, "return.pickup_scheduled", &value).await?;
     Ok(Json(value))
 }
@@ -1848,9 +2017,11 @@ async fn inspect_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<InspectBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::ReturnsInspect)?;
     if body.condition.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -1867,9 +2038,7 @@ async fn inspect_return(
             .fetch_optional(&mut **tx)
             .await?;
     let (status, order_id, return_code) = current.ok_or(ApiError::NotFound)?;
-    // `RECEIVED` là trạng thái có thật trong dữ liệu (seed `09-finance-returns`
-    // dùng `PENDING|APPROVED|RECEIVED|INSPECTED`); chỉ nhận `PICKED_UP` khiến
-    // những phiếu đó kẹt, không bao giờ kiểm hàng được.
+
     if !matches!(
         status.as_str(),
         "PICKED_UP" | "RECEIVED" | "IN_TRANSIT" | "PICKUP_SCHEDULED"
@@ -1911,6 +2080,20 @@ async fn inspect_return(
     )
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_INSPECTED", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status }))
+            .with_new(json!({
+                "returnCode": return_code,
+                "status": "INSPECTED",
+                "condition": body.condition.trim(),
+                "approvedRefund": body.approved_refund,
+            })),
+    )
+    .await?;
+
     Ok(Json(full_return(tx, &row, true).await?))
 }
 
@@ -1929,9 +2112,11 @@ async fn process_refund(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<RefundBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::ReturnsRefund)?;
     if !body.amount.is_finite() || body.amount <= 0.0 {
         return Err(ApiError::BadRequest(
@@ -1954,7 +2139,6 @@ async fn process_refund(
         )));
     }
 
-    // Trần hoàn tiền = tổng (đơn giá × số lượng duyệt hoặc số lượng yêu cầu).
     let eligible: f64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(COALESCE(unit_refund_amount, 0) \
              * COALESCE(quantity_approved, quantity_requested)), 0)::float8 \
@@ -2017,6 +2201,22 @@ async fn process_refund(
     )
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_REFUNDED", "ReturnRequest")
+            .with_resource(&id)
+            .with_old(json!({ "status": status, "refunded": refunded }))
+            .with_new(json!({
+                "returnCode": &return_code,
+                "orderId": &order_id,
+                "refundId": &row.0,
+                "amount": body.amount,
+                "method": &row.2,
+                "status": "PROCESSED",
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "id": row.0,
         "amount": row.1,
@@ -2060,7 +2260,6 @@ async fn list_return_reasons(
                     updated_at,
                     deleted_at,
                 )| {
-                    // Nest `returnReason.findMany` không `select` → trả full row.
                     json!({
                         "id": id,
                         "code": code,
@@ -2088,29 +2287,25 @@ mod tests {
         assert_eq!(next_statuses("IN_TRANSIT"), &["OUT_FOR_DELIVERY", "FAILED"]);
         assert_eq!(next_statuses("OUT_FOR_DELIVERY"), &["DELIVERED", "FAILED"]);
         assert_eq!(next_statuses("RETURN_REQUESTED"), &["RETURNED"]);
-        // Trạng thái kết thúc không có cạnh đi tiếp.
+
         for terminal in ["DELIVERED", "RETURNED", "CANCELLED"] {
             assert!(is_terminal(terminal));
             assert!(next_statuses(terminal).is_empty());
         }
     }
 
-    /// Hồi quy: guard `inspect` từng chỉ nhận `PICKED_UP|IN_TRANSIT`, nên phiếu
-    /// ở trạng thái `RECEIVED` (có thật trong seed) kẹt vĩnh viễn.
     #[test]
     fn inspect_accepts_every_pre_inspection_status() {
-        // Phản chiếu đúng danh sách guard trong `inspect_return`.
         const ACCEPTED: &[&str] = &["PICKED_UP", "RECEIVED", "IN_TRANSIT", "PICKUP_SCHEDULED"];
         for status in ["PICKED_UP", "RECEIVED"] {
             assert!(ACCEPTED.contains(&status), "{status} phải kiểm hàng được");
         }
-        // Đã kiểm rồi thì không kiểm lại.
+
         for done in ["INSPECTED", "REFUNDED", "CLOSED"] {
             assert!(!ACCEPTED.contains(&done), "{done} không được kiểm lại");
         }
     }
 
-    /// Không được có cạnh lùi: kiểm vài cặp ngược chiều rõ ràng.
     #[test]
     fn status_machine_has_no_backwards_edge() {
         assert!(!next_statuses("PACKED").contains(&"PICKING"));
@@ -2134,8 +2329,8 @@ mod tests {
     #[test]
     fn return_code_format() {
         let code = generate_return_code();
-        assert!(code.starts_with("RMA-"));
-        assert_eq!(code.len(), 4 + 8 + 1 + 8);
+        assert!(code.starts_with("RET-"));
+        assert_eq!(code.len(), 4 + 8);
     }
 
     #[test]

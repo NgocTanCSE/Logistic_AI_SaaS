@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Model FE đang đọc — tạm thời, cho tới khi nối crate `dto` dùng chung với BE.
 //!
 //! Lý do tạm: crate `dto` nằm trong workspace native (`backend/rust-api`) và chỉ
@@ -12,7 +26,6 @@ use serde::{Deserialize, Serialize};
 pub type Id = String;
 pub type IsoDate = String;
 
-/// Envelope phân trang của backend: `{ data, meta: { total, page, limit } }`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Meta {
     #[serde(default)]
@@ -31,7 +44,6 @@ pub struct Page<T> {
     pub meta: Meta,
 }
 
-/// Đơn hàng — shape `GET /api/v1/orders` trả về.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Order {
@@ -48,7 +60,6 @@ pub struct Order {
     pub created_at: IsoDate,
 }
 
-/// `POST /api/v1/tenant/auth/login` — body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginRequest {
@@ -56,7 +67,6 @@ pub struct LoginRequest {
     pub password: String,
 }
 
-/// `POST /api/v1/tenant/auth/login` — response.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginResponse {
@@ -70,6 +80,13 @@ pub struct LoginResponse {
     pub role: String,
     #[serde(default)]
     pub slug: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// App tài khoản vào được + trang mở đầu, backend tính từ toàn bộ vai trò.
+    #[serde(default)]
+    pub apps: Vec<crate::auth::AppRef>,
+    #[serde(default)]
+    pub landing: String,
 }
 
 #[cfg(test)]
@@ -121,5 +138,36 @@ mod tests {
         let value = serde_json::to_value(&parsed).expect("serialize");
         assert_eq!(value["accessToken"], "a.b.c");
         assert!(value.get("access_token").is_none(), "phải là camelCase");
+    }
+
+    #[test]
+    fn login_response_carries_apps_and_landing() {
+        let json = r#"{
+            "ok": true,
+            "accessToken": "a.b.c",
+            "refreshToken": "d.e.f",
+            "role": "WAREHOUSE_MANAGER",
+            "slug": "demo_logistics_vn",
+            "apps": [
+                { "id": "wms", "label": "Kho vận hành", "path": "/warehouse/today" },
+                { "id": "pack", "label": "Trạm đóng gói", "path": "/pack/dashboard" }
+            ],
+            "landing": "/warehouse/today"
+        }"#;
+
+        let parsed: LoginResponse = serde_json::from_str(json).expect("parse login");
+        assert_eq!(parsed.apps.len(), 2);
+        assert_eq!(parsed.apps[0].id, "wms");
+        assert_eq!(parsed.apps[0].path, "/warehouse/today");
+        assert_eq!(parsed.landing, "/warehouse/today");
+    }
+
+    #[test]
+    fn login_response_without_apps_still_parses() {
+        // Phiên cũ / backend chưa nâng cấp: trường thiếu phải không làm vỡ FE.
+        let json = r#"{"ok": true, "accessToken": "a.b.c", "role": "TENANT_USER"}"#;
+        let parsed: LoginResponse = serde_json::from_str(json).expect("parse login");
+        assert!(parsed.apps.is_empty());
+        assert!(parsed.landing.is_empty());
     }
 }

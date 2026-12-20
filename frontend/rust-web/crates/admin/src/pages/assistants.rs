@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Trợ lý AI cho Super Admin: hỗ trợ khách hàng và trợ lý tài xế.
 //!
 //! Gọi thẳng AI Worker qua gateway (`POST /ai/v1/chat`), không có route riêng
@@ -11,7 +25,7 @@ use serde_json::{json, Value};
 
 use shared::api;
 use shared::auth::Portal;
-use ui::{Button, ButtonVariant, EditorialPageHeader, EditorialSection, EmptyNote};
+use ui::{Button, ButtonVariant, EmptyState, PageBar, Panel, PartialBanner, StatusTone, Textarea};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Turn {
@@ -25,7 +39,11 @@ fn Chat(
     #[prop(into)] title: String,
     #[prop(into)] description: String,
     #[prop(into)] context: String,
-    #[prop(into)] placeholder: String,
+    /// Gợi ý câu hỏi của **trang này**. Trước đây `Chat` viết cứng câu gợi ý
+    /// của trang hỗ trợ khách hàng, nên trợ lý tài xế cũng mời hỏi về "tình
+    /// trạng đơn, tồn kho" — sai việc.
+    #[prop(into)]
+    placeholder: String,
 ) -> impl IntoView {
     let (input, set_input) = signal(String::new());
     let (turns, set_turns) = signal(Vec::<Turn>::new());
@@ -90,22 +108,27 @@ fn Chat(
 
     view! {
         <section class="py-2">
-            <EditorialPageHeader eyebrow=eyebrow title=title description=description />
+            <PageBar eyebrow=eyebrow title=title description=description />
+
             <div class="mt-6 max-w-2xl">
-                <EditorialSection title="Hội thoại">
+                <Panel index="01" label="HỘI THOẠI" title="Hỏi và nhận trả lời">
                     {move || {
                         let list = turns.get();
                         if list.is_empty() && !sending.get() {
                             return view! {
-                                <EmptyNote>"Chưa có câu hỏi nào trong phiên này."</EmptyNote>
-                            }.into_any();
+                                <EmptyState
+                                    title="Chưa có câu hỏi nào trong phiên này"
+                                    description=placeholder.clone()
+                                />
+                            }
+                            .into_any();
                         }
                         view! {
-                            <ul class="divide-y divide-line border-y border-line">
+                            <div class="divide-y divide-line border-y border-line">
                                 {list.into_iter().map(|turn| {
                                     let is_user = turn.role == "user";
                                     view! {
-                                        <li class="py-2">
+                                        <div class="py-2">
                                             <p class="text-[10px] uppercase tracking-[0.12em] text-ink-faint">
                                                 {if is_user { "Bạn" } else { "Trợ lý" }}
                                             </p>
@@ -114,36 +137,36 @@ fn Chat(
                                             } else {
                                                 "mt-1 whitespace-pre-wrap text-[12px] leading-5 text-ink-soft"
                                             }>{turn.content}</p>
-                                        </li>
+                                        </div>
                                     }
                                 }).collect_view()}
-                            </ul>
-                        }.into_any()
+                            </div>
+                        }
+                        .into_any()
                     }}
 
                     {move || sending.get().then(|| view! {
                         <p class="mt-3 text-[11px] text-ink-faint">"Đang chờ trợ lý trả lời…"</p>
                     })}
                     {move || error.get().map(|message| view! {
-                        <p role="alert" class="mt-3 border-l-2 border-danger py-1 pl-3 text-[11px] text-danger">
-                            {message}
-                        </p>
+                        <div class="mt-3">
+                            <PartialBanner tone=StatusTone::Danger>
+                                <span class="flex-1">{message}</span>
+                            </PartialBanner>
+                        </div>
                     })}
 
                     <form class="mt-4 flex flex-col gap-3" on:submit=move |event| {
                         event.prevent_default();
                         submit.run(());
                     }>
-                        <label class="flex flex-col gap-1">
-                            <span class="text-[11px] font-medium text-ink-soft">"Câu hỏi"</span>
-                            <textarea
-                                class="h-20 w-full rounded-md border border-line bg-surface p-2.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent focus:ring-2 focus:ring-accent/15"
-                                placeholder=placeholder.clone()
-                                disabled=sending.get()
-                                prop:value=move || input.get()
-                                on:input=move |event| set_input.set(event_target_value(&event))
-                            ></textarea>
-                        </label>
+                        <Textarea
+                            id="assistant-question"
+                            label="Câu hỏi"
+                            value=input.get()
+                            disabled=sending.get()
+                            on_input=Callback::new(move |value: String| set_input.set(value))
+                        />
                         <Button
                             variant=ButtonVariant::Primary
                             disabled=sending.get()
@@ -152,7 +175,7 @@ fn Chat(
                             {move || if sending.get() { "Đang gửi…" } else { "Gửi câu hỏi" }}
                         </Button>
                     </form>
-                </EditorialSection>
+                </Panel>
             </div>
             <p class="mt-4 max-w-[62ch] text-[11px] leading-5 text-ink-faint">
                 "Trợ lý chạy trên AI Worker. Chưa cấu hình Worker thì trang báo lỗi rõ ràng thay vì trả câu trả lời mẫu. "
@@ -170,7 +193,7 @@ pub fn CustomerSupport() -> impl IntoView {
             title="Hỗ trợ khách hàng"
             description="Hỏi về tình trạng đơn, tồn kho và vận chuyển của tenant."
             context="Bối cảnh: super admin đang xem toàn nền tảng."
-            placeholder="Ví dụ: tenant SunMart đang có bao nhiêu đơn chậm?"
+            placeholder="Gõ câu hỏi về tình trạng đơn, tồn kho hoặc vận chuyển của một tenant."
         />
     }
 }
@@ -183,7 +206,7 @@ pub fn DriverAssistant() -> impl IntoView {
             title="Trợ lý tài xế"
             description="Giải đáp quy trình giao hàng, chứng từ và xử lý sự cố."
             context="Bối cảnh: trợ lý cho tài xế, trả lời ngắn gọn và thực hành được."
-            placeholder="Ví dụ: khách không nhận hàng thì ghi nhận thế nào?"
+            placeholder="Gõ câu hỏi về quy trình giao hàng, chứng từ hoặc xử lý sự cố."
         />
     }
 }

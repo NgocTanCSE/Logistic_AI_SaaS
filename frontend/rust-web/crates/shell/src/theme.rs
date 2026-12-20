@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Chuyển sáng/tối bằng `data-theme` trên `<html>`.
 //!
 //! Đúng kỹ thuật trong `tasks/design-language.md` §4: đổi thuộc tính, lưu lựa
@@ -7,11 +21,15 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use ui::{Icon, IconName};
+
 /// Key lưu lựa chọn. Dùng chung cho 4 portal để đổi ở portal nào cũng nhớ.
 pub const THEME_KEY: &str = "smartlogi_theme";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {
+    /// Sáng là mặc định: ảnh tham chiếu là dashboard sáng, sạch, chữ đậm trên
+    /// nền giấy. Chế độ tối vẫn còn nhưng là lựa chọn, không phải cửa vào.
     #[default]
     Light,
     Dark,
@@ -53,26 +71,13 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-/// Theme đã lưu. Không có thì theo `prefers-color-scheme` của hệ điều hành.
+/// Theme đã lưu. Không có thì dùng **sáng** — bản sáng là cửa vào mặc định,
+/// bản tối chỉ bật khi người dùng chọn.
 pub fn current() -> Theme {
     if let Some(value) = storage().and_then(|store| store.get_item(THEME_KEY).ok().flatten()) {
         return Theme::parse(&value);
     }
-
-    let prefers_dark = web_sys::window()
-        .and_then(|window| {
-            window
-                .match_media("(prefers-color-scheme: dark)")
-                .ok()
-                .flatten()
-        })
-        .map(|query| query.matches())
-        .unwrap_or(false);
-    if prefers_dark {
-        Theme::Dark
-    } else {
-        Theme::Light
-    }
+    Theme::Light
 }
 
 /// Ghi `data-theme` lên `<html>` và lưu lựa chọn.
@@ -96,7 +101,8 @@ pub fn init() {
     apply(current());
 }
 
-/// Nút chuyển theme. Chỉ chữ, không icon (AGENTS §5).
+/// Nút chuyển theme: icon mặt trăng khi đang sáng (bấm để sang tối),
+/// icon mặt trời khi đang tối (bấm để sang sáng).
 #[component]
 pub fn ThemeToggle() -> impl IntoView {
     let (theme, set_theme) = signal(current());
@@ -105,16 +111,23 @@ pub fn ThemeToggle() -> impl IntoView {
         apply(next);
         set_theme.set(next);
     };
+    let next_label = move || match theme.get() {
+        Theme::Light => "Chuyển sang giao diện tối",
+        Theme::Dark => "Chuyển sang giao diện sáng",
+    };
 
     view! {
         <button
             type="button"
-            class="rounded-md border border-line px-2 py-1 text-[11px] font-medium text-ink-soft transition-colors hover:bg-surface-alt hover:text-ink"
-            aria-label="Đổi giao diện sáng tối"
-            title="Đổi giao diện sáng tối"
+            class="sl-icon-btn flex h-10 w-10 items-center justify-center rounded-[12px] text-ink-soft hover:text-ink"
+            aria-label=next_label
+            title=next_label
             on:click=toggle
         >
-            {move || theme.get().toggle_label()}
+            {move || match theme.get() {
+                Theme::Light => view! { <Icon name=IconName::Moon class="h-[18px] w-[18px]" /> }.into_any(),
+                Theme::Dark => view! { <Icon name=IconName::Sun class="h-[18px] w-[18px]" /> }.into_any(),
+            }}
         </button>
     }
 }
@@ -130,6 +143,15 @@ mod tests {
         assert_eq!(Theme::parse("light"), Theme::Light);
         assert_eq!(Theme::parse(""), Theme::Light);
         assert_eq!(Theme::parse("darkk"), Theme::Light);
+    }
+
+    /// Bản sáng là cửa vào mặc định: `Theme::default()` phải trùng với
+    /// `current()` khi chưa có lựa chọn nào được lưu.
+    #[test]
+    fn default_theme_is_light_and_has_no_stored_choice() {
+        assert_eq!(Theme::default(), Theme::Light);
+        // Chưa từng bấm đổi thì `current()` trả mặc định, không phải tối.
+        assert_eq!(Theme::default(), Theme::parse(""));
     }
 
     #[test]

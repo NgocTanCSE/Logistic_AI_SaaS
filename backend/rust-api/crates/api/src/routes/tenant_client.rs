@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! API dành cho Customer Portal: đơn hàng, tồn kho, hoá đơn, trả hàng, webhook.
 //!
 //! Khác API tenant ở chỗ **mọi truy vấn bị giới hạn theo `clientId` của tài
@@ -18,7 +32,11 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{guard, iso, opt_iso, page, tx_of, PageQuery},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{guard, iso, opt_iso, page, tx_of, PageQuery},
+    },
     state::AppState,
 };
 
@@ -73,8 +91,6 @@ async fn ctx(
     guard(tx).await
 }
 
-/// `clientId` của người đang đăng nhập. Không tìm thấy hồ sơ khách trong tenant
-/// ⇒ 403, không phải 404: tài khoản có token hợp lệ nhưng không thuộc khách nào.
 async fn current_client(
     tx: &mut Transaction<'static, Postgres>,
     email: &str,
@@ -85,8 +101,6 @@ async fn current_client(
     .bind(email)
     .fetch_optional(&mut **tx)
     .await?
-    // Nest `getClientId` throw `NotFoundException` → 404 khi email không là
-    // client (ví dụ admin gọi `/client/returns`), không phải 403.
     .ok_or(ApiError::NotFound)
 }
 
@@ -119,12 +133,6 @@ impl ListQuery {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Đơn hàng
-// ---------------------------------------------------------------------------
-
-/// `(id, tracking_code, status, recipient_name, recipient_phone,
-/// recipient_address, cod_amount, shipping_fee, notes, created_at, updated_at)`.
 #[allow(clippy::type_complexity)]
 type ClientOrderRow = (
     String,
@@ -156,15 +164,12 @@ fn order_json(row: &ClientOrderRow) -> Value {
     })
 }
 
-/// `(id, status, location, description, timestamp)` — event timeline.
 type EventRow = (String, String, Option<String>, String, DbTime);
 
 const CLIENT_ORDER_SELECT: &str = "id, tracking_code, status, recipient_name, recipient_phone, \
-     recipient_address, cod_amount::float8, shipping_fee::float8, notes, tenant_id, \
+     recipient_address, cod_amount::float8, shipping_fee::float8, notes, \
      created_at, updated_at";
 
-/// `(id, order_id, product_id, sku, name, quantity, returned, tenant_id,
-/// weight_kg, volume_cbm, created_at)` — row `order_items` + `product` rút gọn.
 #[allow(clippy::type_complexity)]
 type ClientItemRow = (
     String,
@@ -184,9 +189,6 @@ async fn load_order_items(
     tx: &mut Transaction<'static, Postgres>,
     order_id: &str,
 ) -> Result<Value, ApiError> {
-    // Nest `items: { include: { product: { select: { sku, name, weightKg,
-    // volumeCbm } } } }` → mỗi phần tử là row `order_items` (`orderId`,
-    // `productId`, `returnedQuantity`, `tenantId`) kèm `product` rút gọn.
     let rows: Vec<ClientItemRow> = sqlx::query_as(
         "SELECT oi.id, oi.order_id, oi.product_id, p.sku, p.name, oi.quantity, \
                 oi.returned_quantity, oi.tenant_id, p.weight_kg::float8, \
@@ -344,7 +346,6 @@ async fn order_detail(
     Ok(Json(value))
 }
 
-/// Mã vận đơn phía khách: `TRK-<epoch ms>-<6 ký tự>`, khớp Nest.
 fn generate_client_tracking_code() -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let suffix: String = uuid::Uuid::new_v4()
@@ -376,8 +377,10 @@ async fn create_order(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateOrderBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("customer")?;
     user.require(Permission::OrdersCreate)?;
     if body.recipient_name.trim().is_empty()
         || body.recipient_phone.trim().is_empty()
@@ -423,6 +426,21 @@ async fn create_order(
         object.insert("items".to_string(), load_order_items(tx, &order_id).await?);
     }
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_CREATED", "Order")
+            .with_resource(&order_id)
+            .with_new(json!({
+                "trackingCode": &row.1,
+                "status": "NEW",
+                "clientId": &client_id,
+                "recipientName": body.recipient_name.trim(),
+                "codAmount": body.cod_amount.unwrap_or(0.0).max(0.0),
+                "source": "customer-portal",
+            })),
+    )
+    .await?;
+
     Ok(Json(value))
 }
 
@@ -442,23 +460,25 @@ async fn update_order(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateOrderBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("customer")?;
     user.require(Permission::OrdersCreate)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     let client_id = current_client(tx, &user.0.email).await?;
 
-    let current: Option<(String,)> = sqlx::query_scalar(
+    let current: Option<String> = sqlx::query_scalar(
         "SELECT status FROM orders WHERE id = $1 AND client_id = $2 AND deleted_at IS NULL",
     )
     .bind(&id)
     .bind(&client_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let (status,) = current.ok_or(ApiError::NotFound)?;
-    // Khách chỉ sửa được đơn chưa vào xử lý; sau đó kho đã nhặt hàng.
+    let status = current.ok_or(ApiError::NotFound)?;
+
     if status != "NEW" {
         return Err(ApiError::BadRequest(
             "Không sửa được đơn đã bắt đầu xử lý.".to_string(),
@@ -481,7 +501,28 @@ async fn update_order(
     .fetch_optional(&mut **tx)
     .await?;
 
-    Ok(Json(order_json(&row.ok_or(ApiError::NotFound)?)))
+    let row = row.ok_or(ApiError::NotFound)?;
+    let value = order_json(&row);
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ORDER_UPDATED", "Order")
+            .with_resource(&id)
+            .with_old(json!({
+                "clientId": &client_id,
+                "status": &status,
+            }))
+            .with_new(json!({
+                "recipientName": value.get("recipientName"),
+                "recipientPhone": value.get("recipientPhone"),
+                "recipientAddress": value.get("recipientAddress"),
+                "notes": value.get("notes"),
+                "source": "customer-portal",
+            })),
+    )
+    .await?;
+
+    Ok(Json(value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -494,8 +535,10 @@ async fn bulk_upload(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<BulkUploadBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("customer")?;
     user.require(Permission::OrdersCreate)?;
     if body.orders.is_empty() {
         return Err(ApiError::BadRequest(
@@ -508,8 +551,6 @@ async fn bulk_upload(
         ));
     }
 
-    // Kiểm **toàn bộ** trước khi ghi: một dòng thiếu thông tin thì huỷ cả lô,
-    // đúng như Nest (transaction rollback).
     for order in &body.orders {
         if order.recipient_name.trim().is_empty()
             || order.recipient_phone.trim().is_empty()
@@ -556,16 +597,24 @@ async fn bulk_upload(
         created.push(order_json(&row));
     }
 
+    if !created.is_empty() {
+        audit::record(
+            tx,
+            Entry::new(&user, &ip, "ORDERS_BULK_UPLOADED", "Order").with_new(json!({
+                "clientId": &client_id,
+                "count": created.len(),
+                "source": "customer-portal",
+            })),
+        )
+        .await?;
+    }
+
     Ok(Json(json!({
         "ok": true,
         "message": format!("Successfully created {} orders", created.len()),
         "data": created,
     })))
 }
-
-// ---------------------------------------------------------------------------
-// Tồn kho nhìn từ phía khách
-// ---------------------------------------------------------------------------
 
 async fn client_inventory(
     _state: State<AppState>,
@@ -576,8 +625,6 @@ async fn client_inventory(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Khách chỉ thấy SKU đang bán và còn hàng; không lộ tồn của SKU họ không
-    // đặt. `clientId` chưa gắn bảng product nên trả theo tồn khả dụng.
     let rows: Vec<(String, String, i64, f64, f64)> = sqlx::query_as(
         "SELECT p.sku, p.name, COALESCE(sum(i.quantity_on_hand - i.quantity_allocated), 0)::int8, \
                 p.weight_kg::float8, p.volume_cbm::float8 \
@@ -603,11 +650,6 @@ async fn client_inventory(
     )))
 }
 
-// ---------------------------------------------------------------------------
-// Hoá đơn
-// ---------------------------------------------------------------------------
-
-/// `(id, invoice_number, total_amount, status, issued_at, due_at, paid_at)`.
 type InvoiceRow = (
     String,
     String,
@@ -686,9 +728,11 @@ async fn pay_invoice(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("customer")?;
     user.require(Permission::BillingRead)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -730,13 +774,6 @@ async fn pay_invoice(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Chỉ đánh dấu PAID khi **tổng các giao dịch** đã trả đủ.
-    //
-    // Nest so riêng lần trả này với tổng hoá đơn (`amount >= totalAmount`), nên
-    // khách trả 3 đợt 1/3 mỗi lần sẽ không bao giờ tất toán được dù đã trả đủ:
-    // hoá đơn kẹt ở PENDING và báo cáo công nợ sai. Một lần trả lại có thể đã
-    // hoàn tất (COMPLETED) hoặc mới khởi tạo (INITIATED) — chỉ tính giao dịch
-    // không bị huỷ/thất bại.
     let paid_so_far: f64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(amount), 0)::float8 FROM payment_transactions \
          WHERE invoice_id = $1 AND status NOT IN ('FAILED','CANCELLED')",
@@ -745,7 +782,6 @@ async fn pay_invoice(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Sai số 0,01 để tránh lỗi làm tròn số thực khi cộng nhiều đợt.
     let settled = paid_so_far + 0.01 >= total;
     if settled {
         sqlx::query("UPDATE invoices SET status = 'PAID', paid_at = now(), updated_at = now() WHERE id = $1")
@@ -753,6 +789,26 @@ async fn pay_invoice(
             .execute(&mut **tx)
             .await?;
     }
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "PAYMENT_RECORDED", "PaymentTransaction")
+            .with_resource(&payment.0)
+            .with_old(json!({
+                "invoiceId": &id,
+                "invoiceStatus": &status,
+            }))
+            .with_new(json!({
+                "invoiceId": &id,
+                "clientId": &client_id,
+                "amount": payment.1,
+                "method": &payment.2,
+                "status": &payment.3,
+                "invoiceStatus": if settled { "PAID" } else { status.as_str() },
+                "source": "customer-portal",
+            })),
+    )
+    .await?;
 
     Ok(Json(json!({
         "ok": true,
@@ -765,12 +821,6 @@ async fn pay_invoice(
     })))
 }
 
-// ---------------------------------------------------------------------------
-// Trả hàng
-// ---------------------------------------------------------------------------
-
-/// `(id, return_code, order_id, tracking_code, status, return_type,
-/// reason_note, created_at)`.
 #[allow(clippy::type_complexity)]
 type ClientReturnRow = (
     String,
@@ -810,8 +860,6 @@ async fn list_returns(
     let client_id = current_client(tx, &user.0.email).await?;
 
     let rows: Vec<ClientReturnRow> = sqlx::query_as(&format!(
-        // Nest `listMyReturns` là `returnRequest.findMany` **không take** —
-        // bỏ LIMIT 100 cố định.
         "SELECT {CLIENT_RETURN_SELECT} FROM return_requests r \
          JOIN orders o ON o.id = r.order_id \
          WHERE o.client_id = $1 ORDER BY r.created_at DESC"
@@ -841,8 +889,10 @@ async fn create_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ClientReturnBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("customer")?;
     user.require(Permission::ReturnsCreate)?;
     if body.order_id.trim().is_empty() {
         return Err(ApiError::BadRequest("orderId là bắt buộc.".to_string()));
@@ -852,17 +902,15 @@ async fn create_return(
     let tx = tx_of(&mut guard)?;
     let client_id = current_client(tx, &user.0.email).await?;
 
-    // Khách chỉ tạo được yêu cầu trả cho **đơn của chính mình**; đây là chỗ
-    // dễ hở nhất nếu quên lọc clientId.
-    let order: Option<(String,)> = sqlx::query_scalar(
+    let order: Option<String> = sqlx::query_scalar(
         "SELECT status FROM orders WHERE id = $1 AND client_id = $2 AND deleted_at IS NULL",
     )
     .bind(body.order_id.trim())
     .bind(&client_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let (status,) = order.ok_or(ApiError::NotFound)?;
-    // Chỉ đơn đã giao mới được trả; đơn đang đi hoặc đã huỷ thì không.
+    let status = order.ok_or(ApiError::NotFound)?;
+
     if status != "DELIVERED" {
         return Err(ApiError::BadRequest(format!(
             "Chỉ tạo được yêu cầu trả cho đơn đã giao, hiện là {status}."
@@ -871,11 +919,16 @@ async fn create_return(
 
     let code = format!("RET-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
 
-    let row: ClientReturnRow = sqlx::query_as(&format!(
+    // `RETURNING` không có alias bảng nào, nên không dùng được `CLIENT_RETURN_SELECT`
+    // (hằng đó ghi `r.`/`o.` cho câu SELECT có JOIN). Liệt kê cột trực tiếp.
+    let row: ClientReturnRow = sqlx::query_as(
         "INSERT INTO return_requests (return_code, order_id, client_id, reason_id, reason_note, \
              \"returnType\", status, id, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', gen_random_uuid(), now()) RETURNING {CLIENT_RETURN_SELECT}"
-    ))
+         VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', gen_random_uuid(), now()) \
+         RETURNING id, return_code, order_id, \
+           (SELECT tracking_code FROM orders WHERE id = $2), status, \"returnType\", \
+           reason_note, created_at",
+    )
     .bind(&code)
     .bind(body.order_id.trim())
     .bind(&client_id)
@@ -896,6 +949,21 @@ async fn create_return(
         }
         _ => ApiError::Database(error),
     })?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "RETURN_REQUESTED", "ReturnRequest")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "returnCode": &row.1,
+                "orderId": &row.2,
+                "clientId": &client_id,
+                "status": "PENDING",
+                "reasonNote": &row.6,
+                "source": "customer-portal",
+            })),
+    )
+    .await?;
 
     Ok(Json(client_return_json(&row)))
 }
@@ -924,18 +992,14 @@ async fn return_detail(
     Ok(Json(client_return_json(&row.ok_or(ApiError::NotFound)?)))
 }
 
-// ---------------------------------------------------------------------------
-// Webhook của khách
-// ---------------------------------------------------------------------------
-
-/// `(id, url, events, is_active, created_at, updated_at)`.
-type ClientWebhookRow = (String, String, Vec<String>, bool, DbTime, DbTime);
+type ClientWebhookRow = (String, String, String, bool, DbTime, DbTime);
 
 fn client_webhook_json(row: &ClientWebhookRow) -> Value {
     json!({
         "id": row.0,
         "url": row.1,
-        "events": row.2,
+        "events": serde_json::from_str::<Value>(&row.2)
+            .unwrap_or_else(|_| Value::Array(Vec::new())),
         "isActive": row.3,
         "createdAt": iso(row.4),
         "updatedAt": iso(row.5),
@@ -977,8 +1041,10 @@ async fn create_client_webhook(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ClientWebhookBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("customer")?;
     user.require(Permission::ClientsManage)?;
     crate::routes::tenant_notify::validate_webhook_url(&body.url)?;
     if body.events.is_empty() {
@@ -1004,7 +1070,7 @@ async fn create_client_webhook(
     )
     .bind(&client_id)
     .bind(body.url.trim())
-    .bind(&body.events)
+    .bind(serde_json::to_string(&body.events).unwrap_or_else(|_| "[]".to_string()))
     .bind(&secret)
     .fetch_one(&mut **tx)
     .await?;
@@ -1014,6 +1080,20 @@ async fn create_client_webhook(
         object.insert("secret".to_string(), Value::String(secret));
     }
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "CLIENT_WEBHOOK_CREATED", "ClientWebhook")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "clientId": &client_id,
+                "url": &row.1,
+                "events": &body.events,
+                "isActive": row.3,
+                "source": "customer-portal",
+            })),
+    )
+    .await?;
+
     Ok(Json(value))
 }
 
@@ -1021,14 +1101,16 @@ async fn remove_client_webhook(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("customer")?;
     user.require(Permission::ClientsManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
     let client_id = current_client(tx, &user.0.email).await?;
 
-    let row: Option<(String,)> = sqlx::query_scalar(
+    let row: Option<String> = sqlx::query_scalar(
         "UPDATE client_webhooks SET deleted_at = now(), is_active = false, updated_at = now() \
          WHERE id = $1 AND client_id = $2 AND deleted_at IS NULL RETURNING id",
     )
@@ -1040,6 +1122,19 @@ async fn remove_client_webhook(
     if row.is_none() {
         return Err(ApiError::NotFound);
     }
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "CLIENT_WEBHOOK_DELETED", "ClientWebhook")
+            .with_resource(&id)
+            .with_new(json!({
+                "clientId": &client_id,
+                "deleted": true,
+                "source": "customer-portal",
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1048,6 +1143,54 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use chrono::{DateTime, Utc};
+
+    fn column_count(select: &str) -> usize {
+        select
+            .split(',')
+            .filter(|part| !part.trim().is_empty())
+            .count()
+    }
+
+    #[test]
+    fn client_order_select_matches_tuple_arity() {
+        let row: ClientOrderRow = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0.0,
+            0.0,
+            None,
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
+            DbTime::from(DateTime::from_timestamp(0, 0).expect("epoch")),
+        );
+        let _ = row;
+        assert_eq!(
+            column_count(CLIENT_ORDER_SELECT),
+            11,
+            "CLIENT_ORDER_SELECT phải có đúng 11 cột như ClientOrderRow"
+        );
+    }
+
+    #[test]
+    fn client_invoice_select_matches_tuple_arity() {
+        assert_eq!(
+            column_count(CLIENT_INVOICE_SELECT),
+            7,
+            "CLIENT_INVOICE_SELECT phải có đúng 7 cột như InvoiceRow"
+        );
+    }
+
+    #[test]
+    fn client_return_select_matches_tuple_arity() {
+        assert_eq!(
+            column_count(CLIENT_RETURN_SELECT),
+            8,
+            "CLIENT_RETURN_SELECT phải có đúng 8 cột như ClientReturnRow"
+        );
+    }
 
     #[test]
     fn client_tracking_code_matches_nest_prefix() {
@@ -1080,19 +1223,16 @@ mod tests {
             None,
         );
         let value = invoice_json(&row, Vec::new());
-        // Portal đọc `amount`, dashboard đọc `totalAmount`.
+
         assert_eq!(value["amount"], 4_200_000.0);
         assert_eq!(value["totalAmount"], 4_200_000.0);
         assert!(value["paidAt"].is_null());
     }
 
-    /// Hồi quy: Nest so **riêng lần trả này** với tổng hoá đơn, nên khách trả
-    /// nhiều đợt nhỏ (3 × 1/3) không bao giờ tất toán được — hoá đơn kẹt PENDING
-    /// dù đã trả đủ. Logic đúng là cộng dồn mọi giao dịch chưa huỷ.
     #[test]
     fn invoice_is_paid_when_cumulative_payments_cover_the_total() {
         let total = 3_000_000.0;
-        // Ba đợt 1.000.000: từng đợt đều < tổng, nhưng cộng lại thì đủ.
+
         let installments = [1_000_000.0, 1_000_000.0, 1_000_000.0];
         let mut paid_so_far = 0.0;
         let mut settled_at_installment = None;
@@ -1108,7 +1248,6 @@ mod tests {
             "chỉ đợt thứ ba mới tất toán, đúng nghiệp vụ"
         );
 
-        // Một đợt trả thiếu vẫn không được coi là xong.
         let mut partial = 0.0;
         partial += 1_000_000.0;
         assert!(partial + 0.01 < total, "trả 1/3 chưa tất toán");

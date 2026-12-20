@@ -1,10 +1,24 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Bảng cấu hình cho các trang tenant portal.
 //!
 //! Mỗi trang còn lại chỉ là một dòng trong bảng này: endpoint, cột, bộ lọc.
 //! Component render nằm ở `pages/generic.rs`; nhờ vậy 50 trang không lặp lại
 //! 4 trạng thái/phân trang/tìm kiếm.
 
-use shell::resource::{Cell, ColumnDef};
+use shell::resource::{Cell, ColumnDef, Presentation};
 
 /// Cách render một trang.
 pub enum Spec {
@@ -34,6 +48,18 @@ pub struct ObjectSpec {
     pub fields: &'static [(&'static str, &'static str)],
 }
 
+/// Cách trình bày danh sách theo đường dẫn — chọn một lần cho cả sổ, không
+/// phải khai lại `presentation` trong 30 literal `ListSpec`.
+///
+/// `Board` cho luồng có bước (wave soạn hàng theo trạng thái), `Rows` cho dữ
+/// liệu ít cột đọc theo dòng (chuyến của tôi, thông báo), còn lại là bảng sổ.
+pub fn presentation_for(path: &str) -> Presentation {
+    match path {
+        "/notifications" => Presentation::Rows,
+        _ => Presentation::Table,
+    }
+}
+
 fn list(spec: ListSpec) -> Spec {
     Spec::List(spec)
 }
@@ -42,439 +68,9 @@ fn object(spec: ObjectSpec) -> Spec {
     Spec::Object(spec)
 }
 
-const TRIP_STATUSES: &[&str] = &[
-    "PLANNED",
-    "DISPATCHED",
-    "IN_PROGRESS",
-    "COMPLETED",
-    "CANCELLED",
-];
-
 /// Cấu hình cho một path. `None` = chưa khai (router sẽ render `NotPorted`).
 pub fn spec_for(path: &str) -> Option<Spec> {
     Some(match path {
-        "/inventory" => list(ListSpec {
-            eyebrow: "KHO · TỒN KHO",
-            title: "Tồn kho",
-            description: "Số lượng khả dụng theo sản phẩm và kho.",
-            endpoint: "/inventory?limit=200",
-            columns: vec![
-                ColumnDef::new("Mã hàng", Cell::Mono("productSku")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")).compact(),
-                ColumnDef::new("Lô", Cell::Mono("batchNumber")).compact(),
-                ColumnDef::new("Khả dụng", Cell::Number("quantityOnHand")),
-                ColumnDef::new("Đã giữ", Cell::Number("quantityAllocated")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Cập nhật", Cell::DateTime("updatedAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &["AVAILABLE", "LOW_STOCK", "OUT_OF_STOCK", "INACTIVE"],
-            empty_title: "Chưa có tồn kho",
-            empty_description: "Tồn kho xuất hiện sau khi nhận hàng vào kho.",
-        }),
-        "/inventory/putaway" => list(ListSpec {
-            eyebrow: "KHO · TỒN KHO",
-            title: "Cất hàng",
-            description: "Gợi ý vị trí cất hàng theo sức chứa còn lại.",
-            endpoint: "/inventory?limit=200",
-            columns: vec![
-                ColumnDef::new("Mã hàng", Cell::Mono("productSku")),
-                ColumnDef::new("Vị trí", Cell::Mono("binId")),
-                ColumnDef::new("Khả dụng", Cell::Number("quantityOnHand")),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-            ],
-            status_key: Some("status"),
-            status_options: &["AVAILABLE", "LOW_STOCK", "OUT_OF_STOCK"],
-            empty_title: "Chưa có hàng chờ cất",
-            empty_description: "Hàng về kho sẽ xuất hiện ở đây để chọn vị trí.",
-        }),
-        "/inventory/stock-alerts" => list(ListSpec {
-            eyebrow: "KHO · TỒN KHO",
-            title: "Cảnh báo tồn kho",
-            description: "SKU dưới định mức hoặc đã hết hàng.",
-            endpoint: "/inventory?limit=200",
-            columns: vec![
-                ColumnDef::new("Mã hàng", Cell::Mono("productSku")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")),
-                ColumnDef::new("Khả dụng", Cell::Number("quantityOnHand")),
-                ColumnDef::new("Định mức", Cell::Number("minQuantity")),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-            ],
-            status_key: Some("status"),
-            status_options: &["LOW_STOCK", "OUT_OF_STOCK"],
-            empty_title: "Không có cảnh báo",
-            empty_description: "Mọi SKU đang trên định mức tồn kho.",
-        }),
-        "/inventory/cycle-count" => list(ListSpec {
-            eyebrow: "KHO · TỒN KHO",
-            title: "Kiểm kê",
-            description: "Phiên kiểm kê theo kho và trạng thái.",
-            endpoint: "/inventory/cycle-counts",
-            columns: vec![
-                ColumnDef::new("Mã phiên", Cell::Mono("id")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Lịch", Cell::DateTime("scheduledAt")).compact(),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &["PENDING", "IN_PROGRESS", "COMPLETED"],
-            empty_title: "Chưa có phiên kiểm kê",
-            empty_description: "Tạo phiên kiểm kê để đối chiếu tồn thực tế.",
-        }),
-        "/inventory/adjustments" => list(ListSpec {
-            eyebrow: "KHO · TỒN KHO",
-            title: "Phiếu điều chỉnh",
-            description: "Lịch sử điều chỉnh tồn kho.",
-            endpoint: "/inventory/adjustments",
-            columns: vec![
-                ColumnDef::new("Mã hàng", Cell::Mono("productSku")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")),
-                ColumnDef::new("Thay đổi", Cell::Number("quantityChange")),
-                ColumnDef::new("Lý do", Cell::Text("reasonCode")),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).compact(),
-            ],
-            status_key: None,
-            status_options: &[],
-            empty_title: "Chưa có điều chỉnh",
-            empty_description: "Điều chỉnh tồn kho sẽ được ghi lại ở đây.",
-        }),
-        "/warehouses" => list(ListSpec {
-            eyebrow: "KHO · KHO BÃI",
-            title: "Kho bãi",
-            description: "Danh sách kho thuộc tenant.",
-            endpoint: "/warehouses?limit=200",
-            columns: vec![
-                ColumnDef::new("Mã kho", Cell::Mono("code")),
-                ColumnDef::new("Tên kho", Cell::Text("name")),
-                ColumnDef::new("Địa chỉ", Cell::Text("address")).compact(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &["ACTIVE", "INACTIVE"],
-            empty_title: "Chưa có kho",
-            empty_description: "Tạo kho đầu tiên để bắt đầu nhận hàng.",
-        }),
-        "/wms" => list(ListSpec {
-            eyebrow: "KHO · WMS",
-            title: "WMS",
-            description: "Sản phẩm đang quản lý trong kho.",
-            endpoint: "/products?limit=200",
-            columns: vec![
-                ColumnDef::new("SKU", Cell::Mono("sku")),
-                ColumnDef::new("Tên", Cell::Text("name")),
-                ColumnDef::new("Khối lượng (kg)", Cell::Number("weightKg")).compact(),
-                ColumnDef::new("Thể tích (m³)", Cell::Number("volumeCbm")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-            ],
-            status_key: Some("status"),
-            status_options: &["ACTIVE", "INACTIVE"],
-            empty_title: "Chưa có sản phẩm",
-            empty_description: "Thêm sản phẩm để dùng được nghiệp vụ kho.",
-        }),
-        "/wms/products" => list(ListSpec {
-            eyebrow: "KHO · WMS",
-            title: "Sản phẩm",
-            description: "Danh mục SKU và thuộc tính đóng gói.",
-            endpoint: "/products?limit=200",
-            columns: vec![
-                ColumnDef::new("SKU", Cell::Mono("sku")),
-                ColumnDef::new("Tên", Cell::Text("name")),
-                ColumnDef::new("Barcode", Cell::Mono("barcode")).least(),
-                ColumnDef::new("Khối lượng (kg)", Cell::Number("weightKg")).compact(),
-                ColumnDef::new("Thể tích (m³)", Cell::Number("volumeCbm")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-            ],
-            status_key: Some("status"),
-            status_options: &["ACTIVE", "INACTIVE"],
-            empty_title: "Chưa có sản phẩm",
-            empty_description: "Tạo SKU để bắt đầu dùng WMS.",
-        }),
-        "/wms/waves" => list(ListSpec {
-            eyebrow: "KHO · WMS",
-            title: "Wave picking",
-            description: "Lô soạn hàng theo kho và trạng thái.",
-            endpoint: "/waves",
-            columns: vec![
-                ColumnDef::new("Mã wave", Cell::Mono("waveNumber")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")),
-                ColumnDef::new("Đơn", Cell::Number("totalOrders")),
-                ColumnDef::new("Dòng hàng", Cell::Number("totalItems")).compact(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &["PLANNED", "ALLOCATED", "PICKING", "COMPLETED"],
-            empty_title: "Chưa có wave",
-            empty_description: "Tạo wave từ các đơn đã đóng gói.",
-        }),
-        "/wms/tasks" => list(ListSpec {
-            eyebrow: "KHO · WMS",
-            title: "Tác vụ soạn hàng",
-            description: "Tác vụ nhặt, cất, đóng gói và kiểm kê.",
-            endpoint: "/tasks",
-            columns: vec![
-                ColumnDef::new("Mã tác vụ", Cell::Mono("code")),
-                ColumnDef::new("Loại", Cell::Text("type")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")).compact(),
-                ColumnDef::new("Người làm", Cell::Text("assigneeId")).compact(),
-                ColumnDef::new("Ưu tiên", Cell::Text("priority")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-            ],
-            status_key: Some("status"),
-            status_options: &["PENDING", "IN_PROGRESS", "COMPLETED", "CANCELLED"],
-            empty_title: "Chưa có tác vụ",
-            empty_description: "Tác vụ sinh ra khi tạo wave hoặc nhận hàng.",
-        }),
-        "/wms/packing" => list(ListSpec {
-            eyebrow: "KHO · WMS",
-            title: "Đóng gói",
-            description: "Nhật ký đóng gói tại bàn.",
-            endpoint: "/inventory/ops/pack-log",
-            columns: vec![
-                ColumnDef::new("Đơn", Cell::Text("orderId")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")),
-                ColumnDef::new("Thiết bị", Cell::Mono("deviceId")),
-                ColumnDef::new("Khối lượng (g)", Cell::Number("weightGrams")).compact(),
-                ColumnDef::new("Lúc", Cell::DateTime("createdAt")),
-            ],
-            status_key: None,
-            status_options: &[],
-            empty_title: "Chưa có lần đóng gói",
-            empty_description: "Thao tác đóng gói sẽ được ghi ở đây.",
-        }),
-        "/wms/equipment" => list(ListSpec {
-            eyebrow: "KHO · WMS",
-            title: "Thiết bị",
-            description: "Lịch sử mượn/trả thiết bị của nhân viên kho.",
-            endpoint: "/inventory/ops/equipment/logs",
-            columns: vec![
-                ColumnDef::new("Thiết bị", Cell::Mono("equipmentCode")),
-                ColumnDef::new("Nhân viên", Cell::Text("staffId")),
-                ColumnDef::new("Kho", Cell::Text("warehouseId")).compact(),
-                ColumnDef::new("Mượn lúc", Cell::DateTime("checkedOutAt")),
-                ColumnDef::new("Trả lúc", Cell::DateTime("returnedAt")).compact(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-            ],
-            status_key: Some("status"),
-            status_options: &["CHECKED_OUT", "RETURNED"],
-            empty_title: "Chưa có thiết bị",
-            empty_description: "Thiết bị được ghi nhận khi nhân viên mượn.",
-        }),
-        "/logistics/control-tower" => list(ListSpec {
-            eyebrow: "VẬN TẢI · ĐIỀU PHỐI",
-            title: "Control Tower",
-            description: "Chuyến đang chạy và tiến độ giao.",
-            endpoint: "/logistics/shipments?limit=100",
-            columns: vec![
-                ColumnDef::new("Mã chuyến", Cell::Mono("trackingNumber")),
-                ColumnDef::new("Tài xế", Cell::Text("driver")),
-                ColumnDef::new("Xe", Cell::Mono("vehicle")).compact(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Tiến độ", Cell::Number("progress")),
-                ColumnDef::new("ETA", Cell::DateTime("eta")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: TRIP_STATUSES,
-            empty_title: "Chưa có chuyến",
-            empty_description: "Chuyến xuất hiện sau khi điều phối.",
-        }),
-        "/logistics/dispatch" => list(ListSpec {
-            eyebrow: "VẬN TẢI · ĐIỀU PHỐI",
-            title: "Điều phối",
-            description: "Đơn chưa gán chuyến.",
-            endpoint: "/logistics/dispatch/unassigned-orders",
-            columns: vec![
-                ColumnDef::new("Mã vận đơn", Cell::Mono("trackingCode")),
-                ColumnDef::new("Người nhận", Cell::Text("recipientName")),
-                ColumnDef::new("SĐT", Cell::Mono("recipientPhone")).compact(),
-                ColumnDef::new("Địa chỉ", Cell::Text("recipientAddress")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &["NEW", "UNASSIGNED"],
-            empty_title: "Không còn đơn chờ điều phối",
-            empty_description: "Mọi đơn đã được gán chuyến.",
-        }),
-        "/logistics/optimize" => list(ListSpec {
-            eyebrow: "VẬN TẢI · ĐIỀU PHỐI",
-            title: "Tối ưu lộ trình",
-            description: "Chuyến đang lập kế hoạch để tối ưu thứ tự điểm dừng.",
-            endpoint: "/trips?limit=100",
-            columns: vec![
-                ColumnDef::new("Mã chuyến", Cell::Mono("tripCode")),
-                ColumnDef::new("Xe", Cell::Text("vehicleId")).compact(),
-                ColumnDef::new("Tài xế", Cell::Text("driverId")).compact(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Quãng đường dự kiến", Cell::Number("estimatedDistanceKm")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: TRIP_STATUSES,
-            empty_title: "Chưa có chuyến để tối ưu",
-            empty_description: "Tạo chuyến ở trạng thái kế hoạch rồi tối ưu.",
-        }),
-        "/logistics/vehicles" => list(ListSpec {
-            eyebrow: "VẬN TẢI · ĐỘI XE",
-            title: "Xe",
-            description: "Danh sách xe và trạng thái sử dụng.",
-            endpoint: "/vehicles?limit=200",
-            columns: vec![
-                ColumnDef::new("Biển số", Cell::Mono("plateNumber")),
-                ColumnDef::new("Loại", Cell::Text("type")),
-                ColumnDef::new("Tải trọng (kg)", Cell::Number("capacityKg")).compact(),
-                ColumnDef::new("Thể tích (m³)", Cell::Number("capacityCbm")).compact(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &["AVAILABLE", "IN_USE", "MAINTENANCE"],
-            empty_title: "Chưa có xe",
-            empty_description: "Thêm xe để điều phối chuyến.",
-        }),
-        "/drivers" => list(ListSpec {
-            eyebrow: "VẬN TẢI · ĐỘI XE",
-            title: "Tài xế",
-            description: "Hồ sơ tài xế và trạng thái.",
-            endpoint: "/drivers",
-            columns: vec![
-                ColumnDef::new("Tên", Cell::Text("name")),
-                ColumnDef::new("SĐT", Cell::Mono("phone")).compact(),
-                ColumnDef::new("Bằng lái", Cell::Mono("licenseNumber")).compact(),
-                ColumnDef::new("Hết hạn", Cell::Date("licenseExpiry")).least(),
-                ColumnDef::new("Xe đang gán", Cell::Text("vehicleAssigned")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-            ],
-            status_key: Some("status"),
-            status_options: &["AVAILABLE", "ON_TRIP", "OFF_DUTY", "SUSPENDED", "OFFLINE"],
-            empty_title: "Chưa có tài xế",
-            empty_description: "Thêm hồ sơ tài xế để điều phối chuyến.",
-        }),
-        "/logistics/geofences" => list(ListSpec {
-            eyebrow: "VẬN TẢI · GIÁM SÁT",
-            title: "Vùng giám sát",
-            description: "Geofence dạng polygon cho cảnh báo ra/vào vùng.",
-            endpoint: "/geofences",
-            columns: vec![
-                ColumnDef::new("Tên vùng", Cell::Text("name")),
-                ColumnDef::new("Loại", Cell::Text("zoneType")),
-                ColumnDef::new("Kích hoạt", Cell::Bool("isActive")),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).compact(),
-            ],
-            status_key: None,
-            status_options: &[],
-            empty_title: "Chưa có vùng",
-            empty_description: "Vẽ polygon để nhận cảnh báo ra/vào vùng.",
-        }),
-        "/logistics/sos" => list(ListSpec {
-            eyebrow: "VẬN TẢI · AN TOÀN",
-            title: "Cảnh báo SOS",
-            description: "Cảnh báo từ tài xế, ưu tiên xử lý theo thời gian.",
-            endpoint: "/logistics/sos?limit=100",
-            columns: vec![
-                ColumnDef::new("Mã", Cell::Mono("sosCode")),
-                ColumnDef::new("Tài xế", Cell::Text("driverName")),
-                ColumnDef::new("Chuyến", Cell::Mono("tripCode")).compact(),
-                ColumnDef::new("Nội dung", Cell::Text("message")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Lúc", Cell::DateTime("createdAt")),
-            ],
-            status_key: Some("status"),
-            status_options: &["OPEN", "ACKNOWLEDGED", "RESOLVED"],
-            empty_title: "Không có SOS",
-            empty_description: "Không có cảnh báo nào đang mở.",
-        }),
-        "/logistics/returns" => list(ListSpec {
-            eyebrow: "VẬN TẢI · TRẢ HÀNG",
-            title: "Trả hàng",
-            description: "Yêu cầu trả hàng cần lấy và nhận về kho.",
-            endpoint: "/logistics/returns?limit=100",
-            columns: vec![
-                ColumnDef::new("Mã trả", Cell::Mono("returnCode")),
-                ColumnDef::new("Mã vận đơn", Cell::Mono("trackingCode")).compact(),
-                ColumnDef::new("Loại", Cell::Text("returnType")).least(),
-                ColumnDef::new("Địa chỉ lấy", Cell::Text("pickupAddress")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")),
-            ],
-            status_key: Some("status"),
-            status_options: &[
-                "PENDING",
-                "APPROVED",
-                "PICKUP_SCHEDULED",
-                "PICKED_UP",
-                "INSPECTED",
-                "REFUNDED",
-                "REJECTED",
-                "CLOSED",
-            ],
-            empty_title: "Chưa có yêu cầu trả",
-            empty_description: "Yêu cầu trả hàng từ khách sẽ xuất hiện ở đây.",
-        }),
-        "/logistics/expenses" => list(ListSpec {
-            eyebrow: "VẬN TẢI · CHI PHÍ",
-            title: "Chi phí chuyến",
-            description: "Phiếu chi của tài xế theo chuyến.",
-            endpoint: "/logistics/finance/expenses",
-            columns: vec![
-                ColumnDef::new("Tài xế", Cell::Text("driverName")),
-                ColumnDef::new("Chuyến", Cell::Mono("tripCode")).compact(),
-                ColumnDef::new("Loại", Cell::Text("category")),
-                ColumnDef::new("Số tiền", Cell::Currency("amount")),
-                ColumnDef::new("Ghi chú", Cell::Text("note")).least(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &["PENDING", "SUBMITTED", "APPROVED", "REJECTED"],
-            empty_title: "Chưa có phiếu chi",
-            empty_description: "Tài xế gửi chi phí sẽ xuất hiện ở đây để duyệt.",
-        }),
-        "/logistics/reports" => object(ObjectSpec {
-            eyebrow: "VẬN TẢI · BÁO CÁO",
-            title: "Báo cáo vận tải",
-            description: "Tổng hợp chuyến trong kỳ.",
-            endpoint: "/logistics/reports/trips",
-            fields: &[
-                ("total", "Tổng chuyến"),
-                ("completed", "Hoàn thành"),
-                ("completionRate", "Tỷ lệ hoàn thành"),
-                ("distanceKm", "Tổng km"),
-            ],
-        }),
-        "/finance/cod" => list(ListSpec {
-            eyebrow: "TÀI CHÍNH · COD",
-            title: "Đối soát COD",
-            description: "Tiền tài xế thu hộ và đã nộp.",
-            endpoint: "/finance/cod?limit=100",
-            columns: vec![
-                ColumnDef::new("Tài xế", Cell::Text("driverName")),
-                ColumnDef::new("Đã thu", Cell::Currency("totalCodCollected")),
-                ColumnDef::new("Chi phí", Cell::Currency("totalExpensesDeducted")).compact(),
-                ColumnDef::new("Đã nộp", Cell::Currency("amountRemitted")),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: &[
-                "PENDING",
-                "SUBMITTED",
-                "APPROVED",
-                "REJECTED",
-                "RECONCILED",
-                "SETTLED",
-            ],
-            empty_title: "Chưa có quyết toán",
-            empty_description: "Quyết toán sinh ra khi tài xế nộp tiền.",
-        }),
-        "/finance/reports" => object(ObjectSpec {
-            eyebrow: "TÀI CHÍNH · BÁO CÁO",
-            title: "Báo cáo tài chính",
-            description: "Doanh thu, chi phí và lợi nhuận trong tháng.",
-            endpoint: "/tenant/reports/costs",
-            fields: &[("period", "Kỳ"), ("total", "Tổng chi phí")],
-        }),
         "/admin/billing" => object(ObjectSpec {
             eyebrow: "QUẢN TRỊ · GÓI DỊCH VỤ",
             title: "Gói dịch vụ",
@@ -502,24 +98,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             empty_title: "Chưa có khách hàng",
             empty_description: "Tạo khách hàng để cấp tài khoản customer portal.",
         }),
-        "/admin/ai-insights" => list(ListSpec {
-            eyebrow: "QUẢN TRỊ · AI",
-            title: "AI insights",
-            description: "Phản hồi của con người với dự đoán AI.",
-            endpoint: "/logistics/ai/feedbacks",
-            columns: vec![
-                ColumnDef::new("Model", Cell::Mono("modelId")),
-                ColumnDef::new("Đối tượng", Cell::Text("resourceType")),
-                ColumnDef::new("AI dự đoán", Cell::Text("aiPrediction")).compact(),
-                ColumnDef::new("Người sửa", Cell::Text("humanCorrected")),
-                ColumnDef::new("Dùng huấn luyện", Cell::Bool("isUsedForTrain")).least(),
-                ColumnDef::new("Lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: None,
-            status_options: &[],
-            empty_title: "Chưa có phản hồi",
-            empty_description: "Phản hồi gửi từ portal sẽ xuất hiện ở đây.",
-        }),
         "/users" => list(ListSpec {
             eyebrow: "QUẢN TRỊ · NGƯỜI DÙNG",
             title: "Người dùng",
@@ -546,7 +124,7 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             columns: vec![
                 ColumnDef::new("Tên vai trò", Cell::Text("name")),
                 ColumnDef::new("Hệ thống", Cell::Bool("isSystemDefault")),
-                ColumnDef::new("Thành viên", Cell::Number("memberCount")).compact(),
+                ColumnDef::new("Thành viên", Cell::Number("_count.users")).compact(),
                 ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).least(),
             ],
             status_key: None,
@@ -596,7 +174,7 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             columns: vec![
                 ColumnDef::new("Mã", Cell::Mono("code")),
                 ColumnDef::new("Tên", Cell::Text("name")),
-                ColumnDef::new("Loại", Cell::Text("type")).compact(),
+                ColumnDef::new("Loại", Cell::Code("type")).compact(),
                 ColumnDef::new("Địa chỉ", Cell::Text("address")).least(),
                 ColumnDef::new("Trạng thái", Cell::Text("status")),
                 ColumnDef::new("Tạo lúc", Cell::DateTime("createdAt")).least(),
@@ -614,7 +192,7 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             columns: vec![
                 ColumnDef::new("Tiêu đề", Cell::Text("title")),
                 ColumnDef::new("Nội dung", Cell::Text("body")).compact(),
-                ColumnDef::new("Kênh", Cell::Text("channel")).least(),
+                ColumnDef::new("Kênh", Cell::Code("channel")).least(),
                 ColumnDef::new("Đã đọc", Cell::Bool("isRead")),
                 ColumnDef::new("Lúc", Cell::DateTime("createdAt")),
             ],

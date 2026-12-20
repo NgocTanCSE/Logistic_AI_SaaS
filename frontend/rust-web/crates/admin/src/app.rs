@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Router Admin Portal (Super Admin).
 
 use leptos::prelude::*;
@@ -5,6 +19,7 @@ use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
 
 use crate::pages::generic::GenericPage;
+use shell::HandoffCard;
 
 #[cfg(test)]
 pub fn route_table() -> Vec<&'static str> {
@@ -12,40 +27,42 @@ pub fn route_table() -> Vec<&'static str> {
         "/",
         "/login",
         "/tenant",
-        "/admin/login",
-        "/admin/forgot-password",
-        "/admin/reset-password",
-        "/admin/dashboard",
-        "/admin/tenants",
-        "/admin/tenants/:id",
-        "/admin/billing",
-        "/admin/audit-logs",
-        "/admin/orders",
-        "/admin/orders/new",
-        "/admin/orders/upload",
-        "/admin/shipments",
-        "/admin/control-tower",
-        "/admin/pricing",
-        "/admin/ai-insights",
-        "/admin/ai-models",
-        "/admin/customer-support",
-        "/admin/driver-assistant",
-        "/admin/managerial-insights",
-        "/admin/profile",
+        "/forgot-password",
+        "/reset-password",
+        "/dashboard",
+        "/tenants",
+        "/tenants/:id",
+        "/billing",
+        "/platform-report",
+        "/audit-logs",
+        // Các đường dẫn dưới đây vẫn là route của portal Nền tảng nhưng render
+        // `HandoffCard` sang app sở hữu (đơn/OMS, vận đơn/AI/TMS). Giữ trong bảng
+        // route vì URL vẫn phải mở được, chỉ không dựng bảng dữ liệu tenant.
+        "/orders",
+        "/orders/new",
+        "/orders/upload",
+        "/shipments",
+        "/control-tower",
+        "/ai-insights",
+        "/ai-models",
+        "/pricing",
+        "/customer-support",
+        "/driver-assistant",
+        "/managerial-insights",
+        "/profile",
     ]
 }
 
 #[component]
 pub fn AppRouter() -> impl IntoView {
     view! {
-        <Router>
+        <Router base=shared::auth::Portal::router_base()>
             <Routes fallback=|| view! { <NotFound /> }>
-                <Route path=path!("/admin/login") view=LoginPage />
                 <Route path=path!("/login") view=LoginPage />
 
                 <Route path=path!("/") view=RedirectDashboard />
                 <Route path=path!("/tenant") view=RedirectDashboard />
-                <Route path=path!("/admin/forgot-password") view=|| view! {
+                <Route path=path!("/forgot-password") view=|| view! {
                     <shell::ForgotPassword
                         portal=shared::auth::Portal::Admin
                         endpoint="/admin/auth/forgot-password"
@@ -53,7 +70,7 @@ pub fn AppRouter() -> impl IntoView {
                         standalone=true
                     />
                 } />
-                <Route path=path!("/admin/reset-password") view=|| view! {
+                <Route path=path!("/reset-password") view=|| view! {
                     <shell::ResetPassword
                         portal=shared::auth::Portal::Admin
                         endpoint="/admin/auth/reset-password"
@@ -61,23 +78,29 @@ pub fn AppRouter() -> impl IntoView {
                         standalone=true
                     />
                 } />
-                <Route path=path!("/admin/dashboard") view=|| view! { <Shell><GenericPage path="/admin/dashboard"/></Shell> } />
-                <Route path=path!("/admin/tenants") view=|| view! { <Shell><crate::pages::tenants::Tenants /></Shell> } />
-                <Route path=path!("/admin/tenants/:id") view=|| view! { <Shell><crate::pages::details::TenantDetail /></Shell> } />
-                <Route path=path!("/admin/billing") view=|| view! { <Shell><GenericPage path="/admin/billing"/></Shell> } />
-                <Route path=path!("/admin/audit-logs") view=|| view! { <Shell><GenericPage path="/admin/audit-logs"/></Shell> } />
-                <Route path=path!("/admin/orders") view=|| view! { <Shell><GenericPage path="/admin/orders"/></Shell> } />
-                <Route path=path!("/admin/orders/new") view=|| view! { <Shell><crate::pages::new_order::NewOrder /></Shell> } />
-                <Route path=path!("/admin/orders/upload") view=|| view! { <Shell><crate::pages::upload::UploadOrders /></Shell> } />
-                <Route path=path!("/admin/shipments") view=|| view! { <Shell><GenericPage path="/admin/shipments"/></Shell> } />
-                <Route path=path!("/admin/control-tower") view=|| view! { <Shell><GenericPage path="/admin/control-tower"/></Shell> } />
-                <Route path=path!("/admin/pricing") view=|| view! { <Shell><crate::pages::pricing::Pricing /></Shell> } />
-                <Route path=path!("/admin/ai-insights") view=|| view! { <Shell><GenericPage path="/admin/ai-insights"/></Shell> } />
-                <Route path=path!("/admin/ai-models") view=|| view! { <Shell><GenericPage path="/admin/ai-models"/></Shell> } />
-                <Route path=path!("/admin/customer-support") view=|| view! { <Shell><crate::pages::assistants::CustomerSupport /></Shell> } />
-                <Route path=path!("/admin/driver-assistant") view=|| view! { <Shell><crate::pages::assistants::DriverAssistant /></Shell> } />
-                <Route path=path!("/admin/managerial-insights") view=|| view! { <Shell><GenericPage path="/admin/managerial-insights"/></Shell> } />
-                <Route path=path!("/admin/profile") view=|| view! { <Shell><GenericPage path="/admin/profile"/></Shell> } />
+                <Route path=path!("/dashboard") view=|| view! { <Shell><crate::pages::dashboard::Dashboard /></Shell> } />
+                <Route path=path!("/tenants") view=|| view! { <Shell><crate::pages::tenants::Tenants /></Shell> } />
+                <Route path=path!("/tenants/:id") view=|| view! { <Shell><crate::pages::details::TenantDetail /></Shell> } />
+                <Route path=path!("/billing") view=|| view! { <Shell><crate::pages::billing::BillingPage /></Shell> } />
+                <Route path=path!("/platform-report") view=|| view! { <Shell><crate::pages::platform_report::PlatformReportPage /></Shell> } />
+                <Route path=path!("/audit-logs") view=|| view! { <Shell><crate::pages::audit_logs::AuditLogsPage /></Shell> } />
+                // Đơn, vận đơn và AI là dữ liệu **của tenant**: app Nền tảng không
+                // sở hữu (`domain::app::APPS`: platform chỉ owns tenant/plan/
+                // platform-invoice). Token SUPER_ADMIN không có `tenant_id` nên
+                // mọi handler tenant-scope trả 500 — dựng lại bảng ở đây chỉ tạo
+                // một màn hình luôn lỗi. Dẫn sang app sở hữu.
+                <Route path=path!("/orders") view=|| view! { <Shell><HandoffCard app="oms" inner="orders" reason="Đơn hàng của từng tenant nằm trong app Quản trị đơn."/></Shell> } />
+                <Route path=path!("/orders/new") view=|| view! { <Shell><HandoffCard app="oms" inner="orders" reason="Tạo đơn là việc của app Quản trị đơn, nơi có đủ ngữ cảnh kho và tuyến."/></Shell> } />
+                <Route path=path!("/orders/upload") view=|| view! { <Shell><HandoffCard app="oms" inner="orders" reason="Tải đơn lên thuộc app Quản trị đơn."/></Shell> } />
+                <Route path=path!("/shipments") view=|| view! { <Shell><HandoffCard app="tms" inner="trips" reason="Vận đơn và tiến độ chuyến nằm trong app Điều phối."/></Shell> } />
+                <Route path=path!("/control-tower") view=|| view! { <Shell><HandoffCard app="tms" inner="control-tower" reason="Control Tower là màn điều phối realtime của app Điều phối."/></Shell> } />
+                <Route path=path!("/pricing") view=|| view! { <Shell><crate::pages::pricing::Pricing /></Shell> } />
+                <Route path=path!("/ai-insights") view=|| view! { <Shell><HandoffCard app="tms" inner="ai-insights" reason="Phản hồi dự đoán AI gắn với chuyến, thuộc app Điều phối."/></Shell> } />
+                <Route path=path!("/ai-models") view=|| view! { <Shell><HandoffCard app="tms" inner="ai-models" reason="Mô hình AI phục vụ điều phối nên thuộc app Điều phối."/></Shell> } />
+                <Route path=path!("/customer-support") view=|| view! { <Shell><crate::pages::assistants::CustomerSupport /></Shell> } />
+                <Route path=path!("/driver-assistant") view=|| view! { <Shell><crate::pages::assistants::DriverAssistant /></Shell> } />
+                <Route path=path!("/managerial-insights") view=|| view! { <Shell><GenericPage path="/admin/managerial-insights"/></Shell> } />
+                <Route path=path!("/profile") view=|| view! { <Shell><crate::pages::profile::ProfilePage /></Shell> } />
 
                 <Route path=path!("/*any") view=|| view! { <Shell><NotFound /></Shell> } />
             </Routes>
@@ -88,7 +111,7 @@ pub fn AppRouter() -> impl IntoView {
 /// `/` và `/tenant` chỉ là lối vào dashboard, giống `redirect()` của Next.
 #[component]
 fn RedirectDashboard() -> impl IntoView {
-    leptos_router::hooks::use_navigate()("/admin/dashboard", Default::default());
+    leptos_router::hooks::use_navigate()("/dashboard", Default::default());
     view! { <Shell><Redirecting /></Shell> }
 }
 
@@ -103,7 +126,7 @@ fn Redirecting() -> impl IntoView {
 
 #[component]
 fn Shell(children: Children) -> impl IntoView {
-    view! { <shell::AppShellFor nav=shell::ADMIN_NAV subtitle="Super Admin">{children()}</shell::AppShellFor> }
+    view! { <shell::AppShellFor nav=shell::ADMIN_NAV subtitle="Super Admin" portal=shared::auth::Portal::Admin>{children()}</shell::AppShellFor> }
 }
 
 #[component]
@@ -129,27 +152,28 @@ mod tests {
     fn routes_cover_the_next_admin_pages() {
         let next = [
             "/",
-            "/admin/ai-insights",
-            "/admin/ai-models",
-            "/admin/audit-logs",
-            "/admin/billing",
-            "/admin/control-tower",
-            "/admin/customer-support",
-            "/admin/driver-assistant",
-            "/admin/forgot-password",
-            "/admin/login",
-            "/admin/managerial-insights",
-            "/admin/orders",
-            "/admin/orders/new",
-            "/admin/orders/upload",
-            "/admin/pricing",
-            "/admin/profile",
-            "/admin/reset-password",
-            "/admin/shipments",
-            "/admin/tenants",
-            "/admin/tenants/:id",
             "/login",
             "/tenant",
+            "/forgot-password",
+            "/reset-password",
+            "/dashboard",
+            "/tenants",
+            "/tenants/:id",
+            "/billing",
+            "/platform-report",
+            "/audit-logs",
+            "/orders",
+            "/orders/new",
+            "/orders/upload",
+            "/shipments",
+            "/control-tower",
+            "/ai-insights",
+            "/ai-models",
+            "/pricing",
+            "/customer-support",
+            "/driver-assistant",
+            "/managerial-insights",
+            "/profile",
         ];
         let table = route_table();
         for path in next {

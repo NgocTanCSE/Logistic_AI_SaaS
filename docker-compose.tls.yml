@@ -1,0 +1,67 @@
+# Copyright 2026 SmartLogi contributors
+
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+# Override TLS opt-in cho edge (mặc định `docker-compose.yml` vẫn HTTP thuần cho
+# local). Cách chạy:
+#
+#   # Cert self-signed (dev) hoặc cert thật đặt ở deploy/tls/ (đã gitignore):
+#   install -d deploy/tls
+#   openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+#     -subj "/CN=localhost" \
+#     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+#     -keyout deploy/tls/privkey.pem -out deploy/tls/fullchain.pem
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+#
+# Biến môi trường tuỳ chọn:
+#   TLS_CERT_PATH  đường dẫn cert fullchain trên host (mặc định ./deploy/tls/fullchain.pem)
+#   TLS_KEY_PATH   đường dẫn private key trên host   (mặc định ./deploy/tls/privkey.pem)
+#   TLS_HTTPS_PORT cổng HTTPS công bố ra loopback   (mặc định 443; port khác 443
+#                  được tự thêm vào Location redirect, ví dụ :8443)
+#   TLS_NGINX_CONF template nginx TLS trên host (mặc định ./deploy/edge/nginx.tls.conf)
+#
+# HTTP :4200 (container :80) chỉ còn redirect 301 sang HTTPS (trừ ACME/health).
+services:
+  edge:
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        port="$${TLS_HTTPS_PORT:-443}"
+        suffix=""
+        if [ "$$port" != "443" ]; then
+          suffix=":$$port"
+        fi
+        export TLS_HTTPS_PORT="$$port"
+        export TLS_REDIRECT_SUFFIX="$$suffix"
+        envsubst '$${TLS_HTTPS_PORT} $${TLS_REDIRECT_SUFFIX}' \
+          < /etc/nginx/tls-template/nginx.tls.conf.template \
+          > /tmp/smartlogi-edge.conf
+        exec /docker-entrypoint.sh nginx -g 'daemon off;'
+    environment:
+      - TLS_HTTPS_PORT=${TLS_HTTPS_PORT:-443}
+    volumes:
+      # Ghi đè config HTTP mặc định bằng loader include file đã render TLS.
+      - ./deploy/edge/nginx.tls.loader.conf:/etc/nginx/conf.d/default.conf:ro
+      # Template nginx.tls.conf; entrypoint envsubst ra /tmp trước khi chạy.
+      - ${TLS_NGINX_CONF:-./deploy/edge/nginx.tls.conf}:/etc/nginx/tls-template/nginx.tls.conf.template:ro
+      # `deploy/edge` cũng chứa landing + snippet security headers.
+      - ./deploy/edge:/srv/edge:ro
+      - ${TLS_CERT_PATH:-./deploy/tls/fullchain.pem}:/etc/nginx/tls/fullchain.pem:ro
+      - ${TLS_KEY_PATH:-./deploy/tls/privkey.pem}:/etc/nginx/tls/privkey.pem:ro
+      # Webroot ACME HTTP-01 (certbot ghi challenge vào đây); đã gitignore.
+      - ./deploy/tls/acme:/var/www/certbot
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${TLS_HTTPS_PORT:-443}:443"

@@ -1,8 +1,22 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Đội xe: xe, tài xế, geofence, GPS, và logistics control-tower (shipments,
 //! dispatch, routing, báo cáo, SOS, chi phí, COD).
 //!
 //! Hành vi bám controller Nest; chỗ nào Nest gọi service/model không có trong
-//! schema thì trả 400 kèm lý do rõ ràng thay vì 501 hoặc số liệu bịa.
+//! schema thì trả 400 kèm lý do rõ ràng thay vì số liệu bịa.
 
 use axum::{
     extract::{Path, Query, State},
@@ -17,7 +31,11 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{guard, iso, opt_iso, page, tx_of, PageQuery},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{guard, iso, opt_iso, page, tx_of, PageQuery},
+    },
     state::AppState,
 };
 
@@ -253,8 +271,10 @@ async fn create_vehicle(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateVehicleBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::VehiclesManage)?;
 
     // Nest từng tạo với status "ACTIVE" — giá trị không tồn tại trong bộ
@@ -302,7 +322,16 @@ async fn create_vehicle(
         _ => ApiError::Database(error),
     })?;
 
-    Ok(Json(vehicle_json(&row)))
+    let value = vehicle_json(&row);
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "VEHICLE_CREATED", "Vehicle")
+            .with_resource(&row.0)
+            .with_new(value.clone()),
+    )
+    .await?;
+
+    Ok(Json(value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -327,9 +356,11 @@ async fn update_vehicle(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateVehicleBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::VehiclesManage)?;
 
     if let Some(status) = body.status.as_deref() {
@@ -365,6 +396,14 @@ async fn update_vehicle(
         }
     }
 
+    let before: Option<VehicleRow> = sqlx::query_as(&format!(
+        "SELECT {VEHICLE_SELECT} FROM vehicles WHERE id = $1 AND deleted_at IS NULL LIMIT 1"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let before = before.ok_or(ApiError::NotFound)?;
+
     let row: Option<VehicleRow> = sqlx::query_as(&format!(
         "UPDATE vehicles SET plate_number = COALESCE($2, plate_number), \
            \"type\" = COALESCE($3, \"type\"), \
@@ -391,7 +430,17 @@ async fn update_vehicle(
     })?;
 
     match row {
-        Some(row) => Ok(Json(vehicle_json(&row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "VEHICLE_UPDATED", "Vehicle")
+                    .with_resource(&id)
+                    .with_old(vehicle_json(&before))
+                    .with_new(vehicle_json(&row)),
+            )
+            .await?;
+            Ok(Json(vehicle_json(&row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
@@ -400,8 +449,10 @@ async fn remove_vehicle(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::VehiclesManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -421,6 +472,14 @@ async fn remove_vehicle(
         ));
     }
 
+    let before: Option<VehicleRow> = sqlx::query_as(&format!(
+        "SELECT {VEHICLE_SELECT} FROM vehicles WHERE id = $1 AND deleted_at IS NULL LIMIT 1"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let before = before.ok_or(ApiError::NotFound)?;
+
     let row: Option<VehicleRow> = sqlx::query_as(&format!(
         "UPDATE vehicles SET deleted_at = now(), updated_at = now() \
          WHERE id = $1 AND deleted_at IS NULL RETURNING {VEHICLE_SELECT}"
@@ -430,7 +489,17 @@ async fn remove_vehicle(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(vehicle_json(&row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "VEHICLE_DELETED", "Vehicle")
+                    .with_resource(&id)
+                    .with_old(vehicle_json(&before))
+                    .with_new(json!({ "plateNumber": &row.1, "deleted": true })),
+            )
+            .await?;
+            Ok(Json(vehicle_json(&row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
@@ -648,8 +717,10 @@ async fn create_driver(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateDriverBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::DriversManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -725,7 +796,22 @@ async fn create_driver(
         _ => ApiError::Database(error),
     })?;
 
-    Ok(Json(driver_view(&row, None, None)))
+    let value = driver_view(&row, None, None);
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "DRIVER_CREATED", "Driver")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "userId": &user_id,
+                "name": &row.1,
+                "licenseClass": &row.3,
+                "licenseExpiry": row.5,
+                "status": &row.4,
+            })),
+    )
+    .await?;
+
+    Ok(Json(value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -749,9 +835,11 @@ async fn update_driver(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<UpdateDriverBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::DriversManage)?;
 
     if let Some(status) = body.status.as_deref() {
@@ -777,6 +865,17 @@ async fn update_driver(
     // `$1` là `drivers.id`, nên không được dùng làm `tenant_users.id` — subquery
     // cũ luôn trả NULL, và `DriverRow.1` là `String` (không `Option`) ⇒ decode
     // UnexpectedNull ⇒ 500 sau khi UPDATE đã thành công. Tra user qua `drivers`.
+    let before: Option<DriverRow> = sqlx::query_as(
+        "SELECT d.id, COALESCE(u.full_name, ''), u.phone, d.license_class, d.status, \
+                d.license_expiry, COALESCE(u.email, '') \
+         FROM drivers d LEFT JOIN tenant_users u ON u.id = d.user_id \
+         WHERE d.id = $1 AND d.deleted_at IS NULL LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let before = before.ok_or(ApiError::NotFound)?;
+
     let row: Option<DriverRow> = sqlx::query_as(
         "UPDATE drivers SET license_class = COALESCE($2, license_class), \
            license_expiry = COALESCE($3, license_expiry), \
@@ -798,6 +897,22 @@ async fn update_driver(
 
     match row {
         Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "DRIVER_UPDATED", "Driver")
+                    .with_resource(&id)
+                    .with_old(json!({
+                        "licenseClass": &before.3,
+                        "licenseExpiry": before.5,
+                        "status": &before.4,
+                    }))
+                    .with_new(json!({
+                        "licenseClass": &row.3,
+                        "licenseExpiry": row.5,
+                        "status": &row.4,
+                    })),
+            )
+            .await?;
             let location = load_location(tx, &row.0).await?;
             Ok(Json(driver_view(&row, None, location)))
         }
@@ -958,8 +1073,10 @@ async fn log_fuel(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ExpenseLogBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::VehiclesManage)?;
 
     if let Some(vehicle_id) = body.vehicle_id.as_deref().filter(|v| !v.is_empty()) {
@@ -1008,10 +1125,31 @@ async fn log_fuel(
     let value = insert_expense(
         tx,
         &driver_id,
-        trip_id,
+        trip_id.clone(),
         amount,
         "FUEL",
         (!note.is_empty()).then_some(note),
+    )
+    .await?;
+
+    let expense_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "FUEL_LOGGED", "TripExpense")
+            .with_resource(&expense_id)
+            .with_new(json!({
+                "driverId": &driver_id,
+                "tripId": &trip_id,
+                "vehicleId": &body.vehicle_id,
+                "amount": amount,
+                "category": "FUEL",
+                "note": value.get("note"),
+                "status": "PENDING",
+            })),
     )
     .await?;
 
@@ -1022,8 +1160,10 @@ async fn log_maintenance(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ExpenseLogBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::VehiclesManage)?;
 
     if let Some(vehicle_id) = body.vehicle_id.as_deref().filter(|v| !v.is_empty()) {
@@ -1065,10 +1205,31 @@ async fn log_maintenance(
     let value = insert_expense(
         tx,
         &driver_id,
-        trip_id,
+        trip_id.clone(),
         amount,
         "MAINTENANCE",
         (!note.is_empty()).then_some(note),
+    )
+    .await?;
+
+    let expense_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "MAINTENANCE_LOGGED", "TripExpense")
+            .with_resource(&expense_id)
+            .with_new(json!({
+                "driverId": &driver_id,
+                "tripId": &trip_id,
+                "vehicleId": &body.vehicle_id,
+                "amount": amount,
+                "category": "MAINTENANCE",
+                "note": value.get("note"),
+                "status": "PENDING",
+            })),
     )
     .await?;
 

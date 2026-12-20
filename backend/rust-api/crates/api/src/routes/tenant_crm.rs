@@ -1,12 +1,16 @@
-//! Khách hàng (CRM), chi nhánh mức tenant, mô hình AI và điều phối tuyến.
-//!
-//! Các route này còn 501 sau B12. Hành vi bám controller Nest:
-//! - `branches` (không có tiền tố `tenant/`) dùng cho quản lý kho;
-//! - `clients` + `clients/:id/users` cho CRM;
-//! - `ai/models` CRUD: khi đặt `isCurrent` thì hạ cờ mô hình cũ cùng `type`;
-//! - `logistics/routing/optimize-async` tạo job (tính tuyến ngay tại request —
-//!   không có worker nền nên job không bao giờ tự chuyển COMPLETED), `jobs/:id`
-//!   đọc, `apply` ghi thứ tự dừng vào `trip_stops` — không gọi model ngoài.
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use axum::{
     extract::{Path, Query, State},
@@ -21,7 +25,11 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{camelize, guard, iso, opt_iso, tx_of},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{camelize, guard, iso, opt_iso, tx_of},
+    },
     state::AppState,
 };
 
@@ -52,6 +60,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "POST /api/v1/logistics/finance/ai/feedback",
     "GET /api/v1/logistics/drivers/ranking",
     "POST /api/v1/logistics/routing/optimize-async",
+    "GET /api/v1/logistics/routing/jobs",
     "GET /api/v1/logistics/routing/jobs/{jobId}",
     "POST /api/v1/logistics/routing/jobs/{jobId}/apply",
 ];
@@ -93,6 +102,7 @@ pub fn protected_router() -> Router<AppState> {
             "/logistics/routing/optimize-async",
             post(create_routing_job),
         )
+        .route("/logistics/routing/jobs", get(list_routing_jobs))
         .route("/logistics/routing/jobs/{job_id}", get(routing_job))
         .route(
             "/logistics/routing/jobs/{job_id}/apply",
@@ -118,17 +128,7 @@ struct ListQuery {
     model_type: String,
 }
 
-// ---------------------------------------------------------------------------
-// Chi nhánh (branches, không phải tenant/branches)
-// ---------------------------------------------------------------------------
-
-/// `(id, code, name, type, address, status, manager_id, created_at, updated_at)`.
 #[allow(clippy::type_complexity)]
-/// `(branch_json, manager_json)` — Nest `branch.findMany` **không** `select` nên
-/// trả toàn bộ cột (`lat`, `lng`, `capacityCbm`, `tenantId`, `deletedAt`…).
-/// Liệt kê tay từng cột từng làm `BranchRow` lệch số cột so với `SELECT` và
-/// panic `column index out of bounds` khi đọc — trả bằng `to_jsonb` để không
-/// bao giờ lệch nữa.
 type BranchRow = (Value, Option<Value>);
 
 fn branch_json(row: &BranchRow) -> Value {
@@ -140,9 +140,6 @@ const BRANCH_SELECT: &str = r#"to_jsonb(b) AS branch_json,
       FROM tenant_users u WHERE u.id = b.manager_id) AS manager_json
      FROM branches b"#;
 
-/// Đọc lại một chi nhánh kèm `manager` sau khi ghi. Không dùng `RETURNING` với
-/// `BRANCH_SELECT` được: mệnh đề đó đã có `FROM branches b`, còn `RETURNING` chỉ
-/// tham chiếu được dòng vừa ghi.
 async fn fetch_branch(
     tx: &mut Transaction<'static, Postgres>,
     id: &str,
@@ -193,8 +190,6 @@ async fn branch_detail(
 
     let row = row.ok_or(ApiError::NotFound)?;
 
-    // Nest include `manager` (full `tenant_users`); list không include nên chỉ
-    // detail mới có khoá này.
     let mut value = branch_json(&row);
     if let Some(object) = value.as_object_mut() {
         object.insert(
@@ -226,8 +221,10 @@ async fn create_branch(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<BranchBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms"])?;
     user.require(Permission::WarehousesManage)?;
 
     let required = [
@@ -280,6 +277,13 @@ async fn create_branch(
     })?;
 
     let row = fetch_branch(tx, &new_id).await?.ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BRANCH_CREATED", "Branch")
+            .with_resource(&new_id)
+            .with_new(branch_json(&row)),
+    )
+    .await?;
     Ok(Json(branch_json(&row)))
 }
 
@@ -287,9 +291,11 @@ async fn update_branch(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<BranchBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms"])?;
     user.require(Permission::WarehousesManage)?;
 
     if let Some(status) = body.status.as_deref() {
@@ -324,6 +330,7 @@ async fn update_branch(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
+    let before = fetch_branch(tx, &id).await?.ok_or(ApiError::NotFound)?;
     let row: Option<(String,)> = sqlx::query_as(
         "UPDATE branches SET code = COALESCE($2, code), name = COALESCE($3, name), \
            \"type\" = COALESCE($4, \"type\"), address = COALESCE($5, address), \
@@ -351,6 +358,14 @@ async fn update_branch(
         return Err(ApiError::NotFound);
     }
     let row = fetch_branch(tx, &id).await?.ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BRANCH_UPDATED", "Branch")
+            .with_resource(&id)
+            .with_old(branch_json(&before))
+            .with_new(branch_json(&row)),
+    )
+    .await?;
     Ok(Json(branch_json(&row)))
 }
 
@@ -358,14 +373,14 @@ async fn remove_branch(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms"])?;
     user.require(Permission::WarehousesManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest đặt status "DELETED"; schema không có trạng thái đó trong bộ
-    // ACTIVE|INACTIVE nên dùng INACTIVE + deleted_at để không tạo giá trị lạ.
     let row = fetch_branch(tx, &id).await?.ok_or(ApiError::NotFound)?;
     sqlx::query(
         "UPDATE branches SET status = 'INACTIVE', deleted_at = now(), updated_at = now() \
@@ -375,14 +390,18 @@ async fn remove_branch(
     .execute(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "BRANCH_DELETED", "Branch")
+            .with_resource(&id)
+            .with_old(branch_json(&row))
+            .with_new(json!({ "status": "INACTIVE", "deleted": true })),
+    )
+    .await?;
+
     Ok(Json(branch_json(&row)))
 }
 
-// ---------------------------------------------------------------------------
-// Clients
-// ---------------------------------------------------------------------------
-
-/// `(id, name, created_at, updated_at)`.
 type ClientRow = (
     String,
     String,
@@ -399,8 +418,7 @@ fn client_json(row: &ClientRow, users: Vec<Value>) -> Value {
         "name": row.1,
         "createdAt": iso(row.2),
         "updatedAt": iso(row.3),
-        // Nest `client.findMany` trả full row (có `status`, `tenantId`,
-        // `deletedAt`) vì không `select`.
+
         "tenantId": row.4,
         "status": row.5,
         "deletedAt": opt_iso(row.6),
@@ -408,7 +426,6 @@ fn client_json(row: &ClientRow, users: Vec<Value>) -> Value {
     })
 }
 
-/// `(id, email, full_name, phone, status, client_id, tenant_id, created_at)`.
 type ClientUserRow = (
     String,
     String,
@@ -424,7 +441,6 @@ async fn load_client_users(
     tx: &mut Transaction<'static, Postgres>,
     client_id: &str,
 ) -> Result<Vec<Value>, ApiError> {
-    // Nest `users: true` trả full row `client_users`.
     let rows: Vec<ClientUserRow> = sqlx::query_as(
         "SELECT id, email, full_name, phone, status, client_id, tenant_id, created_at \
          FROM client_users WHERE client_id = $1 ORDER BY full_name",
@@ -486,8 +502,10 @@ async fn create_client(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateClientBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::ClientsManage)?;
     let name = body.name.trim();
     if name.is_empty() {
@@ -507,7 +525,16 @@ async fn create_client(
     .fetch_one(&mut **tx)
     .await?;
 
-    Ok(Json(client_json(&row, Vec::new())))
+    let value = client_json(&row, Vec::new());
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "CLIENT_CREATED", "Client")
+            .with_resource(&row.0)
+            .with_new(value.clone()),
+    )
+    .await?;
+
+    Ok(Json(value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -518,15 +545,19 @@ struct CreateClientUserBody {
     full_name: String,
     #[serde(default)]
     phone: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 async fn create_client_user(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(client_id): Path<String>,
     Json(body): Json<CreateClientUserBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("oms")?;
     user.require(Permission::ClientsManage)?;
 
     let email = body.email.trim().to_lowercase();
@@ -570,22 +601,83 @@ async fn create_client_user(
         _ => ApiError::Database(error),
     })?;
 
-    Ok(Json(json!({
+    let plain = body
+        .password
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let temporary = plain
+        .is_none()
+        .then(crate::routes::tenant_iam::temporary_password);
+    let secret = plain
+        .or_else(|| temporary.clone())
+        .unwrap_or_else(crate::routes::tenant_iam::temporary_password);
+    let hash = crate::routes::auth::hash_password(secret).await?;
+
+    let tenant_user: (String,) = sqlx::query_as(
+        "INSERT INTO tenant_users (email, password_hash, full_name, phone, id, updated_at) \
+         VALUES ($1, $2, $3, $4, gen_random_uuid(), now()) \
+         ON CONFLICT (\"tenant_id\", email) DO UPDATE \
+           SET password_hash = $2, full_name = $3, phone = $4, status = 'ACTIVE', updated_at = now() \
+         RETURNING id",
+    )
+    .bind(&email)
+    .bind(&hash)
+    .bind(body.full_name.trim())
+    .bind(
+        body.phone
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let role_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM custom_roles WHERE name = 'CUSTOMER_CLIENT' LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?;
+    if let Some(role_id) = role_id {
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(&tenant_user.0)
+        .bind(&role_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "CLIENT_USER_CREATED", "ClientUser")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "clientId": &client_id,
+                "email": &row.1,
+                "fullName": &row.2,
+                "phone": &row.3,
+                "status": &row.4,
+                "tenantUserId": &tenant_user.0,
+            })),
+    )
+    .await?;
+
+    let mut value = json!({
         "id": row.0,
         "email": row.1,
         "fullName": row.2,
         "phone": row.3,
         "status": row.4,
         "clientId": client_id,
-    })))
+    });
+    if let (Some(password), Some(object)) = (temporary, value.as_object_mut()) {
+        object.insert("temporaryPassword".to_string(), Value::String(password));
+    }
+
+    Ok(Json(value))
 }
 
-// ---------------------------------------------------------------------------
-// AI models
-// ---------------------------------------------------------------------------
-
-/// `(id, name, version, type, accuracy, model_path, is_current, trained_at,
-/// metadata, created_at, updated_at)`.
 #[allow(clippy::type_complexity)]
 type AiModelRow = (
     String,
@@ -616,7 +708,7 @@ fn ai_model_json(row: &AiModelRow) -> Value {
         "metadata": row.8,
         "createdAt": iso(row.9),
         "updatedAt": iso(row.10),
-        // Nest `aiModel.findMany` không `select` → trả đủ cột.
+
         "tenantId": row.11,
         "deletedAt": opt_iso(row.12),
     })
@@ -631,9 +723,6 @@ async fn list_ai_models(
     tx: TenantTx,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    // `/ai/models` yêu cầu TripsRead, `/logistics/ai/models` yêu cầu
-    // InventoryRead. Cho qua nếu có một trong hai — đúng người dùng của cả hai
-    // portal.
     let allowed = user.require(Permission::TripsRead).is_ok()
         || user.require(Permission::InventoryRead).is_ok();
     if !allowed {
@@ -698,8 +787,10 @@ async fn create_ai_model(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<AiModelBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["tms", "wms"])?;
     let allowed = user.require(Permission::TripsDispatch).is_ok()
         || user.require(Permission::InventoryAdjust).is_ok();
     if !allowed {
@@ -728,7 +819,6 @@ async fn create_ai_model(
 
     let make_current = body.is_current.unwrap_or(false);
     if make_current {
-        // Chỉ một mô hình hiện hành cho mỗi loại.
         sqlx::query(
             "UPDATE ai_models SET is_current = false, updated_at = now() \
              WHERE \"type\" = $1 AND is_current",
@@ -752,16 +842,27 @@ async fn create_ai_model(
     .fetch_one(&mut **tx)
     .await?;
 
-    Ok(Json(ai_model_json(&row)))
+    let value = ai_model_json(&row);
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "AI_MODEL_CREATED", "AiModel")
+            .with_resource(&row.0)
+            .with_new(value.clone()),
+    )
+    .await?;
+
+    Ok(Json(value))
 }
 
 async fn update_ai_model(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<AiModelBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["tms", "wms"])?;
     let allowed = user.require(Permission::TripsDispatch).is_ok()
         || user.require(Permission::InventoryAdjust).is_ok();
     if !allowed {
@@ -779,12 +880,14 @@ async fn update_ai_model(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let current: Option<(String,)> =
-        sqlx::query_as("SELECT \"type\" FROM ai_models WHERE id = $1 AND deleted_at IS NULL")
-            .bind(&id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    let (model_type,) = current.ok_or(ApiError::NotFound)?;
+    let before: Option<AiModelRow> = sqlx::query_as(&format!(
+        "SELECT {AI_MODEL_SELECT} FROM ai_models WHERE id = $1 AND deleted_at IS NULL LIMIT 1"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let before = before.ok_or(ApiError::NotFound)?;
+    let model_type = before.3.clone();
 
     if body.is_current == Some(true) {
         sqlx::query(
@@ -819,17 +922,21 @@ async fn update_ai_model(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(ai_model_json(&row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "AI_MODEL_UPDATED", "AiModel")
+                    .with_resource(&id)
+                    .with_old(ai_model_json(&before))
+                    .with_new(ai_model_json(&row)),
+            )
+            .await?;
+            Ok(Json(ai_model_json(&row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
 
-// ---------------------------------------------------------------------------
-// AI feedback
-// ---------------------------------------------------------------------------
-
-/// `(id, model_id, resource_type, resource_id, ai_prediction, human_corrected,
-/// confidence, is_used_for_train, created_at)`.
 #[allow(clippy::type_complexity)]
 type FeedbackRow = (
     String,
@@ -861,11 +968,12 @@ const FEEDBACK_SELECT: &str = "id, model_id, resource_type, resource_id, ai_pred
      human_corrected, confidence::float8, is_used_for_train, created_at";
 
 async fn create_ai_feedback(
-    State(state): State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["wms", "tms"])?;
     user.require(Permission::InventoryAdjust)?;
 
     let model_id = body
@@ -928,17 +1036,17 @@ async fn create_ai_feedback(
     .fetch_one(&mut **tx)
     .await?;
 
-    // Đẩy cùng nội dung sang AI Worker. Lưu DB là phần bắt buộc và đã xong;
-    // nếu Worker chưa cấu hình hoặc lỗi thì nói rõ `workerSynced: false` thay
-    // vì trả `{ok:true}` khiến người vận hành tưởng mô hình đã nhận phản hồi.
-    let payload = crate::ai_worker::feedback_payload(&feedback_json(&row));
-    let sync = crate::ai_worker::push_feedback(&state.config, &payload).await;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "AI_FEEDBACK_CREATED", "AiFeedback")
+            .with_resource(&row.0)
+            .with_new(feedback_json(&row)),
+    )
+    .await?;
 
     Ok(Json(json!({
         "ok": true,
         "localId": row.0,
-        "workerSynced": sync.synced,
-        "workerDetail": sync.detail,
     })))
 }
 
@@ -959,8 +1067,6 @@ async fn list_ai_feedbacks(
     };
 
     let rows: Vec<FeedbackRow> = sqlx::query_as(&format!(
-        // Nest `getAiFeedbacks` là `aiFeedback.findMany` **không take** —
-        // bỏ LIMIT 200 cố định.
         "SELECT {FEEDBACK_SELECT} FROM ai_feedbacks \
          WHERE ($1 = '' OR model_id = $1) AND ($2::boolean IS NULL OR is_used_for_train = $2) \
          ORDER BY created_at DESC"
@@ -977,11 +1083,21 @@ async fn mark_feedback_used(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["wms", "tms"])?;
     user.require(Permission::InventoryAdjust)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
+
+    let before: Option<FeedbackRow> = sqlx::query_as(&format!(
+        "SELECT {FEEDBACK_SELECT} FROM ai_feedbacks WHERE id = $1 LIMIT 1"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let before = before.ok_or(ApiError::NotFound)?;
 
     let row: Option<FeedbackRow> = sqlx::query_as(&format!(
         "UPDATE ai_feedbacks SET is_used_for_train = true, updated_at = now() \
@@ -991,14 +1107,19 @@ async fn mark_feedback_used(
     .fetch_optional(&mut **tx)
     .await?;
 
-    Ok(Json(feedback_json(&row.ok_or(ApiError::NotFound)?)))
+    let row = row.ok_or(ApiError::NotFound)?;
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "AI_FEEDBACK_USED", "AiFeedback")
+            .with_resource(&id)
+            .with_old(feedback_json(&before))
+            .with_new(feedback_json(&row)),
+    )
+    .await?;
+
+    Ok(Json(feedback_json(&row)))
 }
 
-// ---------------------------------------------------------------------------
-// Xếp hạng tài xế
-// ---------------------------------------------------------------------------
-
-/// Tháng `YYYY-MM` → (nhãn, start, end), UTC.
 fn month_range(period: &str) -> Result<(String, DbTime, DbTime), ApiError> {
     let raw = period.trim();
     let now = DbTime::now();
@@ -1049,12 +1170,6 @@ fn month_range(period: &str) -> Result<(String, DbTime, DbTime), ApiError> {
     ))
 }
 
-/// `(driver_id, full_name, status, phone, trips, completed, distance_km,
-/// orders, fuel_cost, on_time, on_time_total, incidents)`.
-///
-/// Nest `logistics/drivers/ranking` trả 12 field cố định (kèm `month`,
-/// `onTimeRate`, `rating`, `complained`) — xem `drivers/ranking` trong
-/// `logistics.controller.ts`. Thiếu chúng làm portal Next đọc ra `undefined`.
 #[allow(clippy::type_complexity)]
 type RankingRow = (
     String,
@@ -1083,10 +1198,6 @@ async fn driver_ranking(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Suy mọi số liệu từ bảng thật như Nest: chuyến trong kỳ (theo
-    // `departureTime`, chưa có thì `createdAt`), delivery thuộc chuyến đó cho
-    // `orders`/`onTimeRate`, `trip_stops.planned_eta` cho mốc đúng giờ, và
-    // `driver_expenses` theo đúng kỳ (FUEL gắn chuyến, FINE theo tháng).
     let rows: Vec<RankingRow> = sqlx::query_as(
         "SELECT d.id, COALESCE(u.full_name, ''), d.status, u.phone, \
                 COALESCE(t.trips, 0)::int8 AS trips, \
@@ -1156,7 +1267,7 @@ async fn driver_ranking(
                 status,
                 phone,
                 trips,
-                _completed,
+                completed,
                 distance,
                 orders,
                 fuel_cost,
@@ -1177,13 +1288,12 @@ async fn driver_ranking(
                     "phone": phone.unwrap_or_default(),
                     "month": period,
                     "trips": trips,
+                    "completed": completed,
                     "orders": orders,
                     "distanceKm": rounded_distance,
                     "fuelCost": fuel_cost,
                     "onTimeRate": on_time_rate,
-                    "rating": 0,
                     "incidents": incidents,
-                    "complained": 0,
                 })
             },
         )
@@ -1192,11 +1302,6 @@ async fn driver_ranking(
     Ok(Json(Value::Array(items)))
 }
 
-// ---------------------------------------------------------------------------
-// Routing job
-// ---------------------------------------------------------------------------
-
-/// `(id, status, payload, result, created_at, completed_at)`.
 type RoutingJobRow = (
     String,
     String,
@@ -1217,8 +1322,6 @@ fn routing_job_json(row: &RoutingJobRow) -> Value {
     })
 }
 
-/// Greedy nearest-neighbour theo toạ độ thật của điểm dừng; không gọi model.
-/// Trả `None` khi thiếu toạ độ — không bịa vị trí.
 fn greedy_route(points: &[(String, Option<f64>, Option<f64>)]) -> Option<Vec<(String, f64)>> {
     if points.is_empty() {
         return Some(Vec::new());
@@ -1271,11 +1374,6 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-/// Body của `optimize-async`.
-///
-/// Portal gửi `{ orderIds }` (lấy `orderId` của các stop rồi gọi endpoint này),
-/// còn bản Rust cũ chỉ nhận `{ tripId }` — vì vậy mọi lần gọi từ portal đều 400
-/// dù chuyến có điểm dừng. Nhận cả hai; `tripId` được ưu tiên khi có.
 #[derive(Debug, Deserialize, Default)]
 struct OptimizeBody {
     #[serde(rename = "tripId", default)]
@@ -1284,15 +1382,12 @@ struct OptimizeBody {
     order_ids: Vec<String>,
 }
 
-/// Kế hoạch tối ưu đọc lại từ `route_optimization_jobs.payload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RoutingPlan {
     trip_id: Option<String>,
     order_ids: Vec<String>,
 }
 
-/// Bỏ khoảng trắng, bỏ chuỗi rỗng và bỏ trùng nhưng **giữ thứ tự** client gửi
-/// — thứ tự đó là thứ tự ưu tiên, không được sắp lại theo alphabet.
 fn normalise_ids(raw: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     raw.iter()
@@ -1303,8 +1398,6 @@ fn normalise_ids(raw: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Payload cũ (`{"tripId": "..."}`) và payload portal (`{"orderIds": [...]}`)
-/// đều phải đọc được: job đã nằm trong DB từ trước khi sửa vẫn áp dụng được.
 fn parse_routing_plan(raw: &str) -> Result<RoutingPlan, ApiError> {
     let value: Value = serde_json::from_str(raw.trim())
         .map_err(|_| ApiError::BadRequest("Job có payload không phải JSON hợp lệ.".to_string()))?;
@@ -1338,21 +1431,12 @@ fn parse_routing_plan(raw: &str) -> Result<RoutingPlan, ApiError> {
     Ok(RoutingPlan { trip_id, order_ids })
 }
 
-/// `(stop_id, lat, lng)` của một điểm dừng.
-///
-/// Toạ độ lấy từ `orders.lat/lng` qua `JOIN orders o ON o.id = s.order_id`.
-/// Lý do: `trip_stops.location` là cột **TEXT** (schema chỉ khai `geofences.polygon`
-/// và `drivers.last_known_location` là geometry) và không writer nào ghi vào đó
-/// (`add_stop` chỉ ghi `address`), nên `ST_Y(s.location::geometry)` vừa ném
-/// 22023 khi cột có chữ vừa luôn NULL khi cột rỗng ⇒ không xếp tuyến được.
 type StopPoint = (String, Option<f64>, Option<f64>);
 
 async fn trip_stop_points(
     tx: &mut Transaction<'static, Postgres>,
     trip_id: &str,
 ) -> Result<Vec<StopPoint>, ApiError> {
-    // `LEFT JOIN` + `ORDER BY sequence` để stop kho/chặng không gắn đơn vẫn còn
-    // trong tuyến (chỉ là không có toạ độ), thay vì biến mất khỏi kết quả.
     Ok(sqlx::query_as(
         "SELECT s.id, o.lat::float8, o.lng::float8 \
          FROM trip_stops s LEFT JOIN orders o ON o.id = s.order_id \
@@ -1363,11 +1447,6 @@ async fn trip_stop_points(
     .await?)
 }
 
-/// Toạ độ các đơn trong `orderIds`, giữ đúng thứ tự client gửi.
-///
-/// Đơn không tồn tại thì 400 (không lặng lẽ bỏ qua: route thiếu điểm sẽ khiến
-/// tài xế bỏ sót đơn). Đơn thiếu toạ độ bị xếp sau cùng thay vì chặn cả tuyến,
-/// nhưng nếu **tất cả** đều thiếu toạ độ thì 400 — không bịa vị trí.
 async fn order_points_from_db(
     tx: &mut Transaction<'static, Postgres>,
     order_ids: &[String],
@@ -1410,12 +1489,6 @@ async fn order_points_from_db(
     Ok(points)
 }
 
-/// Thứ tự dừng mới.
-///
-/// Điểm có toạ độ được xếp theo greedy nearest-neighbour; điểm **không** có toạ
-/// độ (stop kho/chặng chưa gắn đơn) giữ nguyên vị trí cũ thay vì bị đẩy xuống
-/// cuối — stop PICKUP ở vị trí 1 mà nhảy xuống cuối tuyến thì tài xế chạy sai
-/// hoàn toàn. Trả `None` khi không điểm nào có toạ độ — không bịa vị trí.
 fn order_points(points: &[StopPoint]) -> Option<Vec<(String, f64)>> {
     let located: Vec<StopPoint> = points
         .iter()
@@ -1433,8 +1506,6 @@ fn order_points(points: &[StopPoint]) -> Option<Vec<(String, f64)>> {
             .iter()
             .map(|(id, lat, lng)| {
                 if lat.is_some() && lng.is_some() {
-                    // Điểm có toạ độ lấy theo thứ tự greedy; số phần tử khớp
-                    // đúng số điểm located nên `next()` luôn có giá trị.
                     legs.next().unwrap_or_else(|| (id.clone(), 0.0))
                 } else {
                     (id.clone(), 0.0)
@@ -1444,10 +1515,6 @@ fn order_points(points: &[StopPoint]) -> Option<Vec<(String, f64)>> {
     )
 }
 
-/// Xếp lại `sequence` của một chuyến theo toạ độ thật của đơn.
-///
-/// Trả `None` khi chuyến không còn điểm dừng nào (không phải lỗi — chuyến rỗng
-/// chỉ là không có gì để tối ưu).
 async fn optimize_trip(
     tx: &mut Transaction<'static, Postgres>,
     trip_id: &str,
@@ -1463,9 +1530,6 @@ async fn optimize_trip(
         ))
     })?;
 
-    // Unique index `(trip_id, sequence)` khiến đổi chỗ hai stop đụng nhau (1→2
-    // trong khi stop kia còn giữ 2) và ném 23505. Đẩy tạm về số âm rồi ghi số
-    // thật để hoán vị luôn an toàn.
     for (index, (stop_id, _)) in ordered.iter().enumerate() {
         sqlx::query("UPDATE trip_stops SET sequence = $2, updated_at = now() WHERE id = $1")
             .bind(stop_id)
@@ -1494,12 +1558,6 @@ async fn optimize_trip(
     })))
 }
 
-/// Áp dụng kế hoạch tối ưu cho một hoặc nhiều chuyến.
-///
-/// `tripId` là nguồn chính. Khi client chỉ gửi `orderIds` (portal luôn gửi dạng
-/// này — xem `trips.optimize` phía portal), đơn được nhóm theo chuyến
-/// đang chứa chúng; đơn chưa thuộc chuyến nào được gom vào một chuyến mới, vì
-/// nếu bỏ qua thì bấm "áp dụng tối ưu" từ portal không ghi được gì.
 async fn apply_plan(
     tx: &mut Transaction<'static, Postgres>,
     plan: &RoutingPlan,
@@ -1557,8 +1615,10 @@ async fn create_routing_job(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<OptimizeBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::TripsDispatch)?;
 
     let plan = RoutingPlan {
@@ -1579,17 +1639,10 @@ async fn create_routing_job(
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Kiểm tra sớm khi client chỉ gửi `orderIds`: đơn phải tồn tại và có toạ độ.
-    // Làm trước bước tạo chuyến để không sinh ra chuyến rỗng khi đơn thiếu toạ
-    // độ — transaction rollback được, nhưng báo lỗi sớm dễ hiểu hơn.
     if plan.trip_id.is_none() {
         order_points_from_db(tx, &plan.order_ids).await?;
     }
 
-    // Tính và ghi tuyến ngay trong request: rust-api không có worker nền và
-    // không có AI service, nên job để PENDING sẽ không bao giờ thành COMPLETED,
-    // còn `apply` thì vĩnh viễn 400. Greedy nearest-neighbour là tính toán cục
-    // bộ nên không cần queue. Portal cũng chỉ gọi route này, không gọi `apply`.
     let applied = apply_plan(tx, &plan).await?;
     if applied.is_empty() {
         return Err(ApiError::BadRequest(
@@ -1597,14 +1650,11 @@ async fn create_routing_job(
         ));
     }
 
-    // `result` giữ hình dạng route AI worker trả về (`routes[].route[]`) để UI
-    // đọc được cùng một shape ở cả core-api và rust-api.
     let routes: Vec<Value> = applied
         .iter()
         .map(|entry| {
             json!({
                 "tripId": entry["tripId"],
-                "vehicle_id": "UNKNOWN",
                 "route": entry["stops"],
             })
         })
@@ -1627,6 +1677,21 @@ async fn create_routing_job(
     .await?;
 
     let first = &applied[0];
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ROUTING_JOB_CREATED", "RoutingJob")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "tripId": &plan.trip_id,
+                "orderIds": &plan.order_ids,
+                "status": &row.1,
+                "routes": applied.len(),
+                "resultTripId": first["tripId"],
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "id": row.0,
         "jobId": row.0,
@@ -1639,6 +1704,71 @@ async fn create_routing_job(
         "stops": first["stops"],
         "routes": applied,
     })))
+}
+
+/// Lịch sử lần tối ưu tuyến. Màn `/logistics/optimize` cần danh sách này;
+/// trước đây nó gọi `GET /logistics/routing/jobs` — route chỉ có bản `/{jobId}`
+/// nên trang luôn 404.
+async fn list_routing_jobs(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<RoutingJobListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::TripsRead)?;
+    let mut guard = ctx(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    let limit = query.limit.clamp(1, 200);
+    let offset = (query.page.max(1) - 1) * limit;
+    let status = query.status.trim();
+
+    let rows: Vec<RoutingJobRow> = sqlx::query_as(
+        "SELECT id, status, payload, result, created_at, completed_at \
+         FROM route_optimization_jobs \
+         WHERE ($1 = '' OR status = $1) \
+         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
+    )
+    .bind(status)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM route_optimization_jobs WHERE ($1 = '' OR status = $1)",
+    )
+    .bind(status)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(Json(json!({
+        "data": rows.iter().map(routing_job_json).collect::<Vec<_>>(),
+        "meta": {
+            "total": total,
+            "page": query.page.max(1),
+            "limit": limit,
+            "totalPages": if total == 0 { 0 } else { (total + limit - 1) / limit },
+        },
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RoutingJobListQuery {
+    #[serde(default)]
+    status: String,
+    #[serde(default = "one_i64")]
+    page: i64,
+    #[serde(default = "fifty_i64")]
+    limit: i64,
+}
+
+fn one_i64() -> i64 {
+    1
+}
+
+fn fifty_i64() -> i64 {
+    50
 }
 
 async fn routing_job(
@@ -1666,8 +1796,10 @@ async fn apply_routing_job(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(job_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("tms")?;
     user.require(Permission::TripsDispatch)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
@@ -1693,9 +1825,22 @@ async fn apply_routing_job(
         ));
     }
 
-    // `tripId`/`stops` ở mức ngoài giữ nguyên cho client cũ chỉ tối ưu một
-    // chuyến; `routes` phục vụ trường hợp orderIds trải trên nhiều chuyến.
     let first = &applied[0];
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "ROUTING_PLAN_APPLIED", "RoutingJob")
+            .with_resource(&job_id)
+            .with_old(json!({ "status": &status }))
+            .with_new(json!({
+                "status": "COMPLETED",
+                "tripId": first["tripId"],
+                "routes": applied.len(),
+                "orderIds": &plan.order_ids,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "ok": true,
         "tripId": first["tripId"],
@@ -1704,8 +1849,6 @@ async fn apply_routing_job(
     })))
 }
 
-/// Tạo chuyến mới cho các đơn chưa thuộc chuyến nào, kèm điểm dừng lấy từ
-/// `orders` — dùng khi client chỉ gửi `orderIds` mà chưa lập chuyến.
 async fn create_route_trip(
     tx: &mut Transaction<'static, Postgres>,
     order_ids: &[String],
@@ -1723,8 +1866,6 @@ async fn create_route_trip(
         ));
     }
 
-    // Mã chạy theo mili giây giống `tenant_trips::create_trip`; index unique là
-    // `(tenant_id, trip_code)` nên chỉ cần khác nhau trong cùng một tenant.
     let code = format!("TRP-{}", DbTime::now().timestamp_millis() % 100_000_000_i64);
     let trip_id: String = sqlx::query_scalar(
         "INSERT INTO trips (trip_code, status, id, updated_at) \
@@ -1798,8 +1939,6 @@ mod tests {
 
     #[test]
     fn greedy_route_orders_by_distance() {
-        // Ba điểm trên một đường thẳng: 0 → 1 → 10 (độ). Bắt đầu từ điểm 0,
-        // thứ tự tối ưu phải là gần nhất trước.
         let points = vec![
             ("far".to_string(), Some(0.0), Some(10.0)),
             ("near".to_string(), Some(0.0), Some(1.0)),
@@ -1807,7 +1946,7 @@ mod tests {
         ];
         let ordered = greedy_route(&points).expect("route");
         assert_eq!(ordered.len(), 3);
-        // Điểm đầu tiên là điểm xuất phát, sau đó gần nhất.
+
         assert_eq!(ordered[0].0, "far");
         assert_eq!(ordered[1].0, "mid");
         assert_eq!(ordered[2].0, "near");
@@ -1820,14 +1959,12 @@ mod tests {
 
     #[test]
     fn haversine_is_plausible() {
-        // TP.HCM → Hà Nội xấp xỉ 1.140 km đường chim bay.
         let distance = haversine_km((10.7769, 106.7009), (21.0278, 105.8342));
         assert!((1_050.0..=1_250.0).contains(&distance), "km = {distance}");
     }
 
     #[test]
     fn parse_plan_accepts_portal_order_ids() {
-        // Portal gửi đúng dạng này; bản cũ chỉ đọc `tripId` nên luôn 400.
         let plan = parse_routing_plan(r#"{"orderIds":["o1","o2"]}"#).expect("plan");
         assert_eq!(plan.trip_id, None);
         assert_eq!(plan.order_ids, vec!["o1".to_string(), "o2".to_string()]);
@@ -1856,9 +1993,6 @@ mod tests {
 
     #[test]
     fn order_points_keeps_unlocated_stops_in_place() {
-        // Stop kho không gắn đơn ⇒ không có toạ độ. Nó phải giữ nguyên vị trí
-        // (index) chứ không bị đẩy xuống cuối — stop PICKUP ở đầu tuyến mà nhảy
-        // xuống cuối thì tài xế chạy sai hoàn toàn.
         let points = vec![
             ("depot".to_string(), None, None),
             ("far".to_string(), Some(0.0), Some(10.0)),
@@ -1866,7 +2000,7 @@ mod tests {
         ];
         let ordered = order_points(&points).expect("route");
         assert_eq!(ordered.len(), 3);
-        // depot giữ index 0; hai điểm có toạ độ lấp hai chỗ còn lại theo greedy.
+
         assert_eq!(ordered[0].0, "depot");
         assert_eq!(ordered[1].0, "far");
         assert_eq!(ordered[2].0, "near");

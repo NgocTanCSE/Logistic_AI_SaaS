@@ -1,24 +1,33 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Mint và verify JWT — claims giữ nguyên với Nest (`auth.service.ts`):
 //! access token 1 ngày (`JwtModule` signOptions), refresh token 7 ngày,
 //! refresh payload có `type: 'refresh'` và `tenant_id`.
-//
+
 use chrono::Utc;
 use domain::Claims;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 
-/// NestJS `JwtModule.register({ signOptions: { expiresIn: '1d' } })`.
 pub const ACCESS_TOKEN_TTL_SECS: i64 = 86_400;
-/// NestJS `jwtService.sign({...}, { expiresIn: '7d' })`.
+
 pub const REFRESH_TOKEN_TTL_SECS: i64 = 7 * 86_400;
 
-/// Sign access token từ claims đã xác định. `iat`/`exp` được ghi mới cho
-/// token này (domain::Claims yêu cầu cả hai).
 pub fn sign_access(claims: &Claims, secret: &str) -> anyhow::Result<String> {
     sign_access_with_ttl(claims, secret, ACCESS_TOKEN_TTL_SECS)
 }
 
-/// Ký access token với TTL tuỳ chọn — route `refresh-token` cũ của Nest ký 15
-/// phút, không phải 1 ngày.
 pub fn sign_access_with_ttl(
     claims: &Claims,
     secret: &str,
@@ -37,8 +46,6 @@ pub fn sign_access_with_ttl(
     Ok(token)
 }
 
-/// Verify access token (JWT người dùng). Dùng cho nhóm route tự xác thực
-/// ngoài middleware `authenticate` (vd AI service nhận cả JWT lẫn `AI_API_KEY`).
 pub fn verify_access(token: &str, secret: &str) -> anyhow::Result<Claims> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;
@@ -51,8 +58,6 @@ pub fn verify_access(token: &str, secret: &str) -> anyhow::Result<Claims> {
     Ok(decoded.claims)
 }
 
-/// Payload của refresh token: `{ sub, type: 'refresh', tenant_id, iat, exp }`.
-/// Khớp `refreshSession` trong Nest.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct RefreshPayload {
     pub sub: String,
@@ -81,8 +86,6 @@ pub fn sign_refresh(sub: &str, tenant_id: &str, secret: &str) -> anyhow::Result<
     Ok(token)
 }
 
-/// Refresh token của super admin (platform scope): `{ sub, type, scope, iat, exp }`.
-/// Khớp `refreshAdminSession` trong Nest — không có `tenant_id`.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PlatformRefreshPayload {
     pub sub: String,
@@ -126,7 +129,6 @@ pub fn verify_platform_refresh(
     Ok(data.claims)
 }
 
-/// Verify refresh token: kiểm `exp` và trả payload. Sai mọi cách ⇒ lỗi.
 pub fn verify_refresh(token: &str, secret: &str) -> anyhow::Result<RefreshPayload> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;
@@ -158,6 +160,8 @@ mod tests {
             schema_name: "demo_logistics_vn".into(),
             roles: vec!["TENANT_ADMIN".into()],
             permissions: vec!["orders:read".into(), "trips:dispatch".into()],
+            portal: "tenant".into(),
+            apps: Vec::new(),
             iat: 0,
             exp: 0,
         };
@@ -199,9 +203,6 @@ mod tests {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
 
-        // Token có exp trong quá khứ. Phải ký trực tiếp bằng `encode`:
-        // `sign_access` luôn ghi đè iat/exp thành "bây giờ + 1 ngày", nên nó
-        // không tạo được token hết hạn.
         let claims = Claims {
             sub: "user-1".into(),
             email: "a@b.c".into(),
@@ -211,6 +212,8 @@ mod tests {
             schema_name: "t".into(),
             roles: vec![],
             permissions: vec![],
+            portal: "mobile".into(),
+            apps: Vec::new(),
             iat: 1,
             exp: 2,
         };
@@ -220,8 +223,7 @@ mod tests {
             &EncodingKey::from_secret(secret().as_bytes()),
         )
         .expect("sign expired");
-        // Không đặt leeway: token hết hạn phải bị từ chối ngay. Nếu test này
-        // fail nghĩa là đang có leeway che mất token hết hạn.
+
         assert!(decode::<Claims>(
             &token,
             &DecodingKey::from_secret(secret().as_bytes()),

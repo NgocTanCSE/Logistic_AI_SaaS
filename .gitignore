@@ -1,3 +1,17 @@
+# Copyright 2026 SmartLogi contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Rust build output (target/ có thể tới vài GB; không bao giờ commit)
 target/
 **/target/
@@ -16,6 +30,9 @@ frontend/rust-web/.tools/
 .env.test.local
 .env.production.local
 **/.env*
+# Template mẫu phải được commit để clone mới có thể `cp .env.example .env`.
+!.env.example
+!**/.env.example
 **/.dev.vars
 
 # AI models (file nặng)
@@ -45,6 +62,14 @@ Thumbs.db
 
 # Playwright CLI output (có thể chứa thông tin đăng nhập)
 .playwright-cli/
+
+# TLS cert/key thật không bao giờ commit; mount từ host qua docker-compose.tls.yml
+deploy/tls/*.pem
+deploy/tls/*.key
+deploy/tls/*.crt
+deploy/tls/*.csr
+deploy/tls/*.srl
+deploy/tls/acme/
 
 # Python bytecode (script kiểm tra tĩnh dùng Python)
 __pycache__/

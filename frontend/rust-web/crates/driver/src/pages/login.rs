@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Đăng nhập ứng dụng tài xế — `POST /mobile/auth/login` với header `x-tenant-slug`.
 //!
 //! Khác 3 portal web: tài khoản tài xế đăng nhập qua nhánh `mobile` (JWT có
@@ -11,6 +25,7 @@ use serde_json::json;
 use shared::api::{self, ApiError};
 use shared::auth::{self, Portal, Session};
 use shared::model::LoginResponse;
+use ui::{PartialBanner, StatusTone};
 
 pub fn validate(slug: &str, email: &str, password: &str) -> Option<String> {
     if slug.trim().is_empty() {
@@ -25,8 +40,6 @@ pub fn validate(slug: &str, email: &str, password: &str) -> Option<String> {
     None
 }
 
-/// Ô nhập tối giản cho màn hình hẹp (không dùng `ui::Input` vì ở đây cần
-/// `autocomplete`/`inputmode` riêng cho bàn phím điện thoại).
 fn field(
     id: &'static str,
     label: &'static str,
@@ -37,14 +50,14 @@ fn field(
     placeholder: &'static str,
 ) -> impl IntoView {
     view! {
-        <div class="flex flex-col gap-1">
-            <label for=id class="text-[11px] font-medium text-ink-soft">{label}</label>
+        <div class="flex flex-col gap-1.5">
+            <label for=id class="text-[12px] font-medium text-ink-soft">{label}</label>
             <input
                 id=id
                 type=input_type
                 autocomplete=autocomplete
                 placeholder=placeholder
-                class="h-10 w-full rounded-md border border-line bg-surface px-3 text-[13px] text-ink outline-none placeholder:text-ink-faint focus:border-accent focus:ring-2 focus:ring-accent/15"
+                class="h-11 w-full rounded-[9px] border border-line bg-surface px-3.5 text-[14px] text-ink outline-none transition-colors placeholder:text-ink-faint focus:border-accent focus:ring-2 focus:ring-accent/15"
                 prop:value=move || value.get()
                 on:input=move |event| set_value.set(event_target_value(&event))
             />
@@ -98,10 +111,13 @@ pub fn Login() -> impl IntoView {
                                 },
                                 slug: slug_value.trim().to_string(),
                                 email: email_value.trim().to_string(),
+                                permissions: login.permissions.clone(),
+                                apps: login.apps,
                             },
                         );
                         if let Some(window) = web_sys::window() {
-                            let _ = window.location().set_href("/");
+                            let target = auth::landing_target(Portal::Driver, &login.landing);
+                            let _ = window.location().set_href(&target);
                         }
                     }
                     _ => {
@@ -123,20 +139,27 @@ pub fn Login() -> impl IntoView {
     });
 
     view! {
-        <div class="mx-auto flex min-h-screen max-w-[420px] flex-col justify-center px-5 py-10">
-            <p class="text-[10px] font-semibold uppercase tracking-[0.18em] text-ink-faint">"SMARTLOGI"</p>
-            <h1 class="mt-1 font-editorial text-[30px] font-semibold leading-none text-ink">"Ứng dụng tài xế"</h1>
-            <p class="mt-2 text-[12px] leading-5 text-ink-soft">
-                "Đăng nhập bằng tài khoản doanh nghiệp cấp để xem chuyến, xác nhận giao hàng và nộp COD."
-            </p>
-
+        <shell::LoginSplit
+            title="Một tay lái, một sổ chuyến."
+            description="Đăng nhập bằng tài khoản doanh nghiệp cấp để xem chuyến, xác nhận giao hàng và nộp COD."
+            proofs=vec![
+                ("Chuyến trong ngày".to_string(), "Điểm kế tiếp và tiến độ cập nhật khi bạn xác nhận.".to_string()),
+                ("Ảnh giao hàng".to_string(), "Chụp tại điểm giao, gắn thẳng vào mã giao.".to_string()),
+                ("COD phải nộp".to_string(), "Số phải thu hiện ngay trên chuyến, không tính tay.".to_string()),
+            ]
+            badge="ỨNG DỤNG TÀI XẾ"
+            heading="Đăng nhập tài xế"
+            hint="Chuyến trong ngày, xác nhận giao và nộp COD."
+        >
             {move || error.get().map(|message| view! {
-                <div class="mt-4 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-[12px] text-danger">
-                    {message}
+                <div class="mb-4">
+                    <PartialBanner tone=StatusTone::Danger>
+                        <span>{message}</span>
+                    </PartialBanner>
                 </div>
             })}
 
-            <form class="mt-6 space-y-3" on:submit=move |event| {
+            <form class="space-y-3" on:submit=move |event| {
                 event.prevent_default();
                 submit.run(());
             }>
@@ -145,21 +168,21 @@ pub fn Login() -> impl IntoView {
                 {field("password", "Mật khẩu", "password", "current-password", password, set_password, "")}
                 <button
                     type="submit"
-                    class="h-10 w-full rounded-md bg-ink text-[13px] font-medium text-surface disabled:opacity-50"
+                    class="h-11 w-full rounded-[9px] bg-ink text-[14px] font-semibold text-surface transition-colors hover:bg-ink/90 disabled:opacity-50"
                     disabled=move || loading.get()
                 >
                     {move || if loading.get() { "Đang đăng nhập…" } else { "Đăng nhập" }}
                 </button>
             </form>
 
-            <p class="mt-6 text-[12px] text-ink-soft">
+            <p class="mt-5 text-[12px] text-ink-soft">
                 "Quên mật khẩu? "
-                <a class="text-accent underline" href="/forgot-password">"Đặt lại mật khẩu"</a>
+                <a class="text-accent underline" href=Portal::Driver.href("/forgot-password")>"Đặt lại mật khẩu"</a>
             </p>
 
-            <p class="mt-8 text-[11px] leading-4 text-ink-faint">
+            <p class="mt-6 text-[11px] leading-4 text-ink-faint">
                 "Ứng dụng chạy dạng web (PWA): có thể thêm vào màn hình chính để mở như ứng dụng."
             </p>
-        </div>
+        </shell::LoginSplit>
     }
 }

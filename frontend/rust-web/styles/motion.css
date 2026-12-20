@@ -1,0 +1,1173 @@
+/*
+ * Copyright 2026 SmartLogi contributors
+
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+
+ *     http://www.apache.org/licenses/LICENSE-2.0
+
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Chuyển động + điểm nhấn thị giác dùng chung cho 8 portal.
+   Đặt sau theme.css và trước @tailwind utilities khi import, nên mọi selector
+   ở đây hoặc dùng biến CSS theo theme, hoặc có độ ưu tiên đủ cao để thắng
+   utility sáng/tối. Mọi hiệu ứng tắt khi người dùng bật prefers-reduced-motion. */
+
+:root {
+  --sl-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --sl-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --sl-accent: #3f6f63;
+  --sl-accent-soft: #dfeae6;
+  --sl-line: #dfe3df;
+  --sl-surface: #fbfdfb;
+  --sl-surface-alt: #ecefec;
+  --sl-hover-line: rgba(63, 111, 99, 0.4);
+  --sl-row-hover: #eff4f1;
+  --sl-card-shadow: 0 22px 46px -22px rgb(12 15 14 / 0.24), 0 6px 16px -8px rgb(12 15 14 / 0.12);
+  --sl-kpi-shadow: 0 26px 54px -22px rgb(12 15 14 / 0.28), 0 8px 20px -8px rgb(12 15 14 / 0.12);
+  --sl-btn-shadow: 0 12px 26px -12px rgb(12 15 14 / 0.42);
+  --sl-feat-bg: #0c0f0e;
+  --sl-feat-fg: #fbfdfb;
+  --sl-feat-muted: #aab5ad;
+  --sl-feat-line: rgba(251, 253, 251, 0.16);
+  --sl-feat-chip: rgba(251, 253, 251, 0.1);
+  --sl-feat-accent: #86b3a6;
+  --sl-skeleton: rgba(255, 255, 255, 0.7);
+  --sl-pop-shadow: 0 24px 60px -18px rgb(12 15 14 / 0.28), 0 8px 20px -10px rgb(12 15 14 / 0.14);
+  --sl-ring: rgba(63, 111, 99, 0.5);
+}
+
+[data-theme='dark'] {
+  --sl-accent: var(--dark-accent);
+  --sl-accent-soft: var(--dark-accent-soft);
+  --sl-line: var(--dark-line);
+  --sl-surface: var(--dark-surface);
+  --sl-surface-alt: var(--dark-surface-alt);
+  --sl-hover-line: rgba(134, 179, 166, 0.5);
+  --sl-row-hover: #191d1f;
+  --sl-card-shadow: 0 26px 58px -24px rgb(0 0 0 / 0.75), 0 8px 20px -10px rgb(0 0 0 / 0.5);
+  --sl-kpi-shadow: 0 28px 64px -24px rgb(0 0 0 / 0.82), 0 8px 22px -10px rgb(0 0 0 / 0.55);
+  --sl-btn-shadow: 0 14px 30px -12px rgb(0 0 0 / 0.75);
+  --sl-feat-bg: #16231f;
+  --sl-feat-fg: #f1f6f3;
+  --sl-feat-muted: #a7c0b7;
+  --sl-feat-line: rgba(134, 179, 166, 0.26);
+  --sl-feat-chip: rgba(134, 179, 166, 0.15);
+  --sl-feat-accent: #9cc9bb;
+  --sl-skeleton: rgba(255, 255, 255, 0.09);
+  --sl-pop-shadow: 0 28px 68px -20px rgb(0 0 0 / 0.88);
+  --sl-ring: rgba(134, 179, 166, 0.55);
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+*,
+*::before,
+*::after {
+  -webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+  background: rgba(63, 111, 99, 0.22);
+}
+
+[data-theme='dark'] ::selection {
+  background: rgba(134, 179, 166, 0.3);
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyframes                                                           */
+/* ------------------------------------------------------------------ */
+
+@keyframes sl-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-rise {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sl-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 0.45;
+  }
+}
+
+@keyframes sl-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(38px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(20px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(30px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes sl-area-in {
+  from {
+    opacity: 0;
+    transform: scaleY(0.4);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes sl-bar-grow {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes sl-rail-grow {
+  from {
+    width: 0;
+  }
+  to {
+    width: var(--sl-w);
+  }
+}
+
+@keyframes sl-gauge {
+  from {
+    stroke-dashoffset: 100;
+  }
+  to {
+    stroke-dashoffset: var(--sl-gauge);
+  }
+}
+
+@keyframes sl-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes sl-pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 var(--sl-ring);
+  }
+  70% {
+    box-shadow: 0 0 0 9px rgba(63, 111, 99, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(63, 111, 99, 0);
+  }
+}
+
+@keyframes sl-dot-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.3);
+    opacity: 0.72;
+  }
+}
+
+@keyframes sl-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(22px, -26px, 0) scale(1.08);
+  }
+}
+
+@keyframes sl-float-reverse {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1.05);
+  }
+  50% {
+    transform: translate3d(-26px, 20px, 0) scale(0.96);
+  }
+}
+
+@keyframes sl-grid-drift {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 56px 56px;
+  }
+}
+
+@keyframes sl-hero-in {
+  from {
+    opacity: 0;
+    transform: translateY(26px);
+    filter: blur(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: blur(0);
+  }
+}
+
+@keyframes sl-login-item {
+  from {
+    opacity: 0;
+    transform: translateX(-20px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sl-login-card {
+  from {
+    opacity: 0;
+    transform: translateY(30px) scale(0.955);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Page + section entrance                                             */
+/* ------------------------------------------------------------------ */
+
+.sl-page-enter {
+  animation: sl-page-in 0.5s var(--sl-ease) both;
+}
+
+.sl-stagger > * {
+  animation: sl-rise 0.55s var(--sl-ease) backwards;
+}
+.sl-stagger > *:nth-child(1) {
+  animation-delay: 20ms;
+}
+.sl-stagger > *:nth-child(2) {
+  animation-delay: 70ms;
+}
+.sl-stagger > *:nth-child(3) {
+  animation-delay: 120ms;
+}
+.sl-stagger > *:nth-child(4) {
+  animation-delay: 170ms;
+}
+.sl-stagger > *:nth-child(5) {
+  animation-delay: 220ms;
+}
+.sl-stagger > *:nth-child(6) {
+  animation-delay: 270ms;
+}
+.sl-stagger > *:nth-child(7) {
+  animation-delay: 320ms;
+}
+.sl-stagger > *:nth-child(8) {
+  animation-delay: 370ms;
+}
+.sl-stagger > *:nth-child(9) {
+  animation-delay: 420ms;
+}
+.sl-stagger > *:nth-child(10) {
+  animation-delay: 470ms;
+}
+.sl-stagger > *:nth-child(n + 11) {
+  animation-delay: 520ms;
+}
+
+/* Panel đã có animation riêng (.sl-panel). Khi là con của .sl-stagger chỉ cần
+   gán độ trễ theo thứ tự; bộ chọn 3 class thắng `.sl-panel` 1 class. */
+.sl-stagger > .sl-panel:nth-child(1) {
+  animation-delay: 40ms;
+}
+.sl-stagger > .sl-panel:nth-child(2) {
+  animation-delay: 100ms;
+}
+.sl-stagger > .sl-panel:nth-child(3) {
+  animation-delay: 160ms;
+}
+.sl-stagger > .sl-panel:nth-child(4) {
+  animation-delay: 220ms;
+}
+.sl-stagger > .sl-panel:nth-child(5) {
+  animation-delay: 280ms;
+}
+.sl-stagger > .sl-panel:nth-child(n + 6) {
+  animation-delay: 340ms;
+}
+
+/* ------------------------------------------------------------------ */
+/* Panel + KPI                                                         */
+/* ------------------------------------------------------------------ */
+
+.sl-panel {
+  position: relative;
+  animation: sl-rise 0.5s var(--sl-ease) backwards;
+  transition:
+    transform 0.4s var(--sl-ease),
+    box-shadow 0.4s var(--sl-ease),
+    border-color 0.3s ease;
+}
+
+.sl-panel::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: var(--sl-accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 0.55s var(--sl-ease);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.sl-panel:hover {
+  transform: translateY(-3px);
+  border-color: var(--sl-hover-line);
+  box-shadow: var(--sl-card-shadow);
+}
+
+.sl-panel:hover::before {
+  transform: scaleX(1);
+}
+
+.sl-kpi {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 0.4s var(--sl-ease),
+    box-shadow 0.4s var(--sl-ease),
+    border-color 0.3s ease;
+}
+
+.sl-kpi::after {
+  content: '';
+  position: absolute;
+  top: -55%;
+  right: -35%;
+  width: 190px;
+  height: 190px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(63, 111, 99, 0.22), transparent 65%);
+  opacity: 0;
+  transition: opacity 0.35s ease;
+  pointer-events: none;
+}
+
+.sl-kpi:hover {
+  transform: translateY(-5px) scale(1.015);
+  box-shadow: var(--sl-kpi-shadow);
+  border-color: var(--sl-hover-line);
+}
+
+.sl-kpi:hover::after {
+  opacity: 1;
+}
+
+.sl-kpi:active {
+  transform: translateY(-1px) scale(0.995);
+}
+
+.sl-kpi.sl-kpi-featured {
+  background: var(--sl-feat-bg);
+  border-color: var(--sl-feat-bg);
+  color: var(--sl-feat-fg);
+  box-shadow: 0 18px 42px -24px rgb(12 15 14 / 0.62);
+}
+
+.sl-kpi.sl-kpi-featured:hover {
+  border-color: var(--sl-feat-accent);
+  box-shadow:
+    0 28px 60px -24px rgb(12 15 14 / 0.68),
+    0 0 0 1px var(--sl-feat-accent);
+}
+
+.sl-kpi-featured::after {
+  background: radial-gradient(circle, rgba(134, 179, 166, 0.34), transparent 65%);
+}
+
+.sl-kpi.sl-kpi-featured .sl-kpi-label,
+.sl-kpi.sl-kpi-featured .sl-kpi-unit,
+.sl-kpi.sl-kpi-featured .sl-kpi-delta {
+  color: var(--sl-feat-muted);
+}
+
+.sl-kpi.sl-kpi-featured .sl-kpi-value {
+  color: var(--sl-feat-fg);
+}
+
+.sl-kpi.sl-kpi-featured .sl-kpi-icon {
+  background: var(--sl-feat-chip);
+  border: 1px solid var(--sl-feat-line);
+  color: var(--sl-feat-fg);
+}
+
+.sl-kpi.sl-kpi-featured .bg-line {
+  background-color: var(--sl-feat-line);
+}
+
+.sl-kpi.sl-kpi-featured .bg-accent {
+  background-color: var(--sl-feat-accent);
+}
+
+.sl-kpi.sl-kpi-featured .text-accent {
+  color: var(--sl-feat-accent);
+}
+
+.sl-minicard {
+  transition:
+    transform 0.3s var(--sl-ease),
+    box-shadow 0.3s var(--sl-ease),
+    border-color 0.25s ease;
+}
+
+.sl-minicard:hover {
+  transform: translateY(-2px) translateX(2px);
+  border-color: var(--sl-hover-line);
+  box-shadow: 0 12px 26px -16px rgb(12 15 14 / 0.3);
+}
+
+/* ------------------------------------------------------------------ */
+/* Buttons, links, controls                                            */
+/* ------------------------------------------------------------------ */
+
+button[type],
+button.sl-btn,
+summary[class] {
+  transition:
+    transform 0.18s var(--sl-spring),
+    background-color 0.2s ease,
+    color 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.25s ease,
+    opacity 0.2s ease;
+}
+
+button:not(:disabled):hover {
+  transform: translateY(-1px);
+}
+
+button:not(:disabled):active {
+  transform: translateY(0) scale(0.96);
+}
+
+button[type].sl-btn:not(:disabled):hover {
+  box-shadow: var(--sl-btn-shadow);
+}
+
+button[type].sl-btn:not(:disabled):active {
+  box-shadow: none;
+}
+
+a[class] {
+  transition:
+    color 0.2s ease,
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    text-decoration-color 0.2s ease,
+    transform 0.2s var(--sl-ease),
+    opacity 0.2s ease;
+}
+
+aside a[class]:hover {
+  transform: translateX(2px);
+}
+
+input[class],
+select[class],
+textarea[class] {
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.25s ease,
+    background-color 0.2s ease,
+    transform 0.2s var(--sl-ease);
+}
+
+input[class]:focus,
+select[class]:focus,
+textarea[class]:focus {
+  transform: translateY(-1px);
+}
+
+a:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--sl-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tables + rows                                                       */
+/* ------------------------------------------------------------------ */
+
+table[class] tbody tr {
+  transition:
+    background-color 0.2s ease,
+    box-shadow 0.2s ease,
+    transform 0.2s var(--sl-ease);
+  animation: sl-row-in 0.45s var(--sl-ease) backwards;
+}
+
+table[class] tbody tr:nth-child(1) {
+  animation-delay: 20ms;
+}
+table[class] tbody tr:nth-child(2) {
+  animation-delay: 45ms;
+}
+table[class] tbody tr:nth-child(3) {
+  animation-delay: 70ms;
+}
+table[class] tbody tr:nth-child(4) {
+  animation-delay: 95ms;
+}
+table[class] tbody tr:nth-child(5) {
+  animation-delay: 120ms;
+}
+table[class] tbody tr:nth-child(6) {
+  animation-delay: 145ms;
+}
+table[class] tbody tr:nth-child(7) {
+  animation-delay: 170ms;
+}
+table[class] tbody tr:nth-child(8) {
+  animation-delay: 195ms;
+}
+table[class] tbody tr:nth-child(n + 9) {
+  animation-delay: 220ms;
+}
+
+table[class] tbody tr:hover {
+  background-color: var(--sl-row-hover);
+  box-shadow: inset 3px 0 0 var(--sl-accent);
+}
+
+table[class] tbody tr:active {
+  transform: scale(0.998);
+}
+
+.sl-row-list > .sl-row {
+  transition:
+    background-color 0.2s ease,
+    box-shadow 0.2s ease,
+    transform 0.2s var(--sl-ease);
+  animation: sl-row-in 0.45s var(--sl-ease) backwards;
+}
+
+.sl-row-list > .sl-row:nth-child(1) {
+  animation-delay: 20ms;
+}
+.sl-row-list > .sl-row:nth-child(2) {
+  animation-delay: 45ms;
+}
+.sl-row-list > .sl-row:nth-child(3) {
+  animation-delay: 70ms;
+}
+.sl-row-list > .sl-row:nth-child(4) {
+  animation-delay: 95ms;
+}
+.sl-row-list > .sl-row:nth-child(5) {
+  animation-delay: 120ms;
+}
+.sl-row-list > .sl-row:nth-child(n + 6) {
+  animation-delay: 145ms;
+}
+
+.sl-row-list > .sl-row:hover {
+  background-color: var(--sl-row-hover);
+  box-shadow: inset 3px 0 0 var(--sl-accent);
+}
+
+/* ------------------------------------------------------------------ */
+/* Charts                                                              */
+/* ------------------------------------------------------------------ */
+
+.sl-line-draw {
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  animation: sl-draw 1.4s var(--sl-ease) 0.15s forwards;
+}
+
+.sl-area-fill {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: sl-area-in 0.9s var(--sl-ease) 0.25s backwards;
+}
+
+.sl-bar {
+  transform-origin: bottom center;
+  animation: sl-bar-grow 0.75s var(--sl-spring) backwards;
+  animation-delay: calc(var(--sl-i, 0) * 55ms);
+  transition:
+    filter 0.2s ease,
+    opacity 0.2s ease;
+}
+
+.sl-bar:hover {
+  filter: brightness(1.15);
+}
+
+.sl-rail-fill {
+  animation: sl-rail-grow 1s var(--sl-ease) 0.15s backwards;
+}
+
+.sl-bar-fill {
+  animation: sl-rail-grow 1.1s var(--sl-ease) 0.2s backwards;
+}
+
+.sl-gauge-arc {
+  stroke-dasharray: 100;
+  stroke-dashoffset: var(--sl-gauge);
+  animation: sl-gauge 1.25s var(--sl-ease) 0.1s backwards;
+}
+
+/* ------------------------------------------------------------------ */
+/* Status, timeline, feed                                              */
+/* ------------------------------------------------------------------ */
+
+.sl-status {
+  transition:
+    transform 0.2s var(--sl-spring),
+    box-shadow 0.25s ease;
+}
+
+.sl-status:hover {
+  transform: translateY(-1px);
+}
+
+.sl-dot-pulse {
+  animation: sl-dot-pulse 2.4s ease-in-out infinite;
+}
+
+.sl-timeline > li {
+  animation: sl-rise 0.5s var(--sl-ease) backwards;
+}
+
+.sl-timeline > li:nth-child(1) {
+  animation-delay: 40ms;
+}
+.sl-timeline > li:nth-child(2) {
+  animation-delay: 110ms;
+}
+.sl-timeline > li:nth-child(3) {
+  animation-delay: 180ms;
+}
+.sl-timeline > li:nth-child(4) {
+  animation-delay: 250ms;
+}
+.sl-timeline > li:nth-child(5) {
+  animation-delay: 320ms;
+}
+.sl-timeline > li:nth-child(n + 6) {
+  animation-delay: 390ms;
+}
+
+.sl-timeline .sl-now-dot {
+  animation: sl-pulse-ring 2.2s ease-out infinite;
+}
+
+.sl-feed-row {
+  transition:
+    background-color 0.2s ease,
+    transform 0.2s var(--sl-ease),
+    padding-left 0.2s var(--sl-ease);
+}
+
+.sl-feed-row:hover {
+  background-color: var(--sl-row-hover);
+  transform: translateX(2px);
+}
+
+/* Dòng danh sách có liên kết trong panel (việc cần làm, hàng chờ, thao tác):
+   nhấc nhẹ sang phải + gạch nhấn khi rê chuột để mắt bám được đích bấm. */
+.sl-panel li:has(> a[class]) {
+  transition:
+    transform 0.22s var(--sl-ease),
+    background-color 0.2s ease;
+}
+
+.sl-panel li:has(> a[class]:hover) {
+  transform: translateX(3px);
+}
+
+.sl-panel li > a[class]:hover {
+  color: var(--sl-accent);
+}
+
+.sl-panel li > a[class] {
+  border-radius: 6px;
+}
+
+.sl-panel li > a[class]:focus-visible {
+  outline: 2px solid var(--sl-accent);
+  outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Loading skeleton                                                    */
+/* ------------------------------------------------------------------ */
+
+.sl-skeleton {
+  position: relative;
+  overflow: hidden;
+}
+
+.sl-skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, var(--sl-skeleton), transparent);
+  animation: sl-shimmer 1.35s ease-in-out infinite;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dialog, modal, popover, toast                                       */
+/* ------------------------------------------------------------------ */
+
+dialog.smartlogi-dialog[open] {
+  animation: sl-drawer-in 0.38s var(--sl-ease) both;
+}
+
+dialog.smartlogi-dialog[open]::backdrop {
+  animation: sl-backdrop-in 0.25s ease both;
+}
+
+.sl-modal-overlay {
+  animation: sl-fade-in 0.2s ease both;
+}
+
+.sl-modal-panel {
+  animation: sl-modal-in 0.32s var(--sl-ease) both;
+}
+
+.sl-pop {
+  animation: sl-pop-in 0.22s var(--sl-ease) both;
+  box-shadow: var(--sl-pop-shadow);
+}
+
+.sl-toast {
+  animation: sl-toast-in 0.34s var(--sl-spring) both;
+}
+
+/* ------------------------------------------------------------------ */
+/* PageBar emphasis                                                    */
+/* ------------------------------------------------------------------ */
+
+.sl-pagebar {
+  position: relative;
+  animation: sl-page-in 0.55s var(--sl-ease) both;
+}
+
+.sl-pagebar-title {
+  text-wrap: balance;
+}
+
+.sl-eyebrow-dot {
+  box-shadow: 0 0 0 0 rgba(63, 111, 99, 0.45);
+  animation: sl-pulse-ring 2.6s ease-out infinite;
+}
+
+.sl-context-line {
+  transition:
+    border-color 0.25s ease,
+    box-shadow 0.25s ease,
+    transform 0.25s var(--sl-ease);
+}
+
+.sl-context-line:hover {
+  border-color: var(--sl-hover-line);
+  box-shadow: 0 12px 28px -20px rgb(12 15 14 / 0.35);
+}
+
+.sl-statement {
+  position: relative;
+  padding-left: 18px;
+}
+
+.sl-statement::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  border-radius: 9999px;
+  background: var(--sl-accent);
+}
+
+/* ------------------------------------------------------------------ */
+/* Login — split hai nửa nhưng gom nội dung thành một cột mỗi bên         */
+/* ------------------------------------------------------------------ */
+
+.sl-login-login {
+  color: inherit;
+}
+
+.sl-login-ambient {
+  overflow: hidden;
+}
+
+.sl-login-orb {
+  position: absolute;
+  display: block;
+  border-radius: 9999px;
+  filter: blur(80px);
+  opacity: 0.5;
+  will-change: transform;
+}
+
+.sl-login-orb-a {
+  top: -18%;
+  left: 6%;
+  width: 48vw;
+  height: 48vw;
+  max-width: 680px;
+  max-height: 680px;
+  background: rgba(63, 111, 99, 0.42);
+  animation: sl-float 14s ease-in-out infinite;
+}
+
+.sl-login-orb-b {
+  bottom: -22%;
+  right: 2%;
+  width: 40vw;
+  height: 40vw;
+  max-width: 560px;
+  max-height: 560px;
+  background: rgba(134, 179, 166, 0.28);
+  animation: sl-float-reverse 18s ease-in-out infinite;
+}
+
+.sl-login-grid {
+  position: absolute;
+  inset: 0;
+  display: block;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse 90% 85% at 40% 45%, black 8%, transparent 86%);
+  animation: sl-grid-drift 26s linear infinite;
+  pointer-events: none;
+}
+
+.sl-login-hero-grid {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(58% 52% at 12% 4%, rgba(134, 179, 166, 0.2), transparent 62%),
+    radial-gradient(48% 46% at 92% 96%, rgba(63, 111, 99, 0.3), transparent 64%);
+  pointer-events: none;
+}
+
+.sl-login-ring {
+  position: absolute;
+  display: block;
+  border-radius: 9999px;
+  border: 1px solid rgba(134, 179, 166, 0.2);
+  pointer-events: none;
+}
+
+.sl-login-ring-a {
+  right: -170px;
+  top: -130px;
+  width: 440px;
+  height: 440px;
+  box-shadow:
+    0 0 0 48px rgba(134, 179, 166, 0.05),
+    0 0 0 96px rgba(134, 179, 166, 0.03);
+  animation: sl-float 18s ease-in-out infinite;
+}
+
+.sl-login-ring-b {
+  left: -140px;
+  bottom: -150px;
+  width: 320px;
+  height: 320px;
+  border-color: rgba(251, 253, 251, 0.12);
+  animation: sl-float-reverse 20s ease-in-out infinite;
+}
+
+.sl-login-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: #3f6f63;
+  color: #fbfdfb;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  font-size: 15px;
+  font-weight: 700;
+  box-shadow: 0 0 0 0 rgba(134, 179, 166, 0.55);
+  animation: sl-pulse-ring 3.2s ease-out infinite;
+}
+
+.sl-login-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid rgba(251, 253, 251, 0.18);
+  background: rgba(251, 253, 251, 0.06);
+  color: rgba(251, 253, 251, 0.72);
+  border-radius: 9999px;
+  padding: 7px 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  backdrop-filter: blur(6px);
+}
+
+.sl-login-kicker {
+  animation: sl-fade-in 0.7s ease 0.02s both;
+}
+
+.sl-login-statement {
+  animation: sl-hero-in 0.95s var(--sl-ease) 0.08s both;
+  text-wrap: balance;
+}
+
+.sl-login-desc {
+  animation: sl-hero-in 0.95s var(--sl-ease) 0.18s both;
+}
+
+.sl-login-proofs {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid rgba(251, 253, 251, 0.14);
+  animation: sl-fade-in 0.6s ease 0.4s both;
+}
+
+.sl-login-proof {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  border-bottom: 1px solid rgba(251, 253, 251, 0.12);
+  padding: 12px 2px;
+  animation: sl-login-item 0.55s var(--sl-ease) backwards;
+  transition:
+    transform 0.26s var(--sl-ease),
+    border-color 0.24s ease;
+}
+
+.sl-login-proof:nth-child(1) {
+  animation-delay: 0.44s;
+}
+.sl-login-proof:nth-child(2) {
+  animation-delay: 0.54s;
+}
+.sl-login-proof:nth-child(3) {
+  animation-delay: 0.64s;
+}
+.sl-login-proof:nth-child(4) {
+  animation-delay: 0.74s;
+}
+
+.sl-login-proof:hover {
+  transform: translateX(4px);
+  border-color: rgba(134, 179, 166, 0.46);
+}
+
+.sl-login-proof-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid rgba(134, 179, 166, 0.36);
+  color: #9cc9bb;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.sl-login-card {
+  position: relative;
+  animation: sl-login-card 0.72s var(--sl-ease) 0.12s both;
+  box-shadow: 0 30px 70px -40px rgb(0 0 0 / 0.38);
+}
+
+.sl-login-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  border-radius: 20px 20px 0 0;
+  background: linear-gradient(90deg, #0c0f0e, #3f6f63 55%, #86b3a6);
+}
+
+.sl-login-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--sl-line);
+  background: var(--sl-accent-soft);
+  color: var(--sl-accent);
+  padding: 6px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.sl-login-card form > * {
+  animation: sl-rise 0.5s var(--sl-ease) backwards;
+}
+
+.sl-login-card form > *:nth-child(1) {
+  animation-delay: 0.26s;
+}
+.sl-login-card form > *:nth-child(2) {
+  animation-delay: 0.32s;
+}
+.sl-login-card form > *:nth-child(3) {
+  animation-delay: 0.38s;
+}
+.sl-login-card form > *:nth-child(4) {
+  animation-delay: 0.44s;
+}
+.sl-login-card form > *:nth-child(5) {
+  animation-delay: 0.5s;
+}
+.sl-login-card form > *:nth-child(6) {
+  animation-delay: 0.56s;
+}
+.sl-login-card form > *:nth-child(n + 7) {
+  animation-delay: 0.62s;
+}
+
+.sl-login-card form button[type='button'],
+.sl-login-card form button[type='submit'] {
+  width: 100%;
+}
+
+@media (max-width: 1023px) {
+  .sl-login-proofs {
+    margin-top: 28px;
+  }
+  .sl-login-proof {
+    padding: 10px 0;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Accessibility: reduced motion                                       */
+/* ------------------------------------------------------------------ */
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

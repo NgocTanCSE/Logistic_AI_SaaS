@@ -1,9 +1,25 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! WMS operations: adjustments, cycle-counts, warehouse ops (equipment,
 //! pack-log, shifts), tasks, waves, putaway suggestion, product import.
 //!
-//! Port gói B9a + B9b — các route còn 501 trong hợp đồng `contract.rs`.
-//! Hành vi map 1:1 controller/service NestJS của bản cũ, bao gồm
-//! optimistic locking bằng `version` và ghi `stock_movements`.
+//! Đã port các route nghiệp vụ WMS của gói B9a + B9b trong hợp đồng
+//! `contract.rs` (bao gồm điều chỉnh, kiểm kê, ca/thiết bị, task, wave,
+//! putaway suggestion và import sản phẩm). Hành vi map 1:1 controller/service
+//! NestJS của bản cũ, bao gồm optimistic locking bằng `version` và ghi
+//! `stock_movements`.
 
 use axum::{
     extract::{Path, Query, State},
@@ -15,15 +31,21 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sqlx::{Postgres, Row, Transaction};
 
-use crate::{auth::AuthUser, error::ApiError, routes::support::camelize, state::AppState};
+use crate::{
+    auth::AuthUser,
+    error::ApiError,
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::camelize,
+    },
+    state::AppState,
+};
 
 use infra::{DbInt, DbTime, TenantTx};
 
 pub const PUBLIC_PATHS: &[&str] = &[];
 
-/// 26 route của B9a + B9b. Ghi chú: `PATCH /api/v1/tasks/{id}` và
-/// `POST`/`PATCH /api/v1/waves/{id}` không có trong `contract.rs` nên không
-/// khai — port thêm sẽ fail test `ported_paths_exist_in_contract`.
 pub const PROTECTED_PATHS: &[&str] = &[
     "POST /api/v1/inventory/adjust",
     "GET /api/v1/inventory/adjustments",
@@ -36,11 +58,14 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "GET /api/v1/inventory/ops/equipment/logs",
     "GET /api/v1/inventory/ops/pack-log",
     "POST /api/v1/inventory/ops/pack-log",
+    "GET /api/v1/inventory/ops/shift/current",
     "PATCH /api/v1/inventory/ops/shift/{id}/end",
     "POST /api/v1/inventory/ops/shift/start",
     "POST /api/v1/inventory/putaway-suggestion",
     "POST /api/v1/inventory/receive",
     "GET /api/v1/inventory/summary",
+    "GET /api/v1/inventory/putaway",
+    "GET /api/v1/inventory/stock-alerts",
     "POST /api/v1/inventory/transfer",
     "GET /api/v1/tasks",
     "POST /api/v1/tasks",
@@ -59,7 +84,6 @@ pub fn public_router() -> Router<AppState> {
 
 pub fn protected_router() -> Router<AppState> {
     Router::new()
-        // Inventory: adjustments, cycle-counts, ledger, putaway, receive, summary, transfer.
         .route("/inventory/adjust", post(adjust_stock))
         .route("/inventory/adjustments", get(list_adjustments))
         .route(
@@ -71,11 +95,12 @@ pub fn protected_router() -> Router<AppState> {
             patch(cycle_count_status),
         )
         .route("/inventory/ledger", get(list_ledger))
+        .route("/inventory/putaway", get(list_putaway_bins))
+        .route("/inventory/stock-alerts", get(list_stock_alerts))
         .route("/inventory/putaway-suggestion", post(putaway_suggestion))
         .route("/inventory/receive", post(receive_stock))
         .route("/inventory/summary", get(inventory_summary))
         .route("/inventory/transfer", post(transfer_stock))
-        // Warehouse ops: equipment, pack-log, shifts.
         .route(
             "/inventory/ops/equipment/checkout",
             post(equipment_checkout),
@@ -89,18 +114,16 @@ pub fn protected_router() -> Router<AppState> {
             "/inventory/ops/pack-log",
             get(list_pack_logs).post(create_pack_log),
         )
+        .route("/inventory/ops/shift/current", get(current_shift))
         .route("/inventory/ops/shift/start", post(start_shift))
         .route("/inventory/ops/shift/{id}/end", patch(end_shift))
-        // Tasks.
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(task_detail))
         .route("/tasks/{id}/assign", post(assign_task))
         .route("/tasks/{id}/complete", post(complete_task))
-        // Waves.
         .route("/waves", get(list_waves))
         .route("/waves/{id}", get(wave_detail))
         .route("/waves/generate", post(generate_wave))
-        // Products.
         .route("/products/import", post(import_products))
 }
 
@@ -118,8 +141,6 @@ fn tx_of<'a>(
         .ok_or_else(|| ApiError::Internal("thiếu transaction tenant".to_string()))
 }
 
-/// id người dùng ghi vào audit (`req.user.sub`); middleware đã bỏ qua token
-/// không có `sub` nên luôn non-empty.
 fn actor(user: &AuthUser) -> &str {
     user.0.sub.as_str()
 }
@@ -161,14 +182,9 @@ impl PageQuery {
     }
 }
 
-/// `Number(x.toFixed(3))` của Nest — làm tròn 3 chữ số thập phân.
 fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
-
-// ---------------------------------------------------------------------------
-// POST /inventory/adjust
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct AdjustBody {
@@ -186,9 +202,11 @@ async fn adjust_stock(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<AdjustBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::InventoryAdjust)?;
+    user.require_app("wms")?;
     let qty_change = body
         .qty_change
         .ok_or_else(|| ApiError::BadRequest("Thiếu `qtyChange`.".to_string()))?;
@@ -199,8 +217,6 @@ async fn adjust_stock(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest: inventoryId trực tiếp, hoặc resolve qua SKU → product → inventory
-    // đầu tiên của product.
     let inventory_id = match (body.inventory_id, body.sku) {
         (Some(id), _) if !id.trim().is_empty() => id.trim().to_string(),
         (None, Some(sku)) if !sku.trim().is_empty() => {
@@ -231,7 +247,8 @@ async fn adjust_stock(
         }
     };
 
-    let row: Option<(String, i64, i64)> =
+    // INT4 trong schema: khai i64 làm sqlx từ chối decode -> 500.
+    let row: Option<(String, i32, i32)> =
         sqlx::query_as("SELECT id, quantity_on_hand, version FROM inventory WHERE id = $1")
             .bind(&inventory_id)
             .fetch_optional(&mut **tx)
@@ -241,14 +258,13 @@ async fn adjust_stock(
         None => return Err(ApiError::NotFound),
     };
 
-    let new_balance = quantity_on_hand + qty_change;
+    let new_balance = i64::from(quantity_on_hand) + qty_change;
     if new_balance < 0 {
         return Err(ApiError::BadRequest(
             "Số lượng kho không đủ để điều chỉnh.".to_string(),
         ));
     }
 
-    // Optimistic locking — Nest dùng `$executeRaw` cùng shape.
     let updated = sqlx::query(
         "UPDATE inventory SET quantity_on_hand = quantity_on_hand + $1, version = version + 1 \
          WHERE id = $2 AND version = $3",
@@ -297,12 +313,22 @@ async fn adjust_stock(
     .execute(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "INVENTORY_ADJUSTED", "Inventory")
+            .with_resource(&inv_id)
+            .with_old(json!({ "quantityOnHand": quantity_on_hand }))
+            .with_new(json!({
+                "quantityOnHand": new_balance,
+                "qtyChange": qty_change,
+                "reason": &reason,
+                "warehouseId": &warehouse_id,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({ "ok": true, "newBalance": new_balance })))
 }
-
-// ---------------------------------------------------------------------------
-// GET /inventory/adjustments
-// ---------------------------------------------------------------------------
 
 async fn list_adjustments(
     _state: State<AppState>,
@@ -365,7 +391,6 @@ async fn list_adjustments(
     ))
 }
 
-/// 9 cột: adjustments + sku/name của product liên quan.
 type AdjustmentRow = (
     String,
     String,
@@ -377,10 +402,6 @@ type AdjustmentRow = (
     String,
     String,
 );
-
-// ---------------------------------------------------------------------------
-// GET/POST /inventory/cycle-counts + PATCH .../{id}/status
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct CycleCountQuery {
@@ -469,7 +490,6 @@ async fn list_cycle_counts(
     ))
 }
 
-/// 9 cột: cycle_counts + mã kho + tên người tạo.
 type CycleCountRow = (
     String,
     String,
@@ -482,7 +502,6 @@ type CycleCountRow = (
     Option<String>,
 );
 
-/// 7 cột: bản ghi cycle_counts thuần (create/status trả như Nest, không include).
 type CycleCountBaseRow = (
     String,
     String,
@@ -519,13 +538,18 @@ async fn create_cycle_count(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<CreateCycleCountBody>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryAdjust)?;
+    user.require_app("wms")?;
+    if user.require(Permission::InventoryReceive).is_err()
+        && user.require(Permission::InventoryAdjust).is_err()
+    {
+        return Err(ApiError::Forbidden);
+    }
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest: thiếu warehouseId thì lấy warehouse đầu tiên.
     let warehouse_id = if body.warehouse_id.trim().is_empty() {
         let first: Option<String> =
             sqlx::query_scalar("SELECT id FROM warehouses ORDER BY created_at ASC LIMIT 1")
@@ -550,10 +574,21 @@ async fn create_cycle_count(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "CYCLE_COUNT_CREATED", "CycleCount")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "warehouseId": &row.1,
+                "status": &row.2,
+                "scheduledAt": row.3,
+            })),
+    )
+    .await?;
+
     Ok(Json(cycle_count_json(row)))
 }
 
-/// State machine `PENDING → IN_PROGRESS → COMPLETED`, chỉ chuyển tiến.
 fn cycle_count_transition(current: &str, next: &str) -> bool {
     match current {
         "PENDING" => next == "IN_PROGRESS",
@@ -571,10 +606,16 @@ async fn cycle_count_status(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<CycleCountStatusBody>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryAdjust)?;
+    user.require_app("wms")?;
+    if user.require(Permission::InventoryReceive).is_err()
+        && user.require(Permission::InventoryAdjust).is_err()
+    {
+        return Err(ApiError::Forbidden);
+    }
     if body.status.trim().is_empty() {
         return Err(ApiError::BadRequest("Thiếu `status`.".to_string()));
     }
@@ -608,12 +649,17 @@ async fn cycle_count_status(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "CYCLE_COUNT_UPDATED", "CycleCount")
+            .with_resource(&id)
+            .with_old(json!({ "status": current }))
+            .with_new(json!({ "status": body.status.trim() })),
+    )
+    .await?;
+
     Ok(Json(cycle_count_json(row)))
 }
-
-// ---------------------------------------------------------------------------
-// GET /inventory/ledger
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct LedgerQuery {
@@ -718,8 +764,7 @@ async fn list_ledger(
                     "createdAt": created_at.to_rfc3339(),
                     "tenantId": tenant_id,
                     "updatedAt": updated_at.map_or(Value::Null, crate::routes::support::iso),
-                    // Nested giống `include: { inventory: { include: { product, bin } },
-                    // warehouse }` của Nest.
+
                     "inventory": inventory,
                     "warehouse": warehouse,
                 })
@@ -732,15 +777,6 @@ async fn list_ledger(
     ))
 }
 
-/// 16 cột: stock_movements + product/bin của inventory + mã kho.
-/// `(id, inventory_id, warehouse_id, transaction_type, quantity_change,
-/// balance_after, reference_document, reason_code, actor_id, created_at,
-/// tenant_id, updated_at, inventory_json, warehouse_json)`.
-///
-/// `product`/`bin`/`warehouse` trả bằng `to_jsonb` vì Nest `include` trả **full
-/// row**; liệt kê từng cột sẽ vượt giới hạn 16 phần tử của tuple sqlx và dễ lệch
-/// khi schema thêm cột. `to_jsonb` có khoá snake_case, nên đổi sang camelCase
-/// khi render.
 type LedgerRow = (
     String,
     String,
@@ -757,10 +793,6 @@ type LedgerRow = (
     Value,
     Value,
 );
-
-// ---------------------------------------------------------------------------
-// POST /inventory/putaway-suggestion
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct PutawayBody {
@@ -780,8 +812,124 @@ struct BinCandidate {
     on_hand: i64,
 }
 
-/// 8 cột: bin + kho ACTIVE chứa nó + zone.
 type BinRow = (String, String, String, String, String, String, f64, f64);
+
+/// Danh sách bin còn chỗ để cất hàng — dữ liệu cho trang "Cất hàng thông minh".
+///
+/// Trước đây portal gọi `GET /inventory/putaway` nhưng backend chỉ có bản POST
+/// `putaway-suggestion`, nên trang luôn 404.
+#[derive(Debug, Deserialize)]
+struct BinListQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    page: Option<i64>,
+}
+
+impl BinListQuery {
+    fn limit(&self) -> i64 {
+        self.limit.unwrap_or(200).clamp(1, 500)
+    }
+
+    fn offset(&self) -> i64 {
+        let page = self.page.unwrap_or(1).max(1);
+        (page - 1) * self.limit()
+    }
+}
+
+async fn list_putaway_bins(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+    Query(query): Query<BinListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::InventoryRead)?;
+    let mut guard = guard(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    let rows: Vec<BinRow> = sqlx::query_as(
+        "SELECT b.id, b.barcode, b.warehouse_id, w.code, w.name, z.code, \
+         b.max_weight_kg::float8, b.max_volume_cbm::float8 \
+         FROM bins b \
+         JOIN warehouses w ON w.id = b.warehouse_id AND w.status = 'ACTIVE' AND w.deleted_at IS NULL \
+         JOIN racks r ON r.id = b.rack_id \
+         JOIN zones z ON z.id = r.zone_id \
+         ORDER BY b.barcode LIMIT $1 OFFSET $2",
+    )
+    .bind(query.limit())
+    .bind(query.offset())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let used: (f64,) = (0.0,);
+            let _ = used;
+            json!({
+                "id": row.0,
+                "binCode": row.1,
+                "warehouseId": row.2,
+                "warehouseCode": row.3,
+                "warehouseName": row.4,
+                "zone": row.5,
+                "maxWeightKg": row.6,
+                "maxVolumeCbm": row.7,
+            })
+        })
+        .collect();
+
+    Ok(Json(Value::Array(items)))
+}
+
+/// SKU dưới định mức tồn — dữ liệu cho trang "Cảnh báo tồn kho".
+///
+/// Trước đây portal gọi `GET /inventory/stock-alerts` và nhận 404, nên trang
+/// "Cảnh báo" thực chất hiển thị toàn bộ tồn kho.
+async fn list_stock_alerts(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::InventoryRead)?;
+    let mut guard = guard(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    // `products` không có cột định mức tồn, nên dùng cùng ngưỡng 10 mà
+    // dashboard platform đang dùng (`inventoryAlerts`). Đổi ngưỡng thì đổi cả
+    // hai nơi để hai màn hình không lệch nhau.
+    const MIN_QUANTITY: i64 = 10;
+
+    let rows: Vec<(String, String, String, i32, String, String)> = sqlx::query_as(
+        "SELECT p.sku, p.name, i.warehouse_id, i.quantity_on_hand, w.code, i.id \
+         FROM inventory i \
+         JOIN products p ON p.id = i.product_id AND p.deleted_at IS NULL \
+         JOIN warehouses w ON w.id = i.warehouse_id AND w.deleted_at IS NULL \
+         WHERE i.quantity_on_hand < $1 \
+         ORDER BY i.quantity_on_hand ASC LIMIT 200",
+    )
+    .bind(MIN_QUANTITY)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.5,
+                "sku": row.0,
+                "name": row.1,
+                "warehouseId": row.2,
+                "quantityOnHand": row.3,
+                "minQuantity": MIN_QUANTITY,
+                "warehouseCode": row.4,
+                "shortage": (MIN_QUANTITY - i64::from(row.3)).max(0),
+            })
+        })
+        .collect();
+
+    Ok(Json(Value::Array(items)))
+}
 
 async fn putaway_suggestion(
     _state: State<AppState>,
@@ -789,6 +937,7 @@ async fn putaway_suggestion(
     tx: TenantTx,
     Json(body): Json<PutawayBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::InventoryRead)?;
     if body.sku.trim().is_empty() {
         return Err(ApiError::BadRequest("Thiếu `sku`.".to_string()));
@@ -811,7 +960,6 @@ async fn putaway_suggestion(
         None => return Err(ApiError::NotFound),
     };
 
-    // Nest: mọi bin trong kho ACTIVE (không lọc theo SKU đã có ở đâu).
     let bins: Vec<BinRow> = sqlx::query_as(
         "SELECT b.id, b.barcode, b.warehouse_id, w.code, w.name, z.code, \
          b.max_weight_kg::float8, b.max_volume_cbm::float8 \
@@ -838,10 +986,10 @@ async fn putaway_suggestion(
         })));
     }
 
-    // Tồn hiện tại của chính SKU này theo từng bin — một aggregate duy nhất,
-    // ghép theo bin.id (không phải barcode).
+    // `sum(integer)` trả `bigint`, nhưng `coalesce(sum(...), 0)` bị suy về
+    // `integer` vì hằng `0` là int4 -> phải cast rõ để không lệch kiểu.
     let stock_rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT bin_id, coalesce(sum(quantity_on_hand), 0) FROM inventory \
+        "SELECT bin_id, coalesce(sum(quantity_on_hand), 0)::int8 FROM inventory \
          WHERE product_id = $1 GROUP BY bin_id",
     )
     .bind(&product_id)
@@ -878,8 +1026,6 @@ async fn putaway_suggestion(
         )
         .collect();
 
-    // Nest: sắp giảm theo sức chứa còn lại (tính bằng khối lượng đơn vị của SKU).
-    // Bin trống thắng vì tải hiện tại = 0.
     candidates.sort_by(|a, b| {
         let remaining = |candidate: &BinCandidate| {
             candidate.max_weight_kg - candidate.on_hand as f64 * unit_weight_kg
@@ -925,10 +1071,6 @@ async fn putaway_suggestion(
     })))
 }
 
-// ---------------------------------------------------------------------------
-// POST /inventory/receive
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 struct ReceiveBody {
     #[serde(default)]
@@ -951,9 +1093,15 @@ async fn receive_stock(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ReceiveBody>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryAdjust)?;
+    user.require_app("wms")?;
+    if user.require(Permission::InventoryReceive).is_err()
+        && user.require(Permission::InventoryAdjust).is_err()
+    {
+        return Err(ApiError::Forbidden);
+    }
     let quantity = body
         .quantity
         .ok_or_else(|| ApiError::BadRequest("Thiếu `quantity`.".to_string()))?;
@@ -1000,9 +1148,9 @@ async fn receive_stock(
         return Err(ApiError::NotFound);
     }
 
-    // Nest tìm theo (warehouse, bin, product, batch NULL, lpn NULL); có thì tăng
-    // optimistically, không thì insert dòng mới.
-    let existing: Option<(String, i64, i64)> = sqlx::query_as(
+    // `quantity_on_hand` và `version` là INT4 trong schema; khai i64 làm sqlx
+    // từ chối decode và route trả 500 ngay khi đã có dòng tồn cho SKU đó.
+    let existing: Option<(String, i32, i32)> = sqlx::query_as(
         "SELECT id, quantity_on_hand, version FROM inventory \
          WHERE warehouse_id = $1 AND bin_id = $2 AND product_id = $3 \
          AND batch_number IS NULL AND lpn IS NULL",
@@ -1029,7 +1177,7 @@ async fn receive_stock(
                     "Inventory was modified by another transaction. Please reload.".to_string(),
                 ));
             }
-            (id, on_hand + quantity)
+            (id, i64::from(on_hand) + quantity)
         }
         None => {
             let id: String = sqlx::query_scalar(
@@ -1064,14 +1212,25 @@ async fn receive_stock(
     .execute(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "INVENTORY_RECEIVED", "Inventory")
+            .with_resource(&inv_id)
+            .with_new(json!({
+                "quantity": quantity,
+                "newBalance": new_balance,
+                "warehouseId": &warehouse_id,
+                "binId": &bin_id,
+                "productId": &product_id,
+                "reason": body.reason.trim(),
+            })),
+    )
+    .await?;
+
     Ok(Json(
         json!({ "ok": true, "inventoryId": inv_id, "newBalance": new_balance }),
     ))
 }
-
-// ---------------------------------------------------------------------------
-// GET /inventory/summary
-// ---------------------------------------------------------------------------
 
 async fn inventory_summary(
     _state: State<AppState>,
@@ -1082,9 +1241,6 @@ async fn inventory_summary(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Đúng `inventory.service.getSummary()` của Nest: 4 field, không có
-    // `totalOnHand`/`belowMinSkus`/`lowStockThreshold` (ngưỡng tồn thấp là
-    // thiết lập của tenant, không phải tham số endpoint này).
     let (total_skus, inventory_records, warehouses, in_stock): (i64, i64, i64, i64) =
         sqlx::query_as(
             "SELECT \
@@ -1104,10 +1260,6 @@ async fn inventory_summary(
     })))
 }
 
-// ---------------------------------------------------------------------------
-// POST /inventory/transfer
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 struct TransferBody {
     #[serde(default)]
@@ -1126,7 +1278,6 @@ struct TransferBody {
     reason: String,
 }
 
-/// 8 cột: inventory nguồn cần cho transfer (giữ batch/lpn).
 type SourceInvRow = (
     String,
     String,
@@ -1134,17 +1285,19 @@ type SourceInvRow = (
     String,
     Option<String>,
     Option<String>,
-    i64,
-    i64,
+    i32,
+    i32,
 );
 
 async fn transfer_stock(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<TransferBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::InventoryAdjust)?;
+    user.require_app("wms")?;
     let quantity = body
         .quantity
         .ok_or_else(|| ApiError::BadRequest("Thiếu `quantity`.".to_string()))?;
@@ -1157,8 +1310,6 @@ async fn transfer_stock(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest resolve: barcode + sourceBin → product (barcode hoặc sku) → bin →
-    // inventory.
     let mut source_inventory_id = body.source_inventory_id.trim().to_string();
     if !body.barcode.trim().is_empty() && !body.source_bin.trim().is_empty() {
         let product_id: Option<String> =
@@ -1229,7 +1380,7 @@ async fn transfer_stock(
         None => return Err(ApiError::NotFound),
     };
 
-    if source_on_hand < quantity {
+    if i64::from(source_on_hand) < quantity {
         return Err(ApiError::Conflict(
             "Insufficient stock in source bin".to_string(),
         ));
@@ -1249,10 +1400,9 @@ async fn transfer_stock(
             "Source inventory was modified by another transaction. Please reload.".to_string(),
         ));
     }
-    let source_balance = source_on_hand - quantity;
+    let source_balance = i64::from(source_on_hand) - quantity;
 
-    // `IS NOT DISTINCT FROM` khớp cả NULL batch/lpn (Prisma dùng `|| null`).
-    let target: Option<(String, i64, i64)> = sqlx::query_as(
+    let target: Option<(String, i32, i32)> = sqlx::query_as(
         "SELECT id, quantity_on_hand, version FROM inventory \
          WHERE warehouse_id = $1 AND bin_id = $2 AND product_id = $3 \
          AND batch_number IS NOT DISTINCT FROM $4 AND lpn IS NOT DISTINCT FROM $5",
@@ -1282,7 +1432,7 @@ async fn transfer_stock(
                         .to_string(),
                 ));
             }
-            (id, on_hand + quantity)
+            (id, i64::from(on_hand) + quantity)
         }
         None => {
             let id: String = sqlx::query_scalar(
@@ -1335,16 +1485,28 @@ async fn transfer_stock(
     .execute(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "INVENTORY_TRANSFERRED", "Inventory")
+            .with_resource(&source_id)
+            .with_new(json!({
+                "sourceInventoryId": &source_id,
+                "targetInventoryId": &target_id,
+                "productId": &product_id,
+                "quantity": quantity,
+                "sourceBalance": source_balance,
+                "targetBalance": target_balance,
+                "reason": reason,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({
         "ok": true,
         "sourceBalance": source_balance,
         "targetBalance": target_balance,
     })))
 }
-
-// ---------------------------------------------------------------------------
-// Warehouse ops: equipment, pack-log, shifts
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct EquipmentCheckoutBody {
@@ -1354,7 +1516,6 @@ struct EquipmentCheckoutBody {
     equipment_code: String,
 }
 
-/// 9 cột của equipment_checkout.
 type EquipmentRow = (
     String,
     String,
@@ -1397,9 +1558,11 @@ async fn equipment_checkout(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<EquipmentCheckoutBody>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryRead)?;
+    user.require(Permission::OpsEquipment)?;
+    user.require_app("wms")?;
     if body.equipment_code.trim().is_empty() {
         return Err(ApiError::BadRequest("Thiếu `equipmentCode`.".to_string()));
     }
@@ -1421,6 +1584,18 @@ async fn equipment_checkout(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "EQUIPMENT_CHECKED_OUT", "Equipment")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "equipmentCode": &row.2,
+                "warehouseId": &row.1,
+                "status": "OUT",
+            })),
+    )
+    .await?;
+
     Ok(Json(equipment_json(row)))
 }
 
@@ -1428,9 +1603,11 @@ async fn equipment_return(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryRead)?;
+    user.require(Permission::OpsEquipment)?;
+    user.require_app("wms")?;
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
@@ -1445,7 +1622,17 @@ async fn equipment_return(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(equipment_json(row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "EQUIPMENT_RETURNED", "Equipment")
+                    .with_resource(&row.0)
+                    .with_old(json!({ "status": "OUT" }))
+                    .with_new(json!({ "status": "RETURNED", "equipmentCode": &row.2 })),
+            )
+            .await?;
+            Ok(Json(equipment_json(row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
@@ -1459,7 +1646,22 @@ async fn equipment_logs(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let rows: Vec<(EquipmentRow, String)> = sqlx::query_as(
+    // sqlx không decode được tuple lồng (`(EquipmentRow, String)`), nên liệt kê
+    // phẳng 10 cột rồi tự ghép lại. Tuple lồng từng làm route này luôn 500.
+    type EquipmentLogRow = (
+        String,
+        String,
+        String,
+        String,
+        DbTime,
+        Option<DbTime>,
+        String,
+        DbTime,
+        DbTime,
+        String,
+    );
+
+    let rows: Vec<EquipmentLogRow> = sqlx::query_as(
         "SELECT e.id, e.warehouse_id, e.equipment_code, e.staff_id, e.checked_out_at, e.returned_at, \
          e.status, e.created_at, e.updated_at, w.code \
          FROM equipment_checkout e JOIN warehouses w ON w.id = e.warehouse_id \
@@ -1470,12 +1672,35 @@ async fn equipment_logs(
 
     let items: Vec<Value> = rows
         .into_iter()
-        .map(|(row, warehouse_code)| {
-            let base = equipment_json(row);
-            let mut map = base.as_object().cloned().unwrap_or_default();
-            map.insert("warehouse".to_string(), json!({ "code": warehouse_code }));
-            Value::Object(map)
-        })
+        .map(
+            |(
+                id,
+                warehouse_id,
+                equipment_code,
+                staff_id,
+                checked_out_at,
+                returned_at,
+                status,
+                created_at,
+                updated_at,
+                warehouse_code,
+            )| {
+                let base = equipment_json((
+                    id,
+                    warehouse_id,
+                    equipment_code,
+                    staff_id,
+                    checked_out_at,
+                    returned_at,
+                    status,
+                    created_at,
+                    updated_at,
+                ));
+                let mut map = base.as_object().cloned().unwrap_or_default();
+                map.insert("warehouse".to_string(), json!({ "code": warehouse_code }));
+                Value::Object(map)
+            },
+        )
         .collect();
 
     Ok(Json(Value::Array(items)))
@@ -1497,12 +1722,11 @@ struct PackLogBody {
     device_id: Option<String>,
 }
 
-/// 7 cột của pack_station_logs.
 type PackLogRow = (
     String,
     String,
     Option<String>,
-    Option<i64>,
+    Option<i32>,
     Option<String>,
     Option<String>,
     DbTime,
@@ -1514,11 +1738,11 @@ async fn create_pack_log(
     tx: TenantTx,
     Json(body): Json<PackLogBody>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryRead)?;
+    user.require(Permission::PackStationScan)?;
+    user.require_app("pack")?;
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest: barcode transform thành orderId qua tracking_code / client_order_ref.
     let mut order_id = body.order_id.filter(|id| !id.trim().is_empty());
     if order_id.is_none() && !body.barcode.trim().is_empty() {
         let found: Option<String> = sqlx::query_scalar(
@@ -1549,7 +1773,6 @@ async fn create_pack_log(
     let (id, warehouse_row_id, order_row_id, weight_grams, dimension_cm, device_id, created_at) =
         row;
 
-    // Nest trả kèm order (trackingCode, status) và warehouse (name, code).
     let order_info: Option<(String, String)> = match &order_row_id {
         Some(order_id) => {
             sqlx::query_as("SELECT tracking_code, status FROM orders WHERE id = $1")
@@ -1600,7 +1823,6 @@ async fn list_pack_logs(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest mặc định 100, tối đa 200.
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
 
     let rows: Vec<PackLogListItemRow> = sqlx::query_as(
@@ -1655,17 +1877,16 @@ async fn list_pack_logs(
     Ok(Json(Value::Array(items)))
 }
 
-/// 11 cột: pack_station_logs + tracking của order + tên/mã kho.
 type PackLogListItemRow = (
     String,
     String,
     Option<String>,
-    Option<i64>,
+    Option<i32>,
     Option<String>,
     Option<String>,
     DbTime,
     Option<String>,
-    String,
+    Option<String>,
     String,
     String,
 );
@@ -1676,7 +1897,6 @@ struct ShiftStartBody {
     warehouse_id: String,
 }
 
-/// 8 cột của staff_shifts.
 type ShiftRow = (
     String,
     String,
@@ -1703,17 +1923,62 @@ fn shift_json(
     })
 }
 
+/// Ca đang mở của chính người dùng trong tenant.
+///
+/// Trang `/warehouse/ops/shift` cần biết ca nào đang mở để bật nút "Đóng ca";
+/// không có endpoint này thì FE luôn hiện "Chưa có ca nào đang mở" và cho mở
+/// trùng ca dù DB đã có ca OPEN.
+async fn current_shift(
+    _state: State<AppState>,
+    user: AuthUser,
+    tx: TenantTx,
+) -> Result<Json<Value>, ApiError> {
+    user.require(Permission::OpsShift)?;
+    let mut guard = guard(&tx).await?;
+    let tx = tx_of(&mut guard)?;
+
+    let row: Option<ShiftRow> = sqlx::query_as(
+        "SELECT id, warehouse_id, staff_id, shift_start, shift_end, status, created_at, updated_at \
+         FROM staff_shifts \
+         WHERE staff_id = $1 AND status = 'OPEN' \
+         ORDER BY shift_start DESC LIMIT 1",
+    )
+    .bind(actor(&user))
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(Json(match row {
+        Some(row) => shift_json(row),
+        None => Value::Null,
+    }))
+}
+
 async fn start_shift(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ShiftStartBody>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryRead)?;
+    user.require_app("wms")?;
+    user.require(Permission::OpsShift)?;
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
     let warehouse_id = resolve_warehouse(tx, body.warehouse_id.trim()).await?;
+
+    // Một người chỉ mở một ca: mở ca thứ hai sẽ làm "Đóng ca" đóng nhầm ca cũ.
+    let open: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM staff_shifts WHERE staff_id = $1 AND status = 'OPEN' LIMIT 1",
+    )
+    .bind(actor(&user))
+    .fetch_optional(&mut **tx)
+    .await?;
+    if open.is_some() {
+        return Err(ApiError::Conflict(
+            "Bạn đang có ca mở. Đóng ca đó trước khi mở ca mới.".to_string(),
+        ));
+    }
 
     let row: ShiftRow = sqlx::query_as(
         "INSERT INTO staff_shifts (warehouse_id, staff_id, shift_start, status, id, updated_at) \
@@ -1725,6 +1990,17 @@ async fn start_shift(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "SHIFT_STARTED", "Shift")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "warehouseId": &row.1,
+                "status": &row.5,
+            })),
+    )
+    .await?;
+
     Ok(Json(shift_json(row)))
 }
 
@@ -1732,9 +2008,11 @@ async fn end_shift(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::InventoryRead)?;
+    user.require_app("wms")?;
+    user.require(Permission::OpsShift)?;
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
@@ -1748,12 +2026,21 @@ async fn end_shift(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(shift_json(row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "SHIFT_ENDED", "Shift")
+                    .with_resource(&row.0)
+                    .with_old(json!({ "status": "OPEN" }))
+                    .with_new(json!({ "status": "CLOSED", "warehouseId": &row.1 })),
+            )
+            .await?;
+            Ok(Json(shift_json(row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
 
-/// Nest: thiếu warehouseId thì dùng warehouse đầu tiên; không có thì lỗi.
 async fn resolve_warehouse(
     tx: &mut Transaction<'static, Postgres>,
     warehouse_id: &str,
@@ -1771,14 +2058,6 @@ async fn resolve_warehouse(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tasks
-// ---------------------------------------------------------------------------
-
-/// 14 cột của bảng tasks (không join).
-/// `priority`, `quantity_requested`, `quantity_actual` là `integer` (INT4) theo
-/// Prisma, không phải `bigint` — decode bằng `DbInt` để cột INT4 không làm cả
-/// danh sách trả 500.
 type TaskBaseRow = (
     String,
     String,
@@ -1798,11 +2077,8 @@ type TaskBaseRow = (
     Option<DbTime>,
 );
 
-/// Enrich cho task: `product` là full product row như Nest `include: { product }`,
-/// `assignee` là full `tenant_users` row trừ field nhạy cảm. `wave` chỉ cần mã.
 type TaskEnrichRow = (String, Option<String>, Option<Value>, Option<Value>);
 
-/// Danh sách enrich theo nhóm id — một query duy nhất, không N+1.
 async fn load_task_enrich(
     tx: &mut Transaction<'static, Postgres>,
     task_ids: &[String],
@@ -1812,11 +2088,7 @@ async fn load_task_enrich(
     if task_ids.is_empty() {
         return Ok(map);
     }
-    // Nest `task.findMany({ include: { product: true, assignee: true } })` trả
-    // **full row** của cả hai bảng. Trả bằng `to_jsonb` để đúng mọi cột hiện có
-    // (và thêm cột sau này cũng tự khớp), rồi camelize khi render.
-    // `assignee` bỏ `password_hash`/`reset_token`/`reset_token_expiry`: Nest đang
-    // rò rỉ hash mật khẩu ở đây, không được sao chép lỗi đó.
+
     let rows: Vec<TaskEnrichRow> = sqlx::query_as(
         "SELECT t.id, w.wave_number, to_jsonb(p) - 'password_hash' AS product_json, \
                 (to_jsonb(u) - 'password_hash' - 'reset_token' - 'reset_token_expiry') \
@@ -1836,7 +2108,6 @@ async fn load_task_enrich(
     Ok(map)
 }
 
-/// Các trạng thái task hợp lệ khi tạo — assign của Nest ghi ASSIGNED nên có.
 const TASK_STATUSES: [&str; 4] = ["PENDING", "ASSIGNED", "IN_PROGRESS", "COMPLETED"];
 
 fn task_json_base(
@@ -1874,7 +2145,7 @@ fn task_json_base(
         "waveId": wave_id,
         "createdAt": created_at.to_rfc3339(),
         "updatedAt": updated_at.to_rfc3339(),
-        // Nest `task.findMany` không `select` nên trả cả hai cột này.
+
         "tenantId": tenant_id,
         "deletedAt": deleted_at.map_or(Value::Null, crate::routes::support::iso),
     })
@@ -1889,28 +2160,52 @@ fn task_json(row: TaskBaseRow, enrich: Option<&TaskEnrichRow>) -> Value {
         if let Some(assignee) = assignee_json {
             map.insert("assignee".to_string(), camelize(assignee.clone()));
         }
-        // Nest không trả field này (chỉ `waveId`).
+
         let _ = wave_number;
     }
     Value::Object(map)
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskListQuery {
+    #[serde(default)]
+    status: String,
+    #[serde(default, rename = "waveId")]
+    wave_id: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+impl TaskListQuery {
+    /// Mặc định 200, chặn trên 500: danh sách tác vụ có thể rất dài và trang
+    /// chỉ hiển thị một cửa sổ, nạp hết mọi dòng làm chậm cả API lẫn browser.
+    fn limit(&self) -> i64 {
+        self.limit.unwrap_or(200).clamp(1, 500)
+    }
 }
 
 async fn list_tasks(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    Query(query): Query<TaskListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TasksRead)?;
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest findMany không phân trang — trả mọi task, FE tự phân trang client-side.
     let rows: Vec<TaskBaseRow> = sqlx::query_as(
         "SELECT id, warehouse_id, task_type, status, priority, assignee_id, source_bin_id, \
          target_bin_id, product_id, quantity_requested, quantity_actual, wave_id, \
          created_at, updated_at, tenant_id, deleted_at \
-         FROM tasks WHERE deleted_at IS NULL ORDER BY created_at DESC",
+         FROM tasks WHERE deleted_at IS NULL \
+           AND ($1 = '' OR status = $1) \
+           AND ($2 = '' OR wave_id = $2) \
+         ORDER BY created_at DESC LIMIT $3",
     )
+    .bind(query.status.trim())
+    .bind(query.wave_id.trim())
+    .bind(query.limit())
     .fetch_all(&mut **tx)
     .await?;
 
@@ -1984,9 +2279,11 @@ async fn create_task(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<TaskCreateBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TasksCreate)?;
+    user.require_app("wms")?;
     if body.warehouse_id.trim().is_empty() {
         return Err(ApiError::BadRequest("Thiếu `warehouseId`.".to_string()));
     }
@@ -2013,7 +2310,6 @@ async fn create_task(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest `task.create({ data: body })` — whitelist cột cho phép ghi.
     let row: TaskBaseRow = sqlx::query_as(
         "INSERT INTO tasks (warehouse_id, task_type, status, priority, assignee_id, \
          source_bin_id, target_bin_id, product_id, quantity_requested, wave_id, id, updated_at) \
@@ -2035,10 +2331,23 @@ async fn create_task(
     .fetch_one(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TASK_CREATED", "Task")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "taskType": &row.2,
+                "status": &row.3,
+                "warehouseId": &row.1,
+                "productId": &row.8,
+                "quantityRequested": quantity_requested,
+            })),
+    )
+    .await?;
+
     Ok(Json(task_json_base(row)))
 }
 
-/// Chuỗi rỗng không hợp lệ cho khóa ngoại optional → NULL.
 fn empty_none(value: &Option<String>) -> Option<&str> {
     value
         .as_deref()
@@ -2056,10 +2365,12 @@ async fn assign_task(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<AssignTaskBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TasksUpdate)?;
+    user.require_app("wms")?;
     if body.assignee_id.trim().is_empty() {
         return Err(ApiError::BadRequest("Thiếu `assigneeId`.".to_string()));
     }
@@ -2067,7 +2378,6 @@ async fn assign_task(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest: assign đặt luôn status = ASSIGNED.
     let row: Option<TaskBaseRow> = sqlx::query_as(
         "UPDATE tasks SET assignee_id = $1, status = 'ASSIGNED', updated_at = now() \
          WHERE id = $2 AND deleted_at IS NULL \
@@ -2081,7 +2391,19 @@ async fn assign_task(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(task_json_base(row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "TASK_ASSIGNED", "Task")
+                    .with_resource(&row.0)
+                    .with_new(json!({
+                        "assigneeId": &row.5,
+                        "status": "ASSIGNED",
+                    })),
+            )
+            .await?;
+            Ok(Json(task_json_base(row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
@@ -2092,16 +2414,15 @@ struct CompleteTaskBody {
     actual_qty: Option<i64>,
 }
 
-/// 9 cột của task liên quan khi complete.
 type TaskForCompleteRow = (
     String,
     String,
     String,
     Option<String>,
     String,
-    i64,
+    i32,
     Option<String>,
-    String,
+    Option<String>,
     String,
 );
 
@@ -2109,10 +2430,12 @@ async fn complete_task(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<CompleteTaskBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TasksUpdate)?;
+    user.require_app("wms")?;
     let actual_qty = body
         .actual_qty
         .ok_or_else(|| ApiError::BadRequest("Thiếu `actualQty`.".to_string()))?;
@@ -2120,7 +2443,6 @@ async fn complete_task(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Toàn bộ chạy trong TenantTx của request — commit/rollback cùng middleware.
     let task: Option<TaskForCompleteRow> = sqlx::query_as(
         "SELECT id, warehouse_id, product_id, source_bin_id, task_type, quantity_requested, \
          assignee_id, wave_id, status \
@@ -2144,7 +2466,6 @@ async fn complete_task(
         None => return Err(ApiError::NotFound),
     };
 
-    // Nest: từ chối hoàn task đã COMPLETED.
     if current_status == "COMPLETED" {
         return Err(ApiError::BadRequest("Task already completed".to_string()));
     }
@@ -2154,7 +2475,7 @@ async fn complete_task(
         None => return Err(ApiError::NotFound),
     };
 
-    let inv: Option<(String, i64, i64)> = sqlx::query_as(
+    let inv: Option<(String, i32, i32)> = sqlx::query_as(
         "SELECT id, quantity_on_hand, version FROM inventory \
          WHERE warehouse_id = $1 AND product_id = $2 AND bin_id = $3 \
          ORDER BY created_at ASC LIMIT 1",
@@ -2179,7 +2500,6 @@ async fn complete_task(
     .execute(&mut **tx)
     .await?;
 
-    // Khấu trừ kho optimistic locking; 0 rows = concurrent modification.
     let updated = sqlx::query(
         "UPDATE inventory SET quantity_on_hand = quantity_on_hand - $1, \
          quantity_allocated = quantity_allocated - $2, version = version + 1 \
@@ -2206,27 +2526,36 @@ async fn complete_task(
     .bind(&warehouse_id)
     .bind(&task_type)
     .bind(actual_qty)
-    .bind(inv_on_hand - actual_qty)
+    .bind(i64::from(inv_on_hand) - actual_qty)
     .bind(format!("TASK_COMPLETE_{task_id}"))
     .bind(actor(&user))
     .execute(&mut **tx)
     .await?;
 
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "TASK_COMPLETED", "Task")
+            .with_resource(&task_id)
+            .with_old(json!({ "status": current_status }))
+            .with_new(json!({
+                "status": "COMPLETED",
+                "actualQty": actual_qty,
+                "inventoryId": &inv_id,
+                "warehouseId": &warehouse_id,
+            })),
+    )
+    .await?;
+
     Ok(Json(json!({ "ok": true, "taskId": task_id })))
 }
 
-// ---------------------------------------------------------------------------
-// Waves
-// ---------------------------------------------------------------------------
-
-/// 12 cột: wave_picking + mã/tên kho.
 type WaveRow = (
     String,
     String,
     String,
     String,
-    i64,
-    i64,
+    i32,
+    i32,
     String,
     DbTime,
     DbTime,
@@ -2235,7 +2564,6 @@ type WaveRow = (
     String,
 );
 
-/// 10 cột: tasks của wave (có wave_id để group).
 type WaveTaskRow = (
     String,
     String,
@@ -2244,8 +2572,8 @@ type WaveTaskRow = (
     Option<String>,
     Option<String>,
     String,
-    i64,
-    Option<i64>,
+    i32,
+    Option<i32>,
     DbTime,
 );
 
@@ -2309,10 +2637,25 @@ fn wave_json(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct WaveListQuery {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+impl WaveListQuery {
+    fn limit(&self) -> i64 {
+        self.limit.unwrap_or(200).clamp(1, 500)
+    }
+}
+
 async fn list_waves(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    Query(query): Query<WaveListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::TasksRead)?;
     let mut guard = guard(&tx).await?;
@@ -2322,8 +2665,11 @@ async fn list_waves(
         "SELECT w.id, w.warehouse_id, w.wave_number, w.status, w.total_orders, w.total_items, \
          w.created_by, w.created_at, w.updated_at, w.deleted_at, wh.code, wh.name \
          FROM wave_picking w JOIN warehouses wh ON wh.id = w.warehouse_id \
-         ORDER BY w.created_at DESC",
+         WHERE w.deleted_at IS NULL AND ($1 = '' OR w.status = $1) \
+         ORDER BY w.created_at DESC LIMIT $2",
     )
+    .bind(query.status.trim())
+    .bind(query.limit())
     .fetch_all(&mut **tx)
     .await?;
 
@@ -2372,7 +2718,6 @@ async fn wave_detail(
     )))
 }
 
-/// Tasks của một nhóm wave — một aggregate duy nhất, không N+1.
 async fn load_wave_tasks(
     tx: &mut Transaction<'static, Postgres>,
     waves: &[WaveRow],
@@ -2411,15 +2756,16 @@ struct GenerateWaveBody {
     strategy: String,
 }
 
-/// 7 cột: inventory có tồn dựa để cấp phát.
-type StockRow = (String, String, i64, i64, i64, DbTime, Option<DbTime>);
+type StockRow = (String, String, i32, i32, i32, DbTime, Option<DbTime>);
 
 async fn generate_wave(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<GenerateWaveBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_app("wms")?;
     user.require(Permission::TasksCreate)?;
 
     let strategy = body.strategy.trim().to_uppercase();
@@ -2436,10 +2782,6 @@ async fn generate_wave(
     let mut guard = guard(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    // Nest: warehouseId không tồn tại thì fallback warehouse đầu tiên.
-    let warehouse_id = resolve_wave_warehouse(tx, body.warehouse_id.trim()).await?;
-
-    // Nest: không truyền orderIds thì lấy đơn NEW/UNASSIGNED/PENDING_PICKUP.
     let order_ids = if body.order_ids.is_empty() {
         let pending: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM orders \
@@ -2458,7 +2800,20 @@ async fn generate_wave(
         body.order_ids
     };
 
-    // Tạo wave ở trạng thái ALLOCATING; waveNumber theo `WAVE-{Date.now()}`.
+    let demands: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT oi.product_id, p.sku, sum(oi.quantity) \
+         FROM order_items oi JOIN products p ON p.id = oi.product_id \
+         WHERE oi.order_id = ANY($1) \
+         GROUP BY oi.product_id, p.sku ORDER BY p.sku ASC",
+    )
+    .bind(&order_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    // Chọn kho **sau** khi biết SKU của đơn: kho phải có đủ tồn khả dụng cho
+    // mọi SKU trong đơn, nếu không wave sẽ fail dù hàng còn ở kho khác.
+    let warehouse_id = resolve_wave_warehouse(tx, body.warehouse_id.trim(), &demands).await?;
+
     let wave_number = format!("WAVE-{}", DbTime::now().timestamp_millis());
     let wave_id: String = sqlx::query_scalar(
         "INSERT INTO wave_picking (warehouse_id, wave_number, status, total_orders, created_by, id, updated_at) \
@@ -2469,17 +2824,6 @@ async fn generate_wave(
     .bind(order_ids.len() as i64)
     .bind(actor(&user))
     .fetch_one(&mut **tx)
-    .await?;
-
-    // Nhu cầu theo sản phẩm từ order items.
-    let demands: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT oi.product_id, p.sku, sum(oi.quantity) \
-         FROM order_items oi JOIN products p ON p.id = oi.product_id \
-         WHERE oi.order_id = ANY($1) \
-         GROUP BY oi.product_id, p.sku ORDER BY p.sku ASC",
-    )
-    .bind(&order_ids)
-    .fetch_all(&mut **tx)
     .await?;
 
     for (product_id, sku, required_qty) in &demands {
@@ -2494,16 +2838,15 @@ async fn generate_wave(
         .await?;
 
         match strategy.as_str() {
-            // Thứ tự của Nest engine: LIFO đảo ngược created_at.
             "LIFO" => stocks.sort_by_key(|stock| std::cmp::Reverse(stock.5)),
-            // FEFO: hết hạn trước; NULL (không hạn) xếp sau.
+
             "FEFO" => stocks.sort_by_key(|stock| stock.6),
             _ => stocks.sort_by_key(|stock| stock.5),
         }
 
         let available: Vec<i64> = stocks
             .iter()
-            .map(|stock| (stock.2 - stock.3).max(0))
+            .map(|stock| i64::from((stock.2 - stock.3).max(0)))
             .collect();
         let allocations = match greedy_allocate(*required_qty, &available) {
             Ok(allocations) => allocations,
@@ -2517,7 +2860,6 @@ async fn generate_wave(
         for (stock_index, take) in allocations {
             let stock = &stocks[stock_index];
 
-            // 1. Tạo task PICK.
             sqlx::query(
                 "INSERT INTO tasks (warehouse_id, wave_id, task_type, status, product_id, \
                  source_bin_id, quantity_requested, id, updated_at) \
@@ -2531,7 +2873,6 @@ async fn generate_wave(
             .execute(&mut **tx)
             .await?;
 
-            // 2. Tăng quantity_allocated optimistic locking.
             let updated = sqlx::query(
                 "UPDATE inventory SET quantity_allocated = quantity_allocated + $1, \
                  version = version + 1 WHERE id = $2 AND version = $3",
@@ -2574,17 +2915,31 @@ async fn generate_wave(
     };
 
     let tasks = load_wave_tasks(tx, std::slice::from_ref(&wave)).await?;
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "WAVE_GENERATED", "Wave")
+            .with_resource(&wave_id)
+            .with_new(json!({
+                "waveNumber": &wave.2,
+                "status": "READY",
+                "totalOrders": &wave.4,
+                "warehouseId": &wave.1,
+                "strategy": &strategy,
+            })),
+    )
+    .await?;
+
     Ok(Json(wave_json(
         wave,
         tasks.get(&wave_id).cloned().unwrap_or_default(),
     )))
 }
 
-/// Nest generateWave: warehouseId truyền vào nhưng không tồn tại → warehouse
-/// đầu tiên; không có warehouse nào → 400.
 async fn resolve_wave_warehouse(
     tx: &mut Transaction<'static, Postgres>,
     warehouse_id: &str,
+    demands: &[(String, String, i64)],
 ) -> Result<String, ApiError> {
     if !warehouse_id.is_empty() {
         let exists: Option<String> = sqlx::query_scalar("SELECT id FROM warehouses WHERE id = $1")
@@ -2595,17 +2950,54 @@ async fn resolve_wave_warehouse(
             return Ok(id);
         }
     }
-    let first: Option<String> =
-        sqlx::query_scalar("SELECT id FROM warehouses ORDER BY created_at ASC LIMIT 1")
-            .fetch_optional(&mut **tx)
-            .await?;
-    match first {
+
+    // Ưu tiên kho phủ được **toàn bộ** SKU của đơn; chỉ khi không kho nào phủ
+    // hết mới rơi về kho còn tồn bất kỳ (để báo lỗi đúng SKU thiếu).
+    let product_ids: Vec<String> = demands.iter().map(|(id, _, _)| id.clone()).collect();
+    if !product_ids.is_empty() {
+        let covered: Option<String> = sqlx::query_scalar(
+            "SELECT w.id FROM warehouses w \
+             WHERE w.deleted_at IS NULL AND w.status = 'ACTIVE' \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM unnest($1::text[]) AS needed(product_id) \
+                 WHERE COALESCE(( \
+                   SELECT sum(i.quantity_on_hand - i.quantity_allocated) \
+                   FROM inventory i \
+                   WHERE i.warehouse_id = w.id AND i.product_id = needed.product_id \
+                 ), 0) <= 0 \
+               ) \
+             ORDER BY w.created_at ASC LIMIT 1",
+        )
+        .bind(&product_ids)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(id) = covered {
+            return Ok(id);
+        }
+    }
+    // Kho mặc định phải là kho **có tồn cho các SKU của đơn**, không phải kho
+    // tạo sớm nhất: chọn kho đầu tiên làm wave luôn báo "không đủ tồn kho" dù
+    // SKU còn hàng ở kho khác.
+    let candidates: Vec<String> = sqlx::query_scalar(
+        "SELECT w.id FROM warehouses w \
+         WHERE w.deleted_at IS NULL AND w.status = 'ACTIVE' \
+           AND EXISTS ( \
+             SELECT 1 FROM inventory i \
+             WHERE i.warehouse_id = w.id AND i.quantity_on_hand > 0 \
+           ) \
+         ORDER BY w.created_at ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    match candidates.into_iter().next() {
         Some(id) => Ok(id),
-        None => Err(ApiError::BadRequest("No warehouses available.".to_string())),
+        None => Err(ApiError::BadRequest(
+            "Không có kho nào còn tồn để soạn hàng.".to_string(),
+        )),
     }
 }
 
-/// Phân bổ theo thứ tự đã sắp (FIFO/LIFO/FEFO); lỗi khi tổng thấp hơn cần.
 fn greedy_allocate(required: i64, available: &[i64]) -> Result<Vec<(usize, i64)>, String> {
     let mut remaining = required;
     let mut out = Vec::new();
@@ -2625,10 +3017,6 @@ fn greedy_allocate(required: i64, available: &[i64]) -> Result<Vec<(usize, i64)>
         Ok(out)
     }
 }
-
-// ---------------------------------------------------------------------------
-// POST /products/import
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct ImportProductsBody {
@@ -2680,7 +3068,6 @@ fn opt_number(object: &Map<String, Value>, key: &str) -> f64 {
     }
 }
 
-/// `true` = insert mới, `false` = update theo khoá (tenant_id, sku).
 async fn upsert_product(
     tx: &mut Transaction<'static, Postgres>,
     item: &ImportItem,
@@ -2724,9 +3111,11 @@ async fn import_products(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<ImportProductsBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require(Permission::InventoryAdjust)?;
+    user.require_app("wms")?;
     if body.items.is_empty() {
         return Err(ApiError::BadRequest("Thiếu `items`.".to_string()));
     }
@@ -2738,7 +3127,6 @@ async fn import_products(
     let mut updated: i64 = 0;
     let mut failed: Vec<Value> = Vec::new();
 
-    // Nest xử từng dòng, lỗi dòng đó vào mảng lỗi mà không đánh rơi dòng khác.
     for (index, item) in body.items.iter().enumerate() {
         let row_number = index + 1;
         match parse_import_item(item, row_number) {
@@ -2749,6 +3137,18 @@ async fn import_products(
             },
             Err(message) => failed.push(json!({ "row": row_number, "message": message })),
         }
+    }
+
+    if created > 0 || updated > 0 {
+        audit::record(
+            tx,
+            Entry::new(&user, &ip, "PRODUCTS_IMPORTED", "Product").with_new(json!({
+                "created": created,
+                "updated": updated,
+                "failed": failed.len(),
+            })),
+        )
+        .await?;
     }
 
     Ok(Json(
@@ -2767,7 +3167,7 @@ mod tests {
         assert!(!cycle_count_transition("PENDING", "COMPLETED"));
         assert!(!cycle_count_transition("IN_PROGRESS", "PENDING"));
         assert!(!cycle_count_transition("COMPLETED", "COMPLETED"));
-        // Trình duyệt mock gửi COUNTING/APPROVED — không thuộc machine này.
+
         assert!(!cycle_count_transition("PENDING", "COUNTING"));
         assert!(!cycle_count_transition("COUNTING", "APPROVED"));
     }

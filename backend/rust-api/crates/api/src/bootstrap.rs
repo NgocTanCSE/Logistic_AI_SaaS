@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Bảng phụ thuộc lớp platform mà binary Rust cần có lúc khởi động.
 //!
 //! `webhook-service` (Go) trước đây tự tạo `webhook_deliveries` bằng
@@ -26,18 +40,23 @@ pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Tạo/đồng bộ role ứng dụng bằng mật khẩu từ `POSTGRES_PASSWORD`.
+/// Tạo/đồng bộ role ứng dụng bằng `APP_DB_PASSWORD` (fallback
+/// `POSTGRES_PASSWORD` cho môi trường dev cũ).
 ///
 /// Không nội suy mật khẩu vào chuỗi SQL: Postgres tự sinh câu lệnh bằng
 /// `format('%I', ...)`/`%L`, rồi Rust chạy đúng câu đó. Cùng cách
-/// `docker-entrypoint.sh` cũ làm bằng `\gexec`.
+/// `docker-entrypoint.sh` cũ làm bằng `\gexec`. Không log mật khẩu.
 async fn ensure_app_role(pool: &PgPool) -> anyhow::Result<()> {
     let user = std::env::var("APP_DB_USER").unwrap_or_else(|_| "smartlogi_app".to_string());
-    let Some(password) = std::env::var("POSTGRES_PASSWORD")
+    let app_password = std::env::var("APP_DB_PASSWORD")
         .ok()
-        .filter(|value| !value.is_empty())
-    else {
-        tracing::warn!("POSTGRES_PASSWORD trống — bỏ qua tạo role ứng dụng");
+        .filter(|value| !value.is_empty());
+    let Some(password) = app_password.or_else(|| {
+        std::env::var("POSTGRES_PASSWORD")
+            .ok()
+            .filter(|value| !value.is_empty())
+    }) else {
+        tracing::warn!("APP_DB_PASSWORD/POSTGRES_PASSWORD trống — bỏ qua tạo role ứng dụng");
         return Ok(());
     };
 
@@ -133,12 +152,42 @@ async fn adopt_prisma_history(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn relation_exists(pool: &PgPool, relation: &str) -> Result<bool, sqlx::Error> {
+    let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+        .bind(relation)
+        .fetch_one(pool)
+        .await?;
+    Ok(exists.is_some())
+}
+
+async fn ensure_relation(
+    pool: &PgPool,
+    relation: &str,
+    ddl: &str,
+    created: &mut bool,
+) -> Result<(), sqlx::Error> {
+    if relation_exists(pool, relation).await? {
+        return Ok(());
+    }
+    sqlx::query(ddl).execute(pool).await?;
+    *created = true;
+    Ok(())
+}
+
 /// Tạo bảng/index còn thiếu. Lỗi được trả về để `main` quyết định dừng hay
 /// chạy tiếp (DDL lỗi ở production thường là thiếu quyền).
+///
+/// `db-migrator` chạy bằng role owner nên tạo được cả bảng cũ lẫn bảng mới;
+/// runtime API dùng role app (không sở hữu bảng, sau Task 16 còn bị thu hồi
+/// `CREATE`) nên chỉ cần kiểm tra tồn tại, không chạy lại DDL khi bảng đã có.
 pub async fn ensure_platform_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut created = false;
+
     // `webhook_deliveries` thuộc lớp platform (worker ghi xuyên tenant), không
     // bật RLS — cùng thiết kế với bảng Go tạo ra.
-    sqlx::query(
+    ensure_relation(
+        pool,
+        "public.webhook_deliveries",
         r#"CREATE TABLE IF NOT EXISTS webhook_deliveries (
              id UUID PRIMARY KEY,
              webhook_id UUID NOT NULL,
@@ -154,25 +203,101 @@ pub async fn ensure_platform_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
              last_attempted_at TIMESTAMPTZ,
              completed_at TIMESTAMPTZ
            )"#,
+        &mut created,
     )
-    .execute(pool)
     .await?;
 
-    sqlx::query(
+    ensure_relation(
+        pool,
+        "public.idx_webhook_deliveries_status",
         "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status \
          ON webhook_deliveries(status)",
+        &mut created,
     )
-    .execute(pool)
     .await?;
 
-    sqlx::query(
+    ensure_relation(
+        pool,
+        "public.idx_webhook_deliveries_created_at",
         "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_created_at \
          ON webhook_deliveries(created_at DESC)",
+        &mut created,
     )
-    .execute(pool)
     .await?;
 
-    tracing::debug!("platform tables ready");
+    // Fixed-window rate limit dùng chung giữa các replica. `expires_at` cho
+    // phép dọn entry hết hạn bằng index mà không cần lưu window trong client.
+    ensure_relation(
+        pool,
+        "public.rate_limit_buckets",
+        r#"CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+             key TEXT PRIMARY KEY,
+             window_start TIMESTAMPTZ NOT NULL,
+             count INT NOT NULL DEFAULT 0,
+             expires_at TIMESTAMPTZ NOT NULL,
+             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+           )"#,
+        &mut created,
+    )
+    .await?;
+
+    ensure_relation(
+        pool,
+        "public.idx_rate_limit_buckets_expires_at",
+        "CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires_at \
+         ON rate_limit_buckets(expires_at)",
+        &mut created,
+    )
+    .await?;
+
+    // Khoá idempotency của webhook dùng chung giữa các replica. `scope` hiện
+    // là URL đích (khoá chỉ có hiệu lực trong cùng đích gửi); TTL 24 giờ khớp
+    // bản in-memory cũ.
+    ensure_relation(
+        pool,
+        "public.webhook_idempotency",
+        r#"CREATE TABLE IF NOT EXISTS webhook_idempotency (
+             scope TEXT NOT NULL,
+             idempotency_key TEXT NOT NULL,
+             reserved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+             completed_at TIMESTAMPTZ,
+             expires_at TIMESTAMPTZ NOT NULL,
+             PRIMARY KEY (scope, idempotency_key)
+           )"#,
+        &mut created,
+    )
+    .await?;
+
+    ensure_relation(
+        pool,
+        "public.idx_webhook_idempotency_expires_at",
+        "CREATE INDEX IF NOT EXISTS idx_webhook_idempotency_expires_at \
+         ON webhook_idempotency(expires_at)",
+        &mut created,
+    )
+    .await?;
+
+    // Bảng mới tạo sau khi migration cấp quyền đã chạy: cấp DML cho role app
+    // (không cấp CREATE). Bỏ qua lặng lẽ nếu role chưa tồn tại (DB mới sẽ được
+    // migration cấp quyền sau khi `ensure_app_role` tạo role).
+    if created {
+        let app_user = std::env::var("APP_DB_USER").unwrap_or_else(|_| "smartlogi_app".to_string());
+        let grant: Option<String> = sqlx::query_scalar(
+            r#"SELECT format(
+                 'GRANT SELECT, INSERT, UPDATE, DELETE ON webhook_deliveries, rate_limit_buckets, webhook_idempotency TO %I',
+                 $1
+               )
+               WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)"#,
+        )
+        .bind(&app_user)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(sql) = grant {
+            sqlx::query(&sql).execute(pool).await?;
+        }
+    }
+
+    tracing::debug!(created, "platform tables ready");
     Ok(())
 }
 
@@ -192,13 +317,13 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(
             ddl.matches("CREATE TABLE IF NOT EXISTS").count(),
-            1,
-            "phải có đúng một CREATE TABLE IF NOT EXISTS"
+            3,
+            "phải có đúng ba CREATE TABLE IF NOT EXISTS (webhook + rate limit + idempotency)"
         );
         assert_eq!(
             ddl.matches("CREATE INDEX IF NOT EXISTS").count(),
-            2,
-            "phải có hai CREATE INDEX IF NOT EXISTS"
+            4,
+            "phải có bốn CREATE INDEX IF NOT EXISTS"
         );
         assert!(
             !ddl.contains("CREATE TABLE webhook_deliveries"),

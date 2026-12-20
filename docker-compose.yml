@@ -1,9 +1,25 @@
+# Copyright 2026 SmartLogi contributors
+
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
 # SmartLogi — stack Rust thuần.
 #
-# Chỉ còn: Postgres/PostGIS (schema + RLS), S3 (ảnh POD), db-migrator (Prisma
-# migration/seed), rust-api, và 5 portal Leptos (tenant/customer/pack/admin/driver).
-# Mỗi portal là container tĩnh tự đủ: phục vụ wasm + proxy `/api/` sang
-# `rust-api:8080`, nên không cần Node/Next/gateway ở đường chạy.
+# Chỉ còn: Postgres/PostGIS (schema + RLS), S3 (ảnh POD), db-migrator (migrate/seed
+# bằng Rust), rust-api, 8 portal Leptos (ops/warehouse/logistics/accounting/pack/
+# client/admin/driver) và edge nginx (:4200, 8 subpath). Mỗi portal là container
+# tĩnh tự đủ: phục vụ wasm + proxy `/api/` sang `rust-api:8080`, nên không cần
+# Node/Next/gateway ở đường chạy.
 services:
   # --- Infrastructure ---
   postgres:
@@ -13,13 +29,13 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-smartlogi}
     ports:
-      - "5434:5432"
+      - "${BIND_ADDR:-127.0.0.1}:5434:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
       - smartlogi-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U root -d smartlogi"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -34,10 +50,10 @@ services:
     image: localstack/localstack:3.8.0
     environment:
       - SERVICES=s3
-      - DEFAULT_REGION=us-east-1
-      - DEBUG=1
+      # Tắt verbose debug mặc định; bật tạm bằng LOCALSTACK_DEBUG=1 khi cần.
+      - DEBUG=${LOCALSTACK_DEBUG:-0}
     ports:
-      - "4566:4566"
+      - "${BIND_ADDR:-127.0.0.1}:4566:4566"
     volumes:
       - localstack:/var/lib/localstack
     networks:
@@ -67,6 +83,7 @@ services:
       - /bin/sh
       - -c
       - |
+        set -e
         smartlogi-api --migrate
         if [ "$$SEED_ON_START" = "true" ]; then
           smartlogi-api --seed
@@ -76,13 +93,31 @@ services:
     environment:
       - DATABASE_URL=postgresql://${POSTGRES_USER:-root}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-smartlogi}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      # Mật khẩu riêng của role ứng dụng (bootstrap đọc APP_DB_PASSWORD, fallback
+      # POSTGRES_PASSWORD cho dev). Production phải đặt giá trị thật.
+      - APP_DB_PASSWORD=${APP_DB_PASSWORD:-change_me_app}
       - APP_DB_USER=${APP_DB_USER:-smartlogi_app}
+      # `--migrate` dựng `Config` nên production cũng cần các biến fail-closed
+      # giống rust-api (CORS/S3/JWT); dev dùng mặc định bên dưới.
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-${CORS_ORIGINS:-http://localhost:4200}}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:-test}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:-test}
+      # APP_BASE_URL bắt buộc https ở production (Config fail-closed) nên
+      # db-migrator nhận cùng giá trị để bước migrate không bị chặn cấu hình.
+      - APP_BASE_URL=${APP_BASE_URL:-http://localhost:4200}
+      # Cùng APP_ENV với rust-api để seed dev sinh mật khẩu tạm thay vì fail
+      # ở chế độ production (image runtime mặc định APP_ENV=production).
+      - APP_ENV=${APP_ENV:-development}
       # Seed là tuỳ chọn, bật tường minh. `--seed` tự bỏ qua khi DB đã có dữ liệu.
       - SEED_ON_START=${SEED_ON_START:-false}
       # Production bắt buộc đặt; development sinh mật khẩu tạm và in một lần.
       - SEED_SUPER_ADMIN_EMAIL=${SEED_SUPER_ADMIN_EMAIL:-admin@smartlogi.vn}
       - SEED_SUPER_ADMIN_PASSWORD=${SEED_SUPER_ADMIN_PASSWORD:-}
       - SEED_TENANT_PASSWORD=${SEED_TENANT_PASSWORD:-}
+      # API key demo in một lần khi seed dev (đặt tường minh để e2e/CI biết).
+      - SEED_TENANT_API_KEY=${SEED_TENANT_API_KEY:-}
+      - SEED_CLIENT_API_KEY=${SEED_CLIENT_API_KEY:-}
       # Destructive: chỉ đặt true khi thực sự muốn xoá và seed lại.
       - FORCE_RESEED=${FORCE_RESEED:-false}
     depends_on:
@@ -91,118 +126,91 @@ services:
     networks:
       - smartlogi-net
 
-  # --- Redis (tuỳ chọn, profile `scale-out`) ---
-  # Dùng khi chạy NHIỀU replica: idempotency webhook và khoá cron phải dùng
-  # chung một store. Một instance thì `rust-api` giữ trong RAM và không cần
-  # service này, nên nó nằm sau profile để không tốn RAM mặc định.
-  #   docker compose --profile scale-out up -d
-  redis:
-    image: redis:7-alpine
-    profiles: ["scale-out"]
-    networks:
-      - smartlogi-net
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-    volumes:
-      - redisdata:/data
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-          cpus: "0.5"
-    restart: unless-stopped
-
-  # --- Kafka + Zookeeper (tuỳ chọn) ---
-  # Outbox dispatcher hiện xử lý kênh `KAFKA` ngay trong tiến trình (cùng hiệu
-  # ứng với consumer cũ), nên cụm này **không** nằm trên đường chạy mặc định.
-  # Bật bằng profile `events-bus` khi cần consumer ngoài đọc topic thật:
-  #   docker compose --profile events-bus up -d
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.4.0
-    profiles: ["events-bus"]
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_tickTime: 2000
-    networks:
-      - smartlogi-net
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-          cpus: "0.5"
-    restart: unless-stopped
-
-  kafka:
-    image: confluentinc/cp-kafka:7.4.0
-    profiles: ["events-bus"]
-    environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-    ports:
-      - "9092:29092"
-    depends_on:
-      - zookeeper
-    networks:
-      - smartlogi-net
-    healthcheck:
-      test: ["CMD-SHELL", "timeout 5 bash -c 'echo > /dev/tcp/localhost/29092' || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-    deploy:
-      resources:
-        limits:
-          memory: 1G
-          cpus: "1"
-    restart: unless-stopped
-
   # --- Rust API: toàn bộ backend trong một binary ---
   #   - `/api/v1/*` route nghiệp vụ
   #   - `/api/v1/gps/ingest` + UDP 8091
   #   - `/api/v1/inbound/webhooks/*`
   #   - `/api/v1/ai/v1/*` + `/api/v1/routing/solve`
-  #   - outbox dispatcher nền (Kafka/webhook) chạy cùng tiến trình
-  # Không cần gateway, Redis hay Kafka riêng: rate limit và idempotency giữ
-  # trong RAM của chính tiến trình (đúng giới hạn một instance — xem README).
+  #   - outbox dispatcher nền (EVENT nội bộ + WEBHOOK) chạy cùng tiến trình
+  # Chỉ một binary Rust: rate limit, idempotency, SSE và cron giữ trong RAM
+  # của tiến trình (đúng giới hạn một instance — xem README).
   rust-api:
+    restart: unless-stopped
+    image: slgtest-rust-api:latest
     build:
       context: ./backend/rust-api
     environment:
       - APP_ENV=${APP_ENV:-development}
       - PORT=8080
-      - DATABASE_URL=postgresql://${APP_DB_USER:-smartlogi_app}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-smartlogi}
+      - DATABASE_URL=postgresql://${APP_DB_USER:-smartlogi_app}:${APP_DB_PASSWORD:-change_me_app}@postgres:5432/${POSTGRES_DB:-smartlogi}
+      - APP_DB_USER=${APP_DB_USER:-smartlogi_app}
+      - APP_DB_PASSWORD=${APP_DB_PASSWORD:-change_me_app}
+      # Tuỳ chọn runtime của binary (mặc định giữ hành vi cũ).
+      - DB_MAX_CONNECTIONS=${DB_MAX_CONNECTIONS:-10}
+      - REQUEST_TIMEOUT_SECS=${REQUEST_TIMEOUT_SECS:-30}
+      - RUST_LOG=${RUST_LOG:-info,tower_http=debug}
+      # Trống ⇒ chỉ phục vụ /api/v1; portal tĩnh do nginx đảm nhiệm.
+      - STATIC_DIR=${STATIC_DIR:-}
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
       - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:-}
-      - ALLOWED_ORIGINS=${CORS_ORIGINS:-http://localhost:4201,http://localhost:4202,http://localhost:4203,http://localhost:4204,http://localhost:4100}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-${CORS_ORIGINS:-http://localhost:4200}}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      # Danh sách email super admin được tự tạo lần đầu (phân tách dấu phẩy) và
+      # cờ tự tạo tenant user khi đăng nhập Google ở portal tenant.
+      - SUPER_ADMIN_GOOGLE_EMAILS=${SUPER_ADMIN_GOOGLE_EMAILS:-}
+      - GOOGLE_AUTO_PROVISION=${GOOGLE_AUTO_PROVISION:-false}
       - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY:-}
       - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
       # --- Kho POD / chữ ký ---
+      # Mặc định `test` chỉ dùng cho LocalStack ở dev; APP_ENV=production từ
+      # chối key `test`/rỗng lúc khởi động (Config fail-closed).
       - S3_ENDPOINT=${S3_ENDPOINT:-http://s3:4566}
       - S3_BUCKET=${S3_BUCKET:-smartlogi-pod}
       - S3_REGION=${S3_REGION:-us-east-1}
       - S3_ACCESS_KEY=${S3_ACCESS_KEY:-test}
       - S3_SECRET_KEY=${S3_SECRET_KEY:-test}
       # --- Thiết bị GPS (UDP + /gps/ingest) ---
-      - GPS_AUTH_TOKEN=${GPS_AUTH_TOKEN}
+      - GPS_AUTH_TOKEN=${GPS_AUTH_TOKEN:-}
       - UDP_PORT=${UDP_PORT:-8091}
       # --- Webhook nội bộ ---
-      - WEBHOOK_AUTH_TOKEN=${WEBHOOK_AUTH_TOKEN}
+      - WEBHOOK_AUTH_TOKEN=${WEBHOOK_AUTH_TOKEN:-}
       - ALLOW_INSECURE_WEBHOOKS=${ALLOW_INSECURE_WEBHOOKS:-false}
       # --- AI (VRP + dự báo) ---
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - AI_API_KEY=${AI_API_KEY:-}
       - DEFAULT_MODEL=${DEFAULT_MODEL:-}
-      - CLOUDFLARE_MODEL=${CLOUDFLARE_MODEL:-}
+      # --- Gửi thông báo thật (email/SMS/push) ---
+      # Thiếu provider ⇒ trả 503 rõ ràng, trừ khi bật console cho dev.
+      - EMAIL_PROVIDER=${EMAIL_PROVIDER:-}
+      - SENDGRID_API_KEY=${SENDGRID_API_KEY:-}
+      - EMAIL_FROM=${EMAIL_FROM:-}
+      - SMS_PROVIDER=${SMS_PROVIDER:-}
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID:-}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN:-}
+      - TWILIO_FROM_PHONE=${TWILIO_FROM_PHONE:-}
+      - PUSH_PROVIDER=${PUSH_PROVIDER:-}
+      - FCM_SERVER_KEY=${FCM_SERVER_KEY:-}
+      - ALLOW_CONSOLE_NOTIFICATIONS=${ALLOW_CONSOLE_NOTIFICATIONS:-false}
+      - SOS_HOTLINE=${SOS_HOTLINE:-}
+      # Fallback khi SOS_HOTLINE trống; code cuối cùng mặc định support@smartlogi.vn.
+      - DEFAULT_SOS_HOTLINE=${DEFAULT_SOS_HOTLINE:-}
+      - RETURN_NOTIFICATION_EMAIL=${RETURN_NOTIFICATION_EMAIL:-}
+      - DEFAULT_NOTIFICATION_EMAIL=${DEFAULT_NOTIFICATION_EMAIL:-}
+      # --- Base URL + endpoint ngoài (override cho test/staging) ---
+      - APP_BASE_URL=${APP_BASE_URL:-http://localhost:4200}
+      - OSRM_BASE_URL=${OSRM_BASE_URL:-}
+      - SENDGRID_API_URL=${SENDGRID_API_URL:-}
+      - TWILIO_API_BASE=${TWILIO_API_BASE:-}
+      - FCM_API_URL=${FCM_API_URL:-}
+      - GOOGLE_JWKS_URL=${GOOGLE_JWKS_URL:-}
+      - STRIPE_API_BASE=${STRIPE_API_BASE:-}
+      # Worker nền (outbox/cron/GPS UDP) chạy cùng tiến trình API; đặt false
+      # khi tách `smartlogi-api --worker` riêng. SSE listener trên HTTP luôn
+      # chạy kể cả khi false để nhận pg_notify từ worker.
+      - RUN_BACKGROUND_WORKERS=${RUN_BACKGROUND_WORKERS:-true}
     ports:
-      - "8082:8080"
-      - "8091:8091/udp"
+      - "${BIND_ADDR:-127.0.0.1}:8082:8080"
+      - "${BIND_ADDR:-127.0.0.1}:8091:8091/udp"
     depends_on:
       postgres:
         condition: service_healthy
@@ -227,80 +235,146 @@ services:
           memory: 256M
           cpus: "0.5"
 
-  # --- 5 portal bản Rust (Leptos CSR) ---
+  # --- 8 portal bản Rust (Leptos CSR) ---
   # Mỗi container tự phục vụ tĩnh + proxy `/api/` sang rust-api. Portal gọi API
   # cùng origin nên không CORS và không phụ thuộc gateway.
   tenant-web:
+    restart: unless-stopped
     image: slgtest-web-tenant:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
-      # `prebuilt` = copy `crates/<portal>/dist` (mặc định, vài giây, không cần
-      # toolchain). `built` = biên dịch wasm trong image (chậm, cần mạng).
-      target: ${RUST_WEB_TARGET:-prebuilt}
+      # `built` = biên dịch wasm trong image (mặc định, chậm, cần mạng, không
+      # cần `dist` trên máy). `prebuilt` = copy `crates/<portal>/dist` (nhanh).
+      target: ${RUST_WEB_TARGET:-built}
       args:
         PORTAL: tenant
-        # Bản wasm gọi rust-api thật; đặt mock nếu chỉ muốn xem giao diện.
-        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
-    ports:
-      - "4202:80"
+        # `dist` nhúng tiền tố này; edge rewrite `/ops/` về container tenant.
+        PUBLIC_URL: /ops/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
     networks:
       - smartlogi-net
 
   customer-web:
+    restart: unless-stopped
     image: slgtest-web-customer:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
-      target: ${RUST_WEB_TARGET:-prebuilt}
+      target: ${RUST_WEB_TARGET:-built}
       args:
         PORTAL: customer
-        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
-    ports:
-      - "4203:80"
+        PUBLIC_URL: /client/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
     networks:
       - smartlogi-net
 
   pack-web:
+    restart: unless-stopped
     image: slgtest-web-pack:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
-      target: ${RUST_WEB_TARGET:-prebuilt}
+      target: ${RUST_WEB_TARGET:-built}
       args:
         PORTAL: pack
-        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
-    ports:
-      - "4204:80"
+        PUBLIC_URL: /pack/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
     networks:
       - smartlogi-net
 
   admin-web:
+    restart: unless-stopped
     image: slgtest-web-admin:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
-      target: ${RUST_WEB_TARGET:-prebuilt}
+      target: ${RUST_WEB_TARGET:-built}
       args:
         PORTAL: admin
-        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
-    ports:
-      - "4201:80"
+        PUBLIC_URL: /admin/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
     networks:
       - smartlogi-net
 
-  # Ứng dụng tài xế (PWA).
+  warehouse-web:
+    restart: unless-stopped
+    image: slgtest-web-warehouse:latest
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      target: ${RUST_WEB_TARGET:-built}
+      args:
+        PORTAL: warehouse
+        PUBLIC_URL: /warehouse/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
+    networks:
+      - smartlogi-net
+
+  logistics-web:
+    restart: unless-stopped
+    image: slgtest-web-logistics:latest
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      target: ${RUST_WEB_TARGET:-built}
+      args:
+        PORTAL: logistics
+        PUBLIC_URL: /logistics/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
+    networks:
+      - smartlogi-net
+
+  accounting-web:
+    restart: unless-stopped
+    image: slgtest-web-accounting:latest
+    build:
+      context: .
+      dockerfile: frontend/rust-web/Dockerfile
+      target: ${RUST_WEB_TARGET:-built}
+      args:
+        PORTAL: accounting
+        PUBLIC_URL: /accounting/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
+    networks:
+      - smartlogi-net
+
+  # Ứng dụng tài xế (PWA). Dùng nginx riêng để cho phép cache asset + service
+  # worker; nginx dùng chung đặt `no-store` cho mọi file nên PWA không offline được.
   driver-app:
+    restart: unless-stopped
     image: slgtest-web-driver:latest
     build:
       context: .
       dockerfile: frontend/rust-web/Dockerfile
-      target: ${RUST_WEB_TARGET:-prebuilt}
+      target: ${RUST_WEB_TARGET:-built}
       args:
         PORTAL: driver
-        NEXT_PUBLIC_DATA_SOURCE: ${RUST_WEB_DATA_SOURCE:-api}
+        PUBLIC_URL: /driver/
+        MAP_TILE_URL: "${MAP_TILE_URL:-https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png}"
+    volumes:
+      - ./frontend/rust-web/crates/driver/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - smartlogi-net
+
+  edge:
+    restart: unless-stopped
+    image: nginx:1.27-alpine
+    volumes:
+      - ./deploy/edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/edge:/srv/edge:ro
     ports:
-      - "4100:80"
+      - "${BIND_ADDR:-127.0.0.1}:4200:80"
+    depends_on:
+      - rust-api
+      - tenant-web
+      - warehouse-web
+      - logistics-web
+      - accounting-web
+      - pack-web
+      - driver-app
+      - customer-web
+      - admin-web
     networks:
       - smartlogi-net
 
@@ -311,4 +385,3 @@ networks:
 volumes:
   pgdata:
   localstack:
-  redisdata:

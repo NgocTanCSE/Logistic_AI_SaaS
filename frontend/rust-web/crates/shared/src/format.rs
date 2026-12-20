@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Định dạng số/tiền/ngày theo quy ước repo (AGENTS.md §4).
 //!
 //! Tiền: `1.234.567 ₫` · số: `1.234` · ngày: `dd/MM/yyyy` ·
@@ -125,6 +139,86 @@ pub fn format_date(iso: &str) -> String {
     match iso_parts(iso) {
         Some((year, month, day, _)) => format!("{day}/{month}/{year}"),
         None => "—".to_string(),
+    }
+}
+
+/// Nhãn tiếng Việt cho mã liệt kê của backend (loại giao dịch kho, loại tác
+/// vụ, loại vùng, kênh thông báo, danh mục chi phí…). Mã lạ giữ nguyên nghĩa
+/// đọc được bằng cách đổi `_` thành khoảng trắng, không bịa nhãn.
+pub fn code_label(code: &str) -> String {
+    match code {
+        // Loại giao dịch kho / tác vụ soạn hàng
+        "RECEIPT" => "Nhận hàng".to_string(),
+        "INBOUND" => "Nhập kho".to_string(),
+        "OUTBOUND" => "Xuất kho".to_string(),
+        "PICK" => "Soạn hàng".to_string(),
+        "TRANSFER" => "Chuyển kho".to_string(),
+        "TRANSFER_IN" => "Chuyển đến".to_string(),
+        "TRANSFER_OUT" => "Chuyển đi".to_string(),
+        "ADJUSTMENT" => "Điều chỉnh".to_string(),
+        "CYCLE_COUNT" => "Kiểm kê".to_string(),
+        "RETURN" => "Trả hàng".to_string(),
+        "REPLENISHMENT" => "Bổ sung hàng".to_string(),
+        "PUTAWAY" => "Cất hàng".to_string(),
+        // Loại vùng địa lý
+        "WAREHOUSE" => "Kho".to_string(),
+        "DELIVERY_ZONE" => "Vùng giao".to_string(),
+        "RESTRICTED" => "Hạn chế".to_string(),
+        // Kênh thông báo
+        "IN_APP" => "Trong ứng dụng".to_string(),
+        "EMAIL" => "Email".to_string(),
+        "SMS" => "SMS".to_string(),
+        "PUSH" => "Đẩy".to_string(),
+        // Danh mục chi phí
+        "FUEL" => "Nhiên liệu".to_string(),
+        "MAINTENANCE" => "Bảo trì".to_string(),
+        "TOLL" => "Cầu đường".to_string(),
+        "PARKING" => "Bãi đỗ".to_string(),
+        "FINE" => "Phạt".to_string(),
+        "WAITING" => "Chờ hàng".to_string(),
+        "OTHER" => "Khác".to_string(),
+        // Loại phương tiện
+        "VAN_1T" => "Van 1 tấn".to_string(),
+        "TRUCK_2T" => "Tải 2 tấn".to_string(),
+        "TRUCK_5T" => "Tải 5 tấn".to_string(),
+        "TRUCK_8T" => "Tải 8 tấn".to_string(),
+        // Loại yêu cầu trả
+        "PARTIAL" => "Trả một phần".to_string(),
+        "FULL" => "Trả toàn bộ".to_string(),
+        // Mức ưu tiên
+        "LOW" => "Thấp".to_string(),
+        "NORMAL" => "Bình thường".to_string(),
+        "HIGH" => "Cao".to_string(),
+        "URGENT" => "Khẩn".to_string(),
+        // Vai trò
+        "TENANT_ADMIN" => "Quản trị tenant".to_string(),
+        "TENANT_USER" => "Nhân viên".to_string(),
+        "WAREHOUSE_MANAGER" => "Quản lý kho".to_string(),
+        "WAREHOUSE_STAFF" => "Nhân viên kho".to_string(),
+        "LOGISTICS_MANAGER" => "Điều phối".to_string(),
+        "ACCOUNTANT" => "Kế toán".to_string(),
+        "DRIVER" => "Tài xế".to_string(),
+        "CUSTOMER_CLIENT" => "Khách hàng".to_string(),
+        "SUPER_ADMIN" => "Quản trị nền tảng".to_string(),
+        "OWNER" => "Chủ doanh nghiệp".to_string(),
+        other => other.replace('_', " ").to_lowercase(),
+    }
+}
+
+/// Nhãn tiếng Việt cho loại giao dịch kho (`transactionType` của backend).
+pub fn transaction_label(kind: &str) -> String {
+    match kind {
+        "RECEIPT" => "Nhận hàng".to_string(),
+        "INBOUND" => "Nhập kho".to_string(),
+        "OUTBOUND" => "Xuất kho".to_string(),
+        "PICK" => "Soạn hàng".to_string(),
+        "TRANSFER" => "Chuyển kho".to_string(),
+        "TRANSFER_IN" => "Chuyển đến".to_string(),
+        "TRANSFER_OUT" => "Chuyển đi".to_string(),
+        "ADJUSTMENT" => "Điều chỉnh".to_string(),
+        "CYCLE_COUNT" => "Kiểm kê".to_string(),
+        "RETURN" => "Trả hàng".to_string(),
+        other => other.replace('_', " ").to_lowercase(),
     }
 }
 

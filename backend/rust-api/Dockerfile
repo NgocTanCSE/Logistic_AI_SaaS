@@ -1,9 +1,27 @@
-FROM rust:1.88-bookworm AS builder
+# Copyright 2026 SmartLogi contributors
+
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+FROM rust:1.96.1-bookworm AS builder
 
 WORKDIR /app
 
 COPY Cargo.toml rust-toolchain.toml Cargo.lock ./
 COPY crates ./crates
+# `sqlx::migrate!` nhúng nội dung migration lúc biên dịch; thiếu thư mục này
+# thì build image lỗi "migrations directory not found".
+COPY migrations ./migrations
 
 # `--locked` để build tái lập: lockfile đã có trong repo.
 RUN cargo build --release --locked --bin smartlogi-api

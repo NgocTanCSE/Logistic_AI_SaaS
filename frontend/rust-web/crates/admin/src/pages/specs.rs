@@ -1,8 +1,32 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Bảng cấu hình trang Super Admin.
 
-use shell::{Cell, ColumnDef};
+use shell::resource::{Cell, ColumnDef, Presentation};
 
 use crate::pages::generic::Spec;
+
+/// Cách trình bày danh sách theo đường dẫn — chọn một lần cho cả sổ, không
+/// phải khai lại `presentation` trong mỗi literal `ListSpec`. Các trang admin
+/// đều là bảng sổ nhiều cột nên mặc định `Table`.
+pub fn presentation_for(path: &str) -> Presentation {
+    match path {
+        "/admin/shipments" => Presentation::Table,
+        _ => Presentation::Table,
+    }
+}
 
 fn list(spec: ListSpec) -> Spec {
     Spec::List(spec)
@@ -78,7 +102,8 @@ pub fn spec_for(path: &str) -> Option<Spec> {
                 ("activeTenants", "Tenant hoạt động"),
                 ("invoices", "Hoá đơn"),
                 ("unpaidInvoices", "Hoá đơn chưa thu"),
-                ("revenue", "Đã thu"),
+                ("unpaidAmount", "Tiền chưa thu"),
+                ("revenue", "Tổng phát hành"),
             ],
         }),
         "/admin/audit-logs" => list(ListSpec {
@@ -97,94 +122,6 @@ pub fn spec_for(path: &str) -> Option<Spec> {
             status_options: Vec::new(),
             empty_title: "Chưa có nhật ký",
             empty_description: "Thao tác quản trị sẽ được ghi tự động.",
-        }),
-        "/admin/orders" => list(ListSpec {
-            eyebrow: "NỀN TẢNG · ĐƠN HÀNG",
-            title: "Đơn hàng",
-            description: "Đơn hàng toàn nền tảng.",
-            endpoint: "/orders?limit=200",
-            columns: vec![
-                ColumnDef::new("Mã vận đơn", Cell::Mono("trackingCode")),
-                ColumnDef::new("Người nhận", Cell::Text("recipientName")),
-                ColumnDef::new("COD", Cell::Currency("codAmount")),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Ngày tạo", Cell::DateTime("createdAt")).compact(),
-            ],
-            status_key: Some("status"),
-            status_options: vec![
-                "NEW",
-                "UNASSIGNED",
-                "PENDING_PICKUP",
-                "PICKING",
-                "PACKED",
-                "IN_TRANSIT",
-                "OUT_FOR_DELIVERY",
-                "DELIVERED",
-                "FAILED",
-                "RETURN_REQUESTED",
-                "RETURNED",
-                "CANCELLED",
-            ],
-            empty_title: "Chưa có đơn",
-            empty_description: "Đơn từ mọi tenant hiển thị ở đây.",
-        }),
-        "/admin/shipments" | "/admin/control-tower" => list(ListSpec {
-            eyebrow: "NỀN TẢNG · VẬN TẢI",
-            title: "Vận đơn",
-            description: "Chuyến và tiến độ giao toàn nền tảng.",
-            endpoint: "/logistics/shipments?limit=100",
-            columns: vec![
-                ColumnDef::new("Mã chuyến", Cell::Mono("trackingNumber")),
-                ColumnDef::new("Tài xế", Cell::Text("driver")),
-                ColumnDef::new("Xe", Cell::Mono("vehicle")).compact(),
-                ColumnDef::new("Trạng thái", Cell::Text("status")),
-                ColumnDef::new("Tiến độ", Cell::Number("progress")).least(),
-            ],
-            status_key: Some("status"),
-            status_options: vec![
-                "PLANNED",
-                "DISPATCHED",
-                "IN_PROGRESS",
-                "COMPLETED",
-                "CANCELLED",
-            ],
-            empty_title: "Chưa có chuyến",
-            empty_description: "Chuyến của mọi tenant hiển thị ở đây.",
-        }),
-        "/admin/ai-insights" => list(ListSpec {
-            eyebrow: "NỀN TẢNG · AI",
-            title: "AI insights",
-            description: "Phản hồi của con người với dự đoán AI.",
-            endpoint: "/logistics/ai/feedbacks",
-            columns: vec![
-                ColumnDef::new("Model", Cell::Mono("modelId")),
-                ColumnDef::new("Đối tượng", Cell::Text("resourceType")),
-                ColumnDef::new("AI dự đoán", Cell::Text("aiPrediction")).compact(),
-                ColumnDef::new("Người sửa", Cell::Text("humanCorrected")),
-                ColumnDef::new("Lúc", Cell::DateTime("createdAt")).least(),
-            ],
-            status_key: None,
-            status_options: Vec::new(),
-            empty_title: "Chưa có phản hồi",
-            empty_description: "Phản hồi gửi từ portal sẽ xuất hiện ở đây.",
-        }),
-        "/admin/ai-models" => list(ListSpec {
-            eyebrow: "NỀN TẢNG · AI",
-            title: "AI models",
-            description: "Mô hình và phiên bản đang dùng.",
-            endpoint: "/ai/models",
-            columns: vec![
-                ColumnDef::new("Tên", Cell::Text("name")),
-                ColumnDef::new("Phiên bản", Cell::Mono("version")),
-                ColumnDef::new("Loại", Cell::Text("type")).compact(),
-                ColumnDef::new("Độ chính xác", Cell::Number("accuracy")).compact(),
-                ColumnDef::new("Hiện hành", Cell::Bool("isCurrent")),
-                ColumnDef::new("Huấn luyện", Cell::DateTime("trainedAt")).least(),
-            ],
-            status_key: None,
-            status_options: Vec::new(),
-            empty_title: "Chưa có mô hình",
-            empty_description: "Huấn luyện và đăng ký mô hình để dùng dự đoán.",
         }),
         "/admin/managerial-insights" => object(ObjectSpec {
             eyebrow: "NỀN TẢNG · BÁO CÁO",

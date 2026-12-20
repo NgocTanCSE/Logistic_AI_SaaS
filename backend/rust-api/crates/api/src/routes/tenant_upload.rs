@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Upload nhiều đơn (CSV/Excel), đối soát sao kê ngân hàng (CSV), Stripe
 //! payment-intent và Stripe webhook.
 //!
@@ -27,7 +41,11 @@ use sqlx::Postgres;
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{guard, tx_of},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{guard, tx_of},
+    },
     state::AppState,
 };
 
@@ -377,8 +395,10 @@ async fn upload_orders(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "tms"])?;
     user.require(Permission::OrdersCreate)?;
 
     let (file_name, bytes) = read_file(&mut multipart, "file").await?;
@@ -578,6 +598,20 @@ async fn upload_orders(
         created += 1;
     }
 
+    if created > 0 {
+        audit::record(
+            tx,
+            Entry::new(&user, &ip, "ORDERS_BULK_UPLOADED", "Order").with_new(json!({
+                "fileName": &file_name,
+                "total": rows.len() - 1,
+                "success": created,
+                "failed": errors.len(),
+                "source": "csv-upload",
+            })),
+        )
+        .await?;
+    }
+
     Ok(Json(json!({
         "ok": true,
         "total": rows.len() - 1,
@@ -594,9 +628,11 @@ async fn reconcile_statement(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
-    user.require(Permission::TripsDispatch)?;
+    user.require_any_app(&["fin", "tms"])?;
+    user.require(Permission::FinanceReconcile)?;
 
     let (file_name, bytes) = read_file(&mut multipart, "file").await?;
     let rows = read_table(&file_name, &bytes)?;
@@ -627,6 +663,7 @@ async fn reconcile_statement(
     let tx = tx_of(&mut guard)?;
 
     let mut matched = 0;
+    let mut updated_invoices = 0_i64;
     let mut unmatched: Vec<Value> = Vec::new();
     let mut total_amount = 0.0;
 
@@ -677,12 +714,15 @@ async fn reconcile_statement(
                 if status != "ORDER" && status != "PAID" {
                     // Ghi nhận đối soát nhưng **không** đặt PAID: kế toán phải
                     // xác nhận vì còn chênh lệch phí/hoàn tiền.
-                    sqlx::query(
+                    let update = sqlx::query(
                         "UPDATE invoices SET status = 'PENDING', updated_at = now() WHERE id = $1",
                     )
                     .bind(&id)
                     .execute(&mut **tx)
                     .await?;
+                    if update.rows_affected() > 0 {
+                        updated_invoices += 1;
+                    }
                 }
             }
             Some((_, expected, _)) => {
@@ -695,6 +735,22 @@ async fn reconcile_statement(
                 unmatched.push(json!({ "row": line, "reference": reference, "reason": "Không tìm thấy chứng từ." }));
             }
         }
+    }
+
+    if updated_invoices > 0 {
+        audit::record(
+            tx,
+            Entry::new(&user, &ip, "INVOICES_RECONCILED", "Invoice").with_new(json!({
+                "fileName": &file_name,
+                "total": rows.len() - 1,
+                "matched": matched,
+                "unmatched": unmatched.len(),
+                "updatedInvoices": updated_invoices,
+                "totalAmount": total_amount,
+                "source": "bank-statement",
+            })),
+        )
+        .await?;
     }
 
     Ok(Json(json!({
@@ -728,14 +784,74 @@ fn tenant_currency(raw: Option<&str>) -> String {
         .unwrap_or_else(|| "vnd".to_string())
 }
 
+/// Endpoint Stripe payment-intent theo base URL (mặc định production
+/// `https://api.stripe.com`, override `STRIPE_API_BASE` cho test/mock).
+fn payment_intent_url(base: &str) -> String {
+    format!("{}/v1/payment_intents", base.trim_end_matches('/'))
+}
+
+async fn request_payment_intent(
+    base_url: &str,
+    secret: &str,
+    invoice_id: &str,
+    tenant_id: &str,
+    total: f64,
+    currency: &str,
+) -> Result<String, ApiError> {
+    // Client dùng chung timeout ngắn: `reqwest::Client::new()` mỗi request
+    // không có timeout nào, nên Stripe treo là request treo vô hạn. 10 s đủ cho
+    // API Stripe bình thường (p99 ~1 s) và chưa để client phải chờ lâu.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| ApiError::Internal(format!("không tạo được HTTP client: {error}")))?;
+
+    let cents = (total * 100.0).round() as i64;
+    let url = payment_intent_url(base_url);
+    let response = client
+        .post(&url)
+        .basic_auth(secret, Some(""))
+        // Khoá idempotency theo hoá đơn: người dùng bấm "thanh toán" hai lần
+        // (hoặc mạng retry) sẽ nhận **cùng** một PaymentIntent thay vì hai
+        // intent cùng trỏ một hoá đơn ⇒ tránh thu tiền hai lần.
+        .header("Idempotency-Key", format!("payment-intent-{invoice_id}"))
+        .form(&[
+            ("amount", cents.to_string()),
+            ("currency", currency.to_string()),
+            ("metadata[invoiceId]", invoice_id.to_string()),
+            ("metadata[tenantId]", tenant_id.to_string()),
+        ])
+        .send()
+        .await
+        .map_err(|error| ApiError::Unavailable(format!("không gọi được Stripe: {error}")))?;
+
+    if !response.status().is_success() {
+        return Err(ApiError::Unavailable(format!(
+            "Stripe trả {}",
+            response.status()
+        )));
+    }
+
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|_| ApiError::Unavailable("Stripe trả JSON hỏng.".to_string()))?;
+    payload
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::Unavailable("Stripe không trả client_secret.".to_string()))
+}
+
 /// `POST /tenant/billing/payment-intent` — gọi Stripe REST. Thiếu key ⇒ 503 vì
-/// route không thể hoạt động, khác 501 "chưa port".
+/// route không thể hoạt động.
 async fn payment_intent(
     State(state): State<AppState>,
     user: AuthUser,
     tx: TenantTx,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["fin", "oms", "customer"])?;
     user.require(Permission::BillingRead)?;
 
     let Some(secret) = state.config.stripe_secret_key.as_deref() else {
@@ -783,47 +899,15 @@ async fn payment_intent(
         return Err(ApiError::Conflict(format!("Hoá đơn đã {status}.")));
     }
 
-    // Client dùng chung timeout ngắn: `reqwest::Client::new()` mỗi request
-    // không có timeout nào, nên Stripe treo là request treo vô hạn. 10 s đủ cho
-    // API Stripe bình thường (p99 ~1 s) và chưa để client phải chờ lâu.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| ApiError::Internal(format!("không tạo được HTTP client: {error}")))?;
-
-    let cents = (total * 100.0).round() as i64;
-    let response = client
-        .post("https://api.stripe.com/v1/payment_intents")
-        .basic_auth(secret, Some(""))
-        // Khoá idempotency theo hoá đơn: người dùng bấm "thanh toán" hai lần
-        // (hoặc mạng retry) sẽ nhận **cùng** một PaymentIntent thay vì hai
-        // intent cùng trỏ một hoá đơn ⇒ tránh thu tiền hai lần.
-        .header("Idempotency-Key", format!("payment-intent-{invoice_id}"))
-        .form(&[
-            ("amount", cents.to_string()),
-            ("currency", currency),
-            ("metadata[invoiceId]", invoice_id.to_string()),
-            ("metadata[tenantId]", user.0.tenant_id.clone()),
-        ])
-        .send()
-        .await
-        .map_err(|error| ApiError::Unavailable(format!("không gọi được Stripe: {error}")))?;
-
-    if !response.status().is_success() {
-        return Err(ApiError::Unavailable(format!(
-            "Stripe trả {}",
-            response.status()
-        )));
-    }
-
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|_| ApiError::Unavailable("Stripe trả JSON hỏng.".to_string()))?;
-    let client_secret = payload
-        .get("client_secret")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::Unavailable("Stripe không trả client_secret.".to_string()))?;
+    let client_secret = request_payment_intent(
+        &state.config.stripe_api_base(),
+        secret,
+        invoice_id,
+        &user.0.tenant_id,
+        total,
+        &currency,
+    )
+    .await?;
 
     Ok(Json(json!({ "clientSecret": client_secret })))
 }
@@ -957,7 +1041,7 @@ async fn stripe_webhook(
     let inserted = sqlx::query(
         r#"INSERT INTO public."outbox_events"
              ("id", "tenant_id", "channel", "topic", "payload", "status", "attempts", "created_at", "updated_at")
-           SELECT $1, NULL, 'KAFKA', $2, $3, 'PENDING', 0, now(), now()
+           SELECT $1, NULL, 'EVENT', $2, $3, 'PENDING', 0, now(), now()
             WHERE NOT EXISTS (
               SELECT 1 FROM public."outbox_events" WHERE topic = $2 AND payload->>'id' = $4
             )"#,
@@ -1253,5 +1337,127 @@ mod tests {
         assert!(!is_handled_stripe_event("invoice.paid"));
         assert!(!is_handled_stripe_event("charge.refunded"));
         assert!(!is_handled_stripe_event("unknown"));
+    }
+
+    #[test]
+    fn payment_intent_url_uses_base_and_trims_slash() {
+        assert_eq!(
+            payment_intent_url("https://api.stripe.com"),
+            "https://api.stripe.com/v1/payment_intents"
+        );
+        assert_eq!(
+            payment_intent_url("http://127.0.0.1:9000/"),
+            "http://127.0.0.1:9000/v1/payment_intents"
+        );
+    }
+
+    async fn mock_http_once(
+        status_line: &'static str,
+        body: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind localhost");
+        let addr = listener.local_addr().expect("local addr");
+        let body = body.to_string();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut buf).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..read]);
+                if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[..pos]);
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            String::from_utf8_lossy(&data).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn stripe_payment_intent_request_uses_configured_base_and_expected_form() {
+        let (base, handle) =
+            mock_http_once("200 OK", r#"{"id":"pi_1","client_secret":"pi_secret_123"}"#).await;
+
+        let secret = request_payment_intent(
+            &base,
+            "sk_test_secret",
+            "inv-42",
+            "tenant-7",
+            1_250_000.0,
+            "vnd",
+        )
+        .await
+        .expect("Stripe 200 hợp lệ");
+        assert_eq!(secret, "pi_secret_123");
+
+        let request = handle.await.expect("mock server");
+        assert!(request.starts_with("POST /v1/payment_intents "));
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("authorization: basic "));
+        assert!(lower.contains("idempotency-key: payment-intent-inv-42"));
+        let (_, body) = request.split_once("\r\n\r\n").expect("body");
+        assert!(body.contains("amount=125000000"));
+        assert!(body.contains("currency=vnd"));
+        assert!(body.contains("metadata%5BinvoiceId%5D=inv-42"));
+        assert!(body.contains("metadata%5BtenantId%5D=tenant-7"));
+    }
+
+    #[tokio::test]
+    async fn stripe_payment_intent_maps_http_and_parse_errors() {
+        let (base, handle) = mock_http_once("502 Bad Gateway", "bad gateway").await;
+        let error = request_payment_intent(&base, "sk_test_secret", "inv-1", "t", 10.0, "vnd")
+            .await
+            .expect_err("502 phải lỗi");
+        assert!(matches!(error, ApiError::Unavailable(ref m) if m.contains("Stripe trả 502")));
+        assert!(!error.to_string().contains("sk_test_secret"));
+        let _ = handle.await;
+
+        let (base, handle) = mock_http_once("200 OK", "not-json").await;
+        let error = request_payment_intent(&base, "sk_test_secret", "inv-1", "t", 10.0, "vnd")
+            .await
+            .expect_err("JSON hỏng phải lỗi");
+        assert!(
+            matches!(error, ApiError::Unavailable(ref m) if m.contains("Stripe trả JSON hỏng"))
+        );
+        let _ = handle.await;
+
+        let (base, handle) = mock_http_once("200 OK", "{}").await;
+        let error = request_payment_intent(&base, "sk_test_secret", "inv-1", "t", 10.0, "vnd")
+            .await
+            .expect_err("thiếu client_secret phải lỗi");
+        assert!(matches!(
+            error,
+            ApiError::Unavailable(ref m) if m.contains("client_secret")
+        ));
+        let _ = handle.await;
     }
 }

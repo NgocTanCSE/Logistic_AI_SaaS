@@ -1,10 +1,26 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Thông báo, webhook ra ngoài (đăng ký + nhận), API key, metrics, health/ready.
 //!
 //! - `POST /notifications/send`: chặn `WEBHOOK` (SSRF vào mạng nội bộ/metadata
-//!   cloud) và chỉ cho 3 loại có cấu hình; hiện chưa có transport email/SMS/push
-//!   trong Rust nên trả 501 kèm lý do thay vì báo "đã gửi" khi chưa gửi.
+//!   cloud); 3 kênh EMAIL/SMS/PUSH gửi thật qua `notify_transport` theo provider
+//!   cấu hình trong env, thiếu cấu hình/provider lỗi trả 503 kèm lý do thay vì
+//!   báo "đã gửi" giả.
+//! - Tạo/sửa/xoá webhook và gửi thông báo đều ghi audit trong transaction
+//!   tenant; audit không bao giờ chứa `secret_token` của webhook.
 //! - `POST /webhooks/stripe` cần verify chữ ký Stripe (HMAC) và raw body.
-//!   Chưa port: 501, gateway chuyển tiếp sang core-api.
 
 use axum::{
     extract::{Path, State},
@@ -19,7 +35,11 @@ use sqlx::{Postgres, Transaction};
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    routes::support::{guard, iso, opt_iso, tx_of},
+    routes::{
+        audit::{self, Entry},
+        net::ClientIp,
+        support::{guard, iso, opt_iso, tx_of},
+    },
     state::AppState,
 };
 
@@ -158,6 +178,7 @@ async fn mark_read(
     tx: TenantTx,
     Json(body): Json<MarkReadBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms", "pack", "tms", "fin", "customer", "driver"])?;
     if body.notification_ids.is_empty() {
         return Err(ApiError::BadRequest(
             "notificationIds array is required".to_string(),
@@ -193,6 +214,7 @@ async fn mark_all_read(
     user: AuthUser,
     tx: TenantTx,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms", "pack", "tms", "fin", "customer", "driver"])?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
@@ -213,8 +235,11 @@ async fn mark_all_read(
 async fn send_notification(
     State(state): State<AppState>,
     user: AuthUser,
+    tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["oms", "wms", "pack", "tms", "fin", "customer", "driver"])?;
     user.require(Permission::NotificationsRead)?;
 
     // Webhook nhận URL tuỳ ý từ body là SSRF vào mạng nội bộ / metadata cloud.
@@ -235,6 +260,18 @@ async fn send_notification(
     // Gửi thật qua provider đã cấu hình. Lỗi mạng/HTTP trả 503 kèm chi tiết:
     // người vận hành phải phân biệt được "đã gửi" và "chưa gửi".
     crate::notify_transport::deliver(&state.config, &delivery).await?;
+
+    let mut guard = ctx(&tx).await?;
+    let dbtx = tx_of(&mut guard)?;
+    audit::record(
+        dbtx,
+        Entry::new(&user, &ip, "NOTIFICATION_SENT", "Notification").with_new(json!({
+            "channel": delivery.kind.as_str(),
+            "to": &delivery.to,
+            "subject": &delivery.subject,
+        })),
+    )
+    .await?;
 
     Ok(Json(json!({
         "ok": true,
@@ -364,8 +401,10 @@ async fn create_webhook(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Json(body): Json<WebhookBody>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["customer", "oms"])?;
     user.require(Permission::ClientsManage)?;
     validate_webhook_url(&body.url)?;
     if body.events.is_empty() {
@@ -399,6 +438,11 @@ async fn create_webhook(
         uuid::Uuid::new_v4().simple()
     );
 
+    // Cột `events` là TEXT chứa mảng JSON (không phải text[]); bind
+    // `Vec<String>` trực tiếp sẽ lỗi kiểu của Postgres.
+    let events_json = serde_json::to_string(&body.events)
+        .map_err(|error| ApiError::BadRequest(format!("events không hợp lệ: {error}")))?;
+
     let row: WebhookRow = sqlx::query_as(
         "INSERT INTO client_webhooks (client_id, url, events, secret_token, is_active, id, updated_at) \
          VALUES ($1, $2, $3, $4, true, gen_random_uuid(), now()) \
@@ -407,7 +451,7 @@ async fn create_webhook(
     )
     .bind(client_id)
     .bind(body.url.trim())
-    .bind(&body.events)
+    .bind(&events_json)
     .bind(&secret)
     .fetch_one(&mut **tx)
     .await?;
@@ -418,6 +462,22 @@ async fn create_webhook(
         object.insert("secret".to_string(), Value::String(secret));
     }
 
+    let events_value: Value =
+        serde_json::from_str(&row.4).unwrap_or_else(|_| Value::Array(Vec::new()));
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "WEBHOOK_CREATED", "Webhook")
+            .with_resource(&row.0)
+            .with_new(json!({
+                "clientId": &row.1,
+                "clientName": &row.2,
+                "url": &row.3,
+                "events": events_value,
+                "isActive": row.5,
+            })),
+    )
+    .await?;
+
     Ok(Json(value))
 }
 
@@ -425,9 +485,11 @@ async fn update_webhook(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["customer", "oms"])?;
     user.require(Permission::ClientsManage)?;
 
     let url = body
@@ -438,17 +500,33 @@ async fn update_webhook(
     if let Some(url) = url {
         validate_webhook_url(url)?;
     }
-    let events = body.get("events").and_then(Value::as_array).map(|items| {
-        items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    });
+    let events = body
+        .get("events")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .map(|items| serde_json::to_string(&items))
+        .transpose()
+        .map_err(|error| ApiError::BadRequest(format!("events không hợp lệ: {error}")))?;
     let is_active = body.get("isActive").and_then(Value::as_bool);
 
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
+
+    let old: Option<WebhookRow> = sqlx::query_as(&format!(
+        "SELECT {WEBHOOK_SELECT} FROM client_webhooks w \
+         LEFT JOIN clients c ON c.id = w.client_id \
+         WHERE w.id = $1 AND w.deleted_at IS NULL"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let old = old.ok_or(ApiError::NotFound)?;
 
     let row: Option<WebhookRow> = sqlx::query_as(&format!(
         "UPDATE client_webhooks w SET url = COALESCE($2, w.url), \
@@ -464,7 +542,17 @@ async fn update_webhook(
     .await?;
 
     match row {
-        Some(row) => Ok(Json(webhook_json(&row))),
+        Some(row) => {
+            audit::record(
+                tx,
+                Entry::new(&user, &ip, "WEBHOOK_UPDATED", "Webhook")
+                    .with_resource(&id)
+                    .with_old(webhook_json(&old))
+                    .with_new(webhook_json(&row)),
+            )
+            .await?;
+            Ok(Json(webhook_json(&row)))
+        }
         None => Err(ApiError::NotFound),
     }
 }
@@ -473,13 +561,25 @@ async fn remove_webhook(
     _state: State<AppState>,
     user: AuthUser,
     tx: TenantTx,
+    ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_any_app(&["customer", "oms"])?;
     user.require(Permission::ClientsManage)?;
     let mut guard = ctx(&tx).await?;
     let tx = tx_of(&mut guard)?;
 
-    let row: Option<(String,)> = sqlx::query_scalar(
+    let old: Option<WebhookRow> = sqlx::query_as(&format!(
+        "SELECT {WEBHOOK_SELECT} FROM client_webhooks w \
+         LEFT JOIN clients c ON c.id = w.client_id \
+         WHERE w.id = $1 AND w.deleted_at IS NULL"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let old = old.ok_or(ApiError::NotFound)?;
+
+    let row: Option<String> = sqlx::query_scalar(
         "UPDATE client_webhooks SET deleted_at = now(), is_active = false, updated_at = now() \
          WHERE id = $1 AND deleted_at IS NULL RETURNING id",
     )
@@ -490,6 +590,16 @@ async fn remove_webhook(
     if row.is_none() {
         return Err(ApiError::NotFound);
     }
+
+    audit::record(
+        tx,
+        Entry::new(&user, &ip, "WEBHOOK_DELETED", "Webhook")
+            .with_resource(&id)
+            .with_old(webhook_json(&old))
+            .with_new(json!({ "deleted": true })),
+    )
+    .await?;
+
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 use std::time::Duration;
 
 use axum::{
@@ -24,6 +38,7 @@ fn cors_layer(state: &AppState) -> CorsLayer {
     let request_id = HeaderName::from_static("x-request-id");
     let tenant_slug = HeaderName::from_static("x-tenant-slug");
     let portal = HeaderName::from_static("x-portal");
+    let api_key = HeaderName::from_static("x-api-key");
 
     let headers = [
         AUTHORIZATION,
@@ -32,22 +47,39 @@ fn cors_layer(state: &AppState) -> CorsLayer {
         request_id,
         tenant_slug,
         portal,
+        api_key,
     ];
 
-    if state.config.allowed_origins.is_empty() {
-        // Development default. Production must set ALLOWED_ORIGINS.
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::any())
-            .allow_methods(Any)
-            .allow_headers(headers)
-    } else {
-        let origins: Vec<HeaderValue> = state
-            .config
-            .allowed_origins
-            .iter()
-            .filter_map(|origin| HeaderValue::from_str(origin).ok())
-            .collect();
+    let production = state
+        .config
+        .app_env
+        .trim()
+        .eq_ignore_ascii_case("production");
+    let origins: Vec<HeaderValue> = state
+        .config
+        .allowed_origins
+        .iter()
+        .map(|origin| origin.trim().to_ascii_lowercase())
+        .filter(|origin| !origin.is_empty() && (!production || !origin.contains('*')))
+        .filter_map(|origin| HeaderValue::from_str(&origin).ok())
+        .collect();
 
+    if origins.is_empty() {
+        if production {
+            // Defense in depth: `Config::from_env` đã từ chối production thiếu
+            // origin; nếu state dựng tay vẫn thiếu thì đóng cửa thay vì mở `*`.
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(Vec::<HeaderValue>::new()))
+                .allow_methods(Any)
+                .allow_headers(headers)
+        } else {
+            // Development default. Production must set ALLOWED_ORIGINS.
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::any())
+                .allow_methods(Any)
+                .allow_headers(headers)
+        }
+    } else {
         CorsLayer::new()
             .allow_origin(AllowOrigin::list(origins))
             .allow_methods([
@@ -184,7 +216,7 @@ pub(crate) fn test_state() -> AppState {
         db,
         config: Arc::new(config),
         rate_limiter: Arc::new(RateLimiter::new()),
-        idempotency: Arc::new(routes::webhook::Idempotency::default()),
+        idempotency: Arc::new(routes::webhook::Idempotency::new()),
         events: routes::events::channel(),
     }
 }
@@ -281,5 +313,80 @@ mod tests {
             .expect("router trả response");
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    async fn cors_response(state: AppState, origin: &str) -> axum::response::Response {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/ping", axum::routing::get(|| async { "pong" }))
+            .layer(cors_layer(&state));
+        app.oneshot(
+            Request::builder()
+                .uri("/ping")
+                .header("origin", origin)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router trả response")
+    }
+
+    #[tokio::test]
+    async fn cors_dev_allows_any_origin_when_list_empty() {
+        let response = cors_response(test_state(), "https://anything.example").await;
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("*")
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_production_without_origins_denies_cross_origin() {
+        let mut state = test_state();
+        let mut config = (*state.config).clone();
+        config.app_env = "production".to_string();
+        config.allowed_origins = Vec::new();
+        state.config = Arc::new(config);
+
+        let response = cors_response(state, "https://evil.example").await;
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none(),
+            "production rỗng không được trả allow-origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_production_allows_only_listed_origins() {
+        let mut state = test_state();
+        let mut config = (*state.config).clone();
+        config.app_env = "production".to_string();
+        config.allowed_origins = vec!["https://app.smartlogi.vn".to_string()];
+        state.config = Arc::new(config.clone());
+
+        let allowed = cors_response(state, "https://app.smartlogi.vn").await;
+        assert_eq!(
+            allowed
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://app.smartlogi.vn")
+        );
+
+        let mut denied_state = test_state();
+        denied_state.config = Arc::new(config);
+        let denied = cors_response(denied_state, "https://evil.example").await;
+        assert!(denied
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
     }
 }

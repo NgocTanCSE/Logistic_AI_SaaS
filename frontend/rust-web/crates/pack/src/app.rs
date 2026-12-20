@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Router Pack Station.
 
 use leptos::prelude::*;
@@ -14,20 +28,22 @@ pub fn route_table() -> Vec<&'static str> {
         "/login",
         "/forgot-password",
         "/reset-password",
-        "/pack",
-        "/pack/logs",
+        "/dashboard",
+        "/station",
+        "/logs",
     ]
 }
 
 #[component]
 pub fn AppRouter() -> impl IntoView {
     view! {
-        <Router>
+        <Router base=shared::auth::Portal::router_base()>
             <Routes fallback=|| view! { <NotFound /> }>
                 <Route path=path!("/login") view=LoginPage />
                 <Route path=path!("/") view=RedirectPack />
-                <Route path=path!("/pack") view=|| view! { <Shell><PackStation /></Shell> } />
-                <Route path=path!("/pack/logs") view=|| view! { <Shell><PackLogs /></Shell> } />
+                <Route path=path!("/dashboard") view=|| view! { <Shell><crate::pages::dashboard::PackDashboard /></Shell> } />
+                <Route path=path!("/station") view=|| view! { <Shell><PackStation /></Shell> } />
+                <Route path=path!("/logs") view=|| view! { <Shell><PackLogs /></Shell> } />
                 <Route path=path!("/forgot-password") view=|| view! {
                     <shell::ForgotPassword
                         portal=shared::auth::Portal::Pack
@@ -54,14 +70,14 @@ pub fn AppRouter() -> impl IntoView {
 
 #[component]
 fn Shell(children: Children) -> impl IntoView {
-    view! { <shell::AppShellFor nav=shell::PACK_NAV subtitle="Pack Station">{children()}</shell::AppShellFor> }
+    view! { <shell::AppShellFor nav=shell::PACK_NAV subtitle="Pack Station" portal=shared::auth::Portal::Pack>{children()}</shell::AppShellFor> }
 }
 
-/// `/` của pack station chỉ chuyển về trạm; không có nội dung riêng.
+/// `/` của pack station mở bảng điều khiển của trạm.
 #[component]
 fn RedirectPack() -> impl IntoView {
-    leptos_router::hooks::use_navigate()("/pack", Default::default());
-    view! { <Shell><p class="py-2 text-[12px] text-ink-soft">"Đang mở trạm đóng gói…"</p></Shell> }
+    leptos_router::hooks::use_navigate()("/dashboard", Default::default());
+    view! { <Shell><p class="py-2 text-[12px] text-ink-soft">"Đang mở bảng điều khiển…"</p></Shell> }
 }
 
 #[component]
@@ -89,8 +105,9 @@ mod tests {
             "/",
             "/forgot-password",
             "/login",
-            "/pack",
-            "/pack/logs",
+            "/dashboard",
+            "/station",
+            "/logs",
             "/reset-password",
         ];
         let table = route_table();

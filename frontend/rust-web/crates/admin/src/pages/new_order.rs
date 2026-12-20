@@ -1,4 +1,19 @@
-//! Tạo đơn mới (Super Admin).
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+//! Tạo đơn mới (Super Admin) — chế độ LÀM.
 //!
 //! `POST /orders` bắt buộc ít nhất một dòng hàng, nên form phải chọn sản phẩm
 //! thật từ `/products` thay vì gửi đơn rỗng. Nhờ vậy đơn tạo ra dùng được ngay
@@ -10,7 +25,8 @@ use serde_json::{json, Value};
 
 use shared::api;
 use shared::auth::Portal;
-use ui::{Button, ButtonVariant, EditorialPageHeader, EditorialSection, Input, Select};
+use shared::format::format_currency;
+use ui::{Button, ButtonVariant, DefinitionList, Input, PageBar, Panel, Select};
 
 fn rows_of(value: &Value) -> Vec<Value> {
     value
@@ -175,17 +191,53 @@ pub fn NewOrder() -> impl IntoView {
             .collect::<Vec<_>>()
     };
 
-    view! {
-        <section class="py-2">
-            <EditorialPageHeader
-                eyebrow="NỀN TẢNG · ĐƠN HÀNG"
-                title="Tạo đơn"
-                description="Nhập người nhận và chọn sản phẩm. Mã vận đơn do hệ thống sinh."
-            />
+    // Biên lai bên phải: tóm tắt đơn từ chính giá trị đang nhập, cập nhật liên
+    // tục. Tiền đọc qua `parse_money` để hiển thị đúng định dạng VND.
+    let receipt = move || {
+        let product = products
+            .get()
+            .iter()
+            .find(|row| text(row, "sku") == sku.get())
+            .map(|row| format!("{} · {}", text(row, "sku"), text(row, "name")));
+        let cod_value = parse_money(&cod.get()).unwrap_or(0.0);
+        let fee_value = parse_money(&fee.get()).unwrap_or(0.0);
+        vec![
+            ("Người nhận".to_string(), name.get()),
+            ("SĐT".to_string(), phone.get()),
+            ("Địa chỉ".to_string(), address.get()),
+            (
+                "Mã đơn khách".to_string(),
+                if reference.get().is_empty() {
+                    "—".to_string()
+                } else {
+                    reference.get()
+                },
+            ),
+            (
+                "Sản phẩm".to_string(),
+                product.unwrap_or_else(|| "—".to_string()),
+            ),
+            ("Số lượng".to_string(), format!("×{}", quantity.get())),
+            ("COD".to_string(), format_currency(cod_value)),
+            ("Phí vận chuyển".to_string(), format_currency(fee_value)),
+            (
+                "Tổng phải thu".to_string(),
+                format_currency(cod_value + fee_value),
+            ),
+        ]
+    };
 
-            <div class="mt-6 max-w-3xl">
-                <EditorialSection title="Thông tin đơn">
-                    <form class="grid gap-3 sm:grid-cols-2" on:submit=move |event| {
+    view! {
+        <PageBar
+            eyebrow="NỀN TẢNG · ĐƠN HÀNG"
+            title="Tạo đơn"
+            description="Nhập người nhận và chọn sản phẩm. Mã vận đơn do hệ thống sinh."
+        />
+
+        <div class="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+            <div>
+                <Panel index="01" label="THÔNG TIN ĐƠN" title="Người nhận và hàng hóa">
+                    <form class="grid gap-4 sm:grid-cols-2" on:submit=move |event| {
                         event.prevent_default();
                         submit.run(());
                     }>
@@ -223,13 +275,13 @@ pub fn NewOrder() -> impl IntoView {
                             disabled=saving.get()
                             on_input=Callback::new(move |value: String| set_reference.set(value))
                         />
-                        <div class="flex flex-col gap-1">
+                        <div class="sm:col-span-2">
                             <span class="text-[11px] font-medium text-ink-soft">"Sản phẩm"</span>
                             {move || {
                                 let options = product_options();
                                 if options.is_empty() {
                                     return view! {
-                                        <p class="text-[11px] text-ink-faint">
+                                        <p class="mt-1 text-[11px] text-ink-faint">
                                             "Chưa có sản phẩm — thêm SKU trước khi tạo đơn."
                                         </p>
                                     }.into_any();
@@ -270,33 +322,39 @@ pub fn NewOrder() -> impl IntoView {
                             on_input=Callback::new(move |value: String| set_fee.set(value))
                         />
 
-                        <div class="sm:col-span-2 flex flex-wrap items-center gap-3 pt-1">
+                        <div class="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 pt-1">
                             <Button variant=ButtonVariant::Primary disabled=saving.get() on_click=submit>
                                 {move || if saving.get() { "Đang tạo…" } else { "Tạo đơn" }}
                             </Button>
-                            <a href="/admin/orders" class="text-[12px] font-medium text-ink-soft hover:text-ink">
-                                "Về danh sách đơn"
+                            <a href=Portal::Admin.href("/orders") class="text-[12px] font-medium text-ink-soft hover:text-ink">
+                                "Hủy"
                             </a>
                         </div>
                     </form>
 
                     {move || error.get().map(|message| view! {
-                        <p role="alert" class="mt-3 border-l-2 border-danger py-1 pl-3 text-[12px] text-danger">
+                        <p role="alert" class="mt-4 border-l-2 border-danger py-1 pl-3 text-[12px] text-danger">
                             {message}
                         </p>
                     })}
                     {move || notice.get().map(|message| view! {
-                        <p class="mt-3 border-l-2 border-accent py-1 pl-3 text-[12px] text-ink">
+                        <p class="mt-4 border-l-2 border-accent py-1 pl-3 text-[12px] text-ink">
                             {message}
                             " "
-                            <a href="/admin/orders" class="text-accent underline decoration-accent/30 underline-offset-2">
+                            <a href=Portal::Admin.href("/orders") class="text-accent underline decoration-accent/30 underline-offset-2">
                                 "Xem danh sách"
                             </a>
                         </p>
                     })}
-                </EditorialSection>
+                </Panel>
             </div>
-        </section>
+
+            <div class="lg:top-0 lg:sticky">
+                <Panel index="02" label="BIÊN LAI" title="Tóm tắt đơn">
+                    <DefinitionList items=receipt() />
+                </Panel>
+            </div>
+        </div>
     }
 }
 

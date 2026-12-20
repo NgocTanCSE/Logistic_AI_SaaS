@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Render `Spec` thành trang. Tách khỏi `specs.rs` để bảng cấu hình không phụ
 //! thuộc Leptos và đọc được như tài liệu.
 
@@ -8,7 +22,7 @@ use serde_json::Value;
 use shared::api;
 use shared::auth::Portal;
 use shared::format::{format_currency, format_date, format_datetime, format_number};
-use ui::{EditorialPageHeader, EditorialSection, EmptyNote};
+use ui::{DefinitionList, EmptyState, ErrorState, LoadingRows, PageBar, Panel};
 
 use crate::pages::specs::{ListSpec, ObjectSpec, Spec};
 use shell::resource::{status_label, ResourcePage};
@@ -47,14 +61,22 @@ fn format_value(path: &str, value: &Value) -> String {
             }
         }
         Value::String(text) => {
-            if path.to_ascii_lowercase().contains("at") && text.contains('T') {
+            let lower = path.to_ascii_lowercase();
+            if lower.contains("at") && text.contains('T') {
                 format_datetime(text)
             } else if text.len() == 10 && text.as_bytes().get(4) == Some(&b'-') {
                 format_date(text)
             } else if text.is_empty() {
                 "—".to_string()
-            } else {
+            } else if lower == "status" || lower.ends_with("status") || lower == "role" {
                 status_label(text)
+            } else if matches!(
+                lower.as_str(),
+                "timezone" | "currency" | "locale" | "autoallocatestrategy"
+            ) {
+                text.clone()
+            } else {
+                shared::format::code_label(text)
             }
         }
         Value::Array(items) => format!("{} dòng", items.len()),
@@ -65,14 +87,17 @@ fn format_value(path: &str, value: &Value) -> String {
 #[component]
 pub fn GenericPage(#[prop(into)] path: String) -> impl IntoView {
     match crate::pages::specs::spec_for(&path) {
-        Some(Spec::List(spec)) => view! { <ListPage spec=spec /> }.into_any(),
+        Some(Spec::List(spec)) => {
+            let presentation = crate::pages::specs::presentation_for(&path);
+            view! { <ListPage spec=spec presentation=presentation /> }.into_any()
+        }
         Some(Spec::Object(spec)) => view! { <ObjectPage spec=spec /> }.into_any(),
         None => view! { <UnknownPage path=path /> }.into_any(),
     }
 }
 
 #[component]
-fn ListPage(spec: ListSpec) -> impl IntoView {
+fn ListPage(spec: ListSpec, presentation: shell::Presentation) -> impl IntoView {
     // `spec` là `&'static` nên chuyển sang owned String cho prop component.
     let columns = spec.columns.to_vec();
     let status_options = spec
@@ -94,6 +119,7 @@ fn ListPage(spec: ListSpec) -> impl IntoView {
             status_options=status_options
             empty_title=spec.empty_title.to_string()
             empty_description=spec.empty_description.to_string()
+            presentation=presentation
         />
     }
 }
@@ -121,56 +147,72 @@ fn ObjectPage(spec: ObjectSpec) -> impl IntoView {
         });
     };
     load();
+    let retry = Callback::new(move |_| load());
 
     let rows = move || {
         let payload = value.get();
-        spec.fields
+        let items = spec
+            .fields
             .iter()
             .map(|(key, label)| {
                 let text = path_value(&payload, key)
                     .map(|item| format_value(key, item))
                     .unwrap_or_else(|| "—".to_string());
-                view! {
-                    <div class="flex items-baseline justify-between gap-4 border-b border-line py-2 last:border-b-0">
-                        <span class="text-[11px] uppercase tracking-[0.12em] text-ink-faint">{*label}</span>
-                        <span class="text-right text-[12px] font-medium tabular-nums text-ink">{text}</span>
-                    </div>
-                }
+                ((*label).to_string(), text)
             })
-            .collect_view()
+            .collect::<Vec<_>>();
+        view! { <DefinitionList items=items /> }
     };
 
     view! {
         <section class="py-2">
-            <EditorialPageHeader
-                eyebrow=spec.eyebrow
-                title=spec.title
-                description=spec.description
-            />
-            <div class="mt-6 max-w-2xl">
-                <EditorialSection title="Tổng hợp">
-                    {move || {
-                        if loading.get() {
-                            return (0..4)
-                                .map(|_| view! {
-                                    <div class="h-9 border-b border-line py-2">
-                                        <div class="h-3 w-full animate-pulse rounded-sm bg-surface-alt"></div>
-                                    </div>
-                                })
-                                .collect_view()
-                                .into_any();
-                        }
-                        if let Some(message) = error.get() {
-                            return view! {
-                                <EmptyNote>
-                                    <span class="text-danger">{message}</span>
-                                </EmptyNote>
-                            }.into_any();
-                        }
-                        rows().into_any()
-                    }}
-                </EditorialSection>
-            </div>
+            {move || {
+                if loading.get() {
+                    return view! {
+                        <>
+                            <PageBar
+                                eyebrow=spec.eyebrow
+                                title=spec.title
+                                description=spec.description
+                            />
+                            <div class="mt-5 max-w-3xl">
+                                <LoadingRows columns=2 rows=4 />
+                            </div>
+                        </>
+                    }
+                    .into_any();
+                }
+                if let Some(message) = error.get() {
+                    return view! {
+                        <>
+                            <PageBar
+                                eyebrow=spec.eyebrow
+                                title=spec.title
+                                description=spec.description
+                            />
+                            <div class="mt-5 max-w-3xl">
+                                <ErrorState message=message on_retry=retry />
+                            </div>
+                        </>
+                    }
+                    .into_any();
+                }
+                view! {
+                    <>
+                        <PageBar
+                            eyebrow=spec.eyebrow
+                            title=spec.title
+                            description=spec.description
+                        />
+                        <div class="mt-5 max-w-3xl">
+                            <Panel title="Tổng hợp" label="THÔNG SỐ">
+                                {rows()}
+                            </Panel>
+                        </div>
+                    </>
+                }
+                .into_any()
+            }}
         </section>
     }
 }
@@ -179,17 +221,16 @@ fn ObjectPage(spec: ObjectSpec) -> impl IntoView {
 fn UnknownPage(#[prop(into)] path: String) -> impl IntoView {
     view! {
         <section class="py-2">
-            <EditorialPageHeader
+            <PageBar
                 eyebrow="HỆ THỐNG"
                 title="Trang chưa khai báo"
                 description="Đường dẫn này chưa có cấu hình trong bảng trang."
             />
-            <div class="mt-6">
-                <EmptyNote>
-                    <code class="rounded-sm bg-surface-alt px-1 py-0.5 font-mono text-[11px] text-ink">
-                        {path}
-                    </code>
-                </EmptyNote>
+            <div class="mt-5 max-w-3xl">
+                <EmptyState
+                    title="Chưa khai báo trang"
+                    description=format!("Không tìm thấy cấu hình cho {path}")
+                />
             </div>
         </section>
     }

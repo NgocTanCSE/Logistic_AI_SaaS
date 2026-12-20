@@ -1,4 +1,21 @@
-//! Trạm đóng gói: chọn đơn trong hàng chờ, quét SKU, đối chiếu rồi chốt kiện.
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Chế độ: LÀM — trạm đóng gói: chọn đơn trong hàng chờ, quét SKU, đối chiếu
+//! rồi chốt kiện. Hàng chờ là khối ĐỌC (mã + trạng thái, dòng chọn có gạch ink
+//! 2px); bên phải là khối LÀM (định nghĩa đơn, ô quét focus luôn, băng kết
+//! quả, nút chốt).
 //!
 //! Luồng nghiệp vụ:
 //! 1. `GET /orders?status=PICKING` — đơn đã soạn xong, chờ đóng.
@@ -15,10 +32,9 @@ use serde_json::{json, Value};
 
 use shared::api;
 use shared::auth::Portal;
-use shared::format::{format_currency, format_datetime};
 use ui::{
-    Button, ButtonVariant, EditorialPageHeader, EditorialSection, EmptyNote, Input, StatusLabel,
-    Table, TableState,
+    order_status_label, order_status_tone, Button, ButtonVariant, EmptyState, ErrorState, Input,
+    LoadingRows, PageBar, Panel, PartialBanner, StatusLabel, StatusTone,
 };
 
 fn text(row: &Value, key: &str) -> String {
@@ -79,6 +95,7 @@ pub fn PackStation() -> impl IntoView {
     let (selected, set_selected) = signal(None::<Value>);
     let (sku, set_sku) = signal(String::new());
     let (verdict, set_verdict) = signal(None::<ScanVerdict>);
+    let (expected, set_expected) = signal(None::<String>);
     let (weight, set_weight) = signal(String::new());
     let (device, set_device) = signal(String::new());
     let (sealing, set_sealing) = signal(false);
@@ -108,6 +125,7 @@ pub fn PackStation() -> impl IntoView {
         let code = text(&row, "trackingCode");
         set_verdict.set(None);
         set_message.set(None);
+        set_notice.set(None);
         set_sku.set(String::new());
         set_selected.set(Some(row));
         // Nạp chi tiết để có dòng hàng; lỗi thì hiện thông điệp chứ không chặn
@@ -115,15 +133,16 @@ pub fn PackStation() -> impl IntoView {
         spawn_local(async move {
             match api::get(Portal::Pack, &format!("/orders/track/{code}")).await {
                 Ok(detail) => {
-                    if let Some(expected) = expected_sku(&detail) {
-                        set_notice.set(Some(format!("SKU dự kiến cho đơn: {expected}")));
-                    } else {
+                    let found = expected_sku(&detail);
+                    let has_items = found.is_some();
+                    set_expected.set(found);
+                    if !has_items {
                         set_notice.set(Some(
                             "Đơn chưa có dòng hàng nên không đối chiếu được SKU.".to_string(),
                         ));
                     }
                 }
-                Err(err) => set_notice.set(Some(format!(
+                Err(err) => set_message.set(Some(format!(
                     "Không đọc được chi tiết đơn: {}",
                     err.message()
                 ))),
@@ -147,6 +166,7 @@ pub fn PackStation() -> impl IntoView {
             match api::get(Portal::Pack, &format!("/orders/track/{tracking}")).await {
                 Ok(detail) => {
                     let expected = expected_sku(&detail);
+                    set_expected.set(expected.clone());
                     let verdict = compare_scan(expected.as_deref(), &scanned);
                     match verdict {
                         ScanVerdict::Match => {
@@ -220,8 +240,8 @@ pub fn PackStation() -> impl IntoView {
                     set_verdict.set(None);
                     set_sku.set(String::new());
                     set_weight.set(String::new());
-                    set_notice.set(None);
-                    set_message.set(Some("Đã ghi nhận đóng kiện.".to_string()));
+                    set_notice.set(Some("Đã ghi nhận đóng kiện.".to_string()));
+                    set_message.set(None);
                     load_queue();
                 }
                 Err(err) => set_message.set(Some(err.message())),
@@ -230,75 +250,96 @@ pub fn PackStation() -> impl IntoView {
         });
     });
 
+    let pack_title = move || {
+        selected
+            .get()
+            .as_ref()
+            .map(|order| text(order, "trackingCode"))
+            .filter(|code| !code.is_empty())
+            .unwrap_or_else(|| "Đơn đóng kiện".to_string())
+    };
+
     view! {
         <section class="py-2">
-            <EditorialPageHeader
+            <PageBar
                 eyebrow="TRẠM ĐÓNG GÓI"
                 title="Hàng chờ đóng gói"
                 description="Chọn đơn, quét SKU đối chiếu rồi ghi nhận kiện."
             />
 
-            <div class="mt-6 grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-                <EditorialSection title="Hàng chờ">
-                    <Table columns=vec![
-                        ui::Column::from_lg("Mã vận đơn"),
-                        ui::Column::always("Người nhận"),
-                        ui::Column::from_sm("COD"),
-                        ui::Column::from_lg("Ngày tạo"),
-                        ui::Column::always(""),
-                    ]
-                    >
-                        <TableState
-                            col_span=5
-                            loading=Signal::derive(move || loading.get())
-                            empty=Signal::derive(move || !loading.get() && orders.get().is_empty())
-                            error=Signal::derive(move || error.get().unwrap_or_default())
-                            empty_title="Không có đơn chờ đóng gói"
-                            empty_description="Đơn sẽ xuất hiện sau khi kho soạn xong."
-                            on_retry=reload
-                        >
-                            {move || orders.get().into_iter().map(|row| {
-                                let code = text(&row, "trackingCode");
-                                let recipient = text(&row, "recipientName");
-                                let cod = format_currency(row.get("codAmount").and_then(Value::as_f64).unwrap_or(0.0));
-                                let created = format_datetime(&text(&row, "createdAt"));
-                                let row_for_pick = row.clone();
-                                let is_selected = selected.get()
-                                    .as_ref()
-                                    .map(|current| text(current, "id") == text(&row, "id"))
-                                    .unwrap_or(false);
-                                let tone = if is_selected { "bg-surface-alt" } else { "" };
-                                view! {
-                                    <tr class=format!("h-9 hover:bg-surface-alt/60 {tone}")>
-                                        <td class="hidden px-3 font-mono text-[11px] text-ink lg:table-cell first:pl-0">{code}</td>
-                                        <td class="px-3 text-[12px] text-ink-soft">{recipient}</td>
-                                        <td class="hidden px-3 tabular-nums text-ink sm:table-cell">{cod}</td>
-                                        <td class="hidden px-3 tabular-nums text-[10px] text-ink-faint lg:table-cell">{created}</td>
-                                        <td class="px-3 text-right last:pr-0">
-                                            <button
-                                                type="button"
-                                                class="text-[11px] font-medium text-accent underline decoration-accent/30 underline-offset-2"
-                                                on:click=move |_| pick.run(row_for_pick.clone())
-                                            >
-                                                {if is_selected { "Đang chọn" } else { "Chọn" }}
-                                            </button>
-                                        </td>
-                                    </tr>
-                                }
-                            }).collect_view()}
-                        </TableState>
-                    </Table>
-                </EditorialSection>
+            <div class="mt-6 grid gap-6 lg:grid-cols-[280px_minmax(0,1fr)]">
+                <Panel title="Hàng chờ" label="HÀNG CHỜ" index="01">
+                    {move || {
+                        if loading.get() {
+                            return view! { <LoadingRows columns=2 rows=5 /> }.into_any();
+                        }
+                        if let Some(message) = error.get() {
+                            return view! { <ErrorState message=message on_retry=reload /> }.into_any();
+                        }
+                        if orders.get().is_empty() {
+                            return view! {
+                                <EmptyState
+                                    title="Không có đơn chờ đóng gói"
+                                    description="Đơn sẽ xuất hiện sau khi kho soạn xong."
+                                />
+                            }
+                            .into_any();
+                        }
+                        let list = orders.get();
+                        view! {
+                            <div class="divide-y divide-line">
+                                {list.into_iter().map(|row| {
+                                    let code = text(&row, "trackingCode");
+                                    let status = text(&row, "status");
+                                    let is_selected = selected
+                                        .get()
+                                        .as_ref()
+                                        .map(|current| text(current, "id") == text(&row, "id"))
+                                        .unwrap_or(false);
+                                    let row_pick = row.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=format!(
+                                                "flex w-full items-baseline gap-3 border-l-2 px-3 py-2.5 text-left {}",
+                                                if is_selected {
+                                                    "border-ink bg-surface-alt"
+                                                } else {
+                                                    "cursor-pointer border-transparent hover:bg-surface-alt"
+                                                }
+                                            )
+                                            on:click=move |_| pick.run(row_pick.clone())
+                                        >
+                                            <span class="block font-mono text-[12px] text-ink">{code}</span>
+                                            <StatusLabel tone=order_status_tone(&status)>
+                                                {order_status_label(&status)}
+                                            </StatusLabel>
+                                        </button>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        }
+                        .into_any()
+                    }}
+                </Panel>
 
-                <EditorialSection title="Quét và đóng kiện">
+                <Panel title=pack_title() label="ĐÓNG KIỆN" index="02">
                     {move || match selected.get() {
                         None => view! {
-                            <EmptyNote>"Chọn một đơn ở cột bên trái để bắt đầu."</EmptyNote>
-                        }.into_any(),
+                            <EmptyState
+                                title="Chưa chọn đơn"
+                                description="Chọn một đơn trong hàng chờ bên trái để bắt đầu."
+                            />
+                        }
+                        .into_any(),
                         Some(order) => {
                             let tracking = text(&order, "trackingCode");
                             let recipient = text(&order, "recipientName");
                             let status = text(&order, "status");
+                            let expected_text = expected
+                                .get()
+                                .clone()
+                                .unwrap_or_else(|| "—".to_string());
                             view! {
                                 <div class="space-y-3">
                                     <dl class="divide-y divide-line border-y border-line">
@@ -312,21 +353,18 @@ pub fn PackStation() -> impl IntoView {
                                         </div>
                                         <div class="flex items-baseline justify-between gap-3 py-2">
                                             <dt class="text-[10px] uppercase tracking-[0.12em] text-ink-faint">"Trạng thái"</dt>
-                                            <dd><StatusLabel tone=ui::order_status_tone(&status)>{ui::order_status_label(&status)}</StatusLabel></dd>
+                                            <dd>
+                                                <StatusLabel tone=order_status_tone(&status)>
+                                                    {order_status_label(&status)}
+                                                </StatusLabel>
+                                            </dd>
+                                        </div>
+                                        <div class="flex items-baseline justify-between gap-3 py-2">
+                                            <dt class="text-[10px] uppercase tracking-[0.12em] text-ink-faint">"SKU dự kiến"</dt>
+                                            <dd class="font-mono text-[11px] text-ink">{expected_text}</dd>
                                         </div>
                                     </dl>
 
-                                    <Input
-                                        id="pack-sku"
-                                        label="Mã SKU trên kiện"
-                                        value=sku.get()
-                                        placeholder="SP-ARO-001"
-                                        disabled=sealing.get()
-                                        on_input=Callback::new(move |value: String| {
-                                            set_sku.set(value);
-                                            set_verdict.set(None);
-                                        })
-                                    />
                                     <Input
                                         id="pack-weight"
                                         label="Khối lượng (gam)"
@@ -350,30 +388,81 @@ pub fn PackStation() -> impl IntoView {
                                             variant=ButtonVariant::Secondary
                                             disabled=sealing.get()
                                             on_click=check
-                                        >"Đối chiếu"</Button>
+                                        >
+                                            "Đối chiếu"
+                                        </Button>
                                         // Nút không tự disable: `Button` nhận `bool` chứ
                                         // không nhận signal, nên trạng thái được kiểm trong
                                         // `seal` (chặn khi chưa khớp hoặc đang ghi) để không
                                         // hiển thị nút "bật" mà bấm không có tác dụng.
-                                        <Button
-                                            variant=ButtonVariant::Primary
-                                            on_click=seal
-                                        >
+                                        <Button variant=ButtonVariant::Primary on_click=seal>
                                             {move || if sealing.get() { "Đang ghi…" } else { "Đóng kiện" }}
                                         </Button>
                                     </div>
+
+                                    // Ô quét: mobile là thanh cố định ở dưới cùng để
+                                    // tay quét không phải tìm lại; desktop là ô nhập
+                                    // bình thường cuối khối. `-mx-4` để viền kẻ chạy
+                                    // đúng mép khối như các bảng (xem `DataTable`).
+                                    <div class="sticky bottom-0 -mx-4 border-t border-line bg-surface px-4 pt-2 pb-4 lg:static lg:mx-0 lg:border-t-0 lg:bg-transparent lg:px-0 lg:pt-0 lg:pb-0">
+                                        <label for="pack-sku" class="text-[12px] font-medium text-ink-soft">
+                                            "Mã SKU trên kiện"
+                                        </label>
+                                        // `Input` chưa có prop `autofocus`; viết thủ công
+                                        // giống hệt class để tay quét gõ liền sau khi chọn đơn.
+                                        <input
+                                            id="pack-sku"
+                                            type="text"
+                                            autofocus
+                                            class="mt-1.5 h-11 w-full rounded-[9px] border border-line bg-surface px-3.5 text-[14px] text-ink outline-none placeholder:text-ink-faint transition-colors focus:border-accent focus:ring-2 focus:ring-accent/15"
+                                            value=sku.get()
+                                            placeholder="SP-ARO-001"
+                                            disabled=sealing.get()
+                                            on:input=move |event| {
+                                                set_sku.set(event_target_value(&event));
+                                                set_verdict.set(None);
+                                            }
+                                        />
+                                    </div>
                                 </div>
-                            }.into_any()
+                            }
+                            .into_any()
                         }
                     }}
 
-                    {move || notice.get().map(|value| view! {
-                        <p class="mt-3 text-[11px] text-ink-soft">{value}</p>
-                    })}
-                    {move || message.get().map(|value| view! {
-                        <p role="alert" class="mt-3 border-l-2 border-danger py-1 pl-3 text-[11px] text-danger">{value}</p>
-                    })}
-                </EditorialSection>
+                    // Kết quả đối chiếu: màu theo verdict; lỗi dùng đất nung.
+                    {move || {
+                        if let Some(message) = message.get() {
+                            return view! {
+                                <PartialBanner tone=StatusTone::Danger>{message}</PartialBanner>
+                            }
+                            .into_any();
+                        }
+                        if let Some(verdict_now) = verdict.get() {
+                            let tone = match verdict_now {
+                                ScanVerdict::Match => StatusTone::Success,
+                                ScanVerdict::Mismatch => StatusTone::Danger,
+                                ScanVerdict::MissingExpected => StatusTone::Warning,
+                            };
+                            let text = notice.get().unwrap_or_default();
+                            return view! { <PartialBanner tone=tone>{text}</PartialBanner> }
+                                .into_any();
+                        }
+                        ().into_any()
+                    }}
+
+                    // Ghi chú phụ: đơn chưa có dòng hàng hoặc đã ghi nhận xong.
+                    {move || {
+                        notice
+                            .get()
+                            .filter(|_| verdict.get().is_none() && message.get().is_none())
+                            .map(|value| {
+                                view! {
+                                    <p class="mt-3 text-[11px] leading-5 text-ink-soft">{value}</p>
+                                }
+                            })
+                    }}
+                </Panel>
             </div>
         </section>
     }

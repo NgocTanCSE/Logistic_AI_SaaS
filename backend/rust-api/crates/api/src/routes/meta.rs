@@ -1,10 +1,23 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 use axum::{routing::get, Json, Router};
 use domain::Envelope;
 use serde::Serialize;
 
 use crate::state::AppState;
 
-/// Route của chính Rust API (không thuộc hợp đồng Nest).
 pub const PATHS: &[&str] = &["GET /api/v1/meta/routes"];
 
 #[derive(Serialize)]
@@ -17,24 +30,26 @@ struct ModuleCount {
 struct RouteInfo {
     service: &'static str,
     contract: &'static str,
-    /// Route có handler thật, lấy từ router đã dựng.
+
     implemented: Vec<String>,
-    /// Route đã khai báo nhưng handler hiện trả 501.
+
     pending: Vec<String>,
-    /// Số route theo module nghiệp vụ, dùng để theo dõi tiến độ B1..B15.
+
+    extensions: Vec<&'static str>,
+
     by_module: Vec<ModuleCount>,
-    /// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
+
     notes: Vec<&'static str>,
 }
 
-/// Ghi chú để client không hiểu nhầm độ hoàn thiện của service.
 const NOTES: &[&str] = &[
     "Toàn bộ 287 route của hợp đồng cũ đã có handler trong binary này.",
     "`pending` rỗng; route lạ trả 404, route đã khai mà chưa port sẽ trả 501.",
     "Realtime: `GET /api/v1/events` (SSE) thay socket.io; cron nền chạy trong tiến trình.",
+    "App registry: `domain::app::APPS`; token mang `apps[]` (id, label, path) thay cho suy diễn từ role.",
+    "Route ghi gọi `AuthUser::require_app(<app>)`: quyền nói được làm gì, app nói làm ở sản phẩm nào.",
 ];
 
-// BEGIN GENERATED — chạy scripts/rust/gen-route-meta.mjs, đừng sửa tay
 const PENDING: &[&str] = &[
     "DELETE /api/v1/admin/billing/plans/:id",
     "DELETE /api/v1/admin/tenants/:id",
@@ -324,7 +339,6 @@ const PENDING: &[&str] = &[
     "PUT /api/v1/notifications/read",
     "PUT /api/v1/notifications/read-all",
 ];
-// END GENERATED
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/meta/routes", get(routes))
@@ -334,7 +348,6 @@ async fn routes() -> Json<Envelope<RouteInfo>> {
     Json(Envelope::new(route_info()))
 }
 
-/// `:id` → `{id}` để so được với `contract.rs` (axum 0.8).
 fn axum_style(route: &str) -> String {
     route
         .split('/')
@@ -368,6 +381,7 @@ fn route_info() -> RouteInfo {
         contract: "/api/v1",
         implemented: implemented.into_iter().map(str::to_string).collect(),
         pending,
+        extensions: super::EXTENSIONS.to_vec(),
         by_module: modules
             .into_iter()
             .map(|(module, total)| ModuleCount { module, total })
@@ -379,6 +393,7 @@ fn route_info() -> RouteInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::{contract, EXTENSIONS};
 
     #[test]
     fn pending_excludes_every_port_route() {
@@ -399,17 +414,21 @@ mod tests {
             info.implemented.len(),
             info.pending.len()
         );
-        // `/meta/routes` của chính Rust cộng vào `implemented`, nên tổng luôn
-        // là 287 + 1. Test không phụ thuộc số route đã port.
-        assert_eq!(info.implemented.len() + info.pending.len(), 288);
+
+        assert_eq!(
+            info.implemented.len() + info.pending.len(),
+            contract::ROUTES.len() + EXTENSIONS.len() + 1
+        );
     }
 
     #[test]
     fn pending_and_implemented_cover_the_contract() {
         let info = route_info();
-        // Mỗi route Nest xuất hiện đúng một lần: pending hoặc implemented.
-        // `/meta/routes` của chính Rust cộng thêm 1.
-        assert_eq!(info.pending.len() + info.implemented.len(), 288);
+
+        assert_eq!(
+            info.pending.len() + info.implemented.len(),
+            contract::ROUTES.len() + EXTENSIONS.len() + 1
+        );
     }
 
     #[test]
@@ -419,7 +438,7 @@ mod tests {
             .iter()
             .map(|module| module.total)
             .sum();
-        assert_eq!(total, 287);
+        assert_eq!(total, contract::ROUTES.len());
     }
 
     #[test]

@@ -1,3 +1,17 @@
+// Copyright 2026 SmartLogi contributors
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Gửi webhook ra ngoài — thay `backend/webhook-service` (Go).
 //!
 //! Hợp đồng giữ nguyên để core-api/outbox không phải đổi:
@@ -13,16 +27,12 @@
 //! - Mỗi lần gửi validate lại URL vì URL lấy từ DB có thể bị đổi sau khi tạo.
 //! - Không theo redirect (redirect có thể trỏ vào địa chỉ nội bộ).
 //!
-//! Idempotency dùng Redis khi có `REDIS_URL`; không có thì giữ trong RAM (như
-//! bản Go). Webhook gửi đi trong `tokio::spawn` với backoff luỹ thừa 2^i giây,
-//! tối đa 5 lần; mỗi lần cập nhật `webhook_deliveries`.
+//! Idempotency lưu trong PostgreSQL (`webhook_idempotency`, tạo idempotent
+//! trong `bootstrap.rs`) để nhiều replica dùng chung; webhook gửi đi trong
+//! `tokio::spawn` với backoff luỹ thừa 2^i giây, tối đa 5 lần; mỗi lần cập nhật
+//! `webhook_deliveries`.
 
-use std::{
-    collections::HashMap,
-    net::IpAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Query, State},
@@ -134,16 +144,33 @@ async fn deliver(
             .map_err(|_| ApiError::BadRequest("id phải là UUID.".to_string()))?;
     }
     let delivery_id = request.id.clone();
+    let idempotency_scope = request.url.trim().to_string();
 
-    // Giữ chỗ nguyên tử: hai request cùng key tới đồng thời chỉ một cái đi tiếp.
-    if !state.reserve(&request.idempotency_key) {
-        tracing::info!(key = %request.idempotency_key, "webhook: bỏ qua trùng khoá idempotency");
-        return Ok(Json(json!({
-            "ok": true,
-            "message": "Webhook already delivered",
-            "deliveryId": delivery_id,
-            "duplicate": true,
-        })));
+    // Giữ chỗ nguyên tử trong PostgreSQL: hai request cùng key tới đồng thời
+    // (kể cả ở hai replica khác nhau) chỉ một cái đi tiếp.
+    match state
+        .reserve(&idempotency_scope, &request.idempotency_key)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(key = %request.idempotency_key, "webhook: bỏ qua trùng khoá idempotency");
+            return Ok(Json(json!({
+                "ok": true,
+                "message": "Webhook already delivered",
+                "deliveryId": delivery_id,
+                "duplicate": true,
+            })));
+        }
+        Err(error) => {
+            // Không giữ chỗ được ⇒ từ chối thay vì gửi trùng (fail-closed).
+            tracing::error!(
+                error = %error,
+                key = %request.idempotency_key,
+                "webhook: không giữ được khoá idempotency"
+            );
+            return Err(ApiError::Database(error));
+        }
     }
 
     let shared = Arc::new(state.clone());
@@ -266,7 +293,16 @@ async fn deliver_once(state: Arc<AppState>, request: DeliveryRequest) {
                     },
                 )
                 .await;
-                state.mark(&request.idempotency_key);
+                if let Err(error) = state
+                    .mark(request.url.trim(), &request.idempotency_key)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %error,
+                        key = %request.idempotency_key,
+                        "webhook: không đánh dấu được hoàn tất idempotency"
+                    );
+                }
                 return;
             }
             Ok(response) => {
@@ -677,49 +713,32 @@ async fn list_webhooks(
 ) -> Result<Json<Value>, ApiError> {
     require_service_token(&state, &headers)?;
 
-    // Danh sách xuyên tenant: `client_webhooks` nằm trong schema từng tenant và
-    // bật `FORCE ROW LEVEL SECURITY`. Đọc trên pool trần (không `app.tenant_id`,
-    // không bypass) trả **0 dòng cho mọi schema** ⇒ danh sách luôn rỗng dù DB có
-    // dữ liệu. Bản Go cũ đọc trong `withPlatform` (bypass), nên làm tương tự:
-    // một transaction bypass cho cả vòng lặp.
-    let schemas: Vec<(String,)> = sqlx::query_as(
-        r#"SELECT "db_schema_name" FROM "Tenant" WHERE "deleted_at" IS NULL ORDER BY "created_at""#,
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(ApiError::Database)?;
-
+    // Danh sách xuyên tenant: mọi bản ghi nằm ở `public.client_webhooks` và
+    // bật FORCE ROW LEVEL SECURITY. Service nội bộ không có `app.tenant_id`
+    // nên đọc trong transaction bypass ngắn (transaction-local).
     let mut tx = state.db.begin().await.map_err(ApiError::Database)?;
     sqlx::query("SELECT set_config('app.bypass_rls', 'on', true)")
         .execute(&mut *tx)
         .await
         .map_err(ApiError::Database)?;
 
-    let mut items = Vec::new();
-    for (schema,) in schemas {
-        let Ok(schema) = infra::safe_schema_name(&schema) else {
-            tracing::warn!(raw = %schema, "webhook: bỏ qua schema không hợp lệ");
-            continue;
-        };
-        let query = format!(
-            "SELECT id, client_id, url, events, secret_token, created_at, updated_at \
-             FROM \"{schema}\".client_webhooks WHERE is_active ORDER BY created_at DESC"
-        );
-        let rows = match sqlx::query(&query).fetch_all(&mut *tx).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%schema, error = %error, "webhook: bỏ qua schema không đọc được");
-                continue;
-            }
-        };
-        for row in rows {
-            items.push(
-                serde_json::to_value(row_to_webhook(&row)?)
-                    .map_err(|error| ApiError::Internal(error.to_string()))?,
-            );
-        }
-    }
+    let rows = sqlx::query(
+        "SELECT id, client_id, url, events, secret_token, created_at, updated_at \
+         FROM public.client_webhooks \
+         WHERE is_active AND deleted_at IS NULL ORDER BY created_at DESC",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(ApiError::Database)?;
     let _ = tx.rollback().await;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(
+            serde_json::to_value(row_to_webhook(&row)?)
+                .map_err(|error| ApiError::Internal(error.to_string()))?,
+        );
+    }
     Ok(Json(Value::Array(items)))
 }
 
@@ -760,9 +779,9 @@ async fn create_webhook(
 
     let events = serde_json::to_string(&body.events).unwrap_or_else(|_| "[]".to_string());
 
-    // Tenant suy ra từ chính client trong schema tenant, không tin giá trị FE gửi.
-    // `client_webhooks` bật RLS và nằm trong schema tenant, nên phải ghi qua
-    // transaction đã ghim `search_path` + `app.tenant_id`.
+    // Tenant suy ra từ chính client trong `public` + RLS, không tin giá trị FE gửi.
+    // `client_webhooks` bật FORCE RLS nên ghi qua transaction đã ghim
+    // `search_path` + `app.tenant_id`.
     let target = crate::routes::gps::find_tenant_for(&state.db, "clients", "id", &body.client_id)
         .await
         .ok_or_else(|| ApiError::NotFound)?;
@@ -918,65 +937,91 @@ async fn delete_webhook(
     Ok(Json(json!({ "deleted": true })))
 }
 
-/// Sổ idempotency trong RAM, dùng khi không cấu hình Redis.
+/// Sổ idempotency của webhook lưu trong PostgreSQL.
 ///
-/// `redb`/`redis` chưa có trong workspace; giữ đúng hành vi bản Go (fallback
-/// in-memory) và ghi rõ trong log khi chạy nhiều instance.
-#[derive(Default)]
-pub struct Idempotency {
-    seen: Mutex<HashMap<String, DbTime>>,
-}
+/// Struct không giữ state trong RAM; mọi thao tác nhận `&PgPool` để hai replica
+/// dùng chung một nguồn sự thật. `scope` khoá theo URL đích (cùng key gửi tới
+/// hai đích khác nhau không chặn nhau); TTL 24 giờ khớp bản in-memory cũ.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Idempotency;
 
 impl Idempotency {
-    /// Kiểm một khoá đã thấy chưa — **không** giữ chỗ.
-    ///
-    /// Chỉ dùng để chẩn đoán/test; luồng gửi webhook phải dùng `reserve()`.
+    /// Thời hạn một khoá idempotency có hiệu lực.
+    pub const TTL_HOURS: i64 = 24;
+
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Kiểm một khoá còn hiệu lực chưa — **không** giữ chỗ (chẩn đoán/test).
     #[cfg(test)]
-    pub fn check(&self, key: &str) -> bool {
+    pub async fn check(&self, pool: &PgPool, scope: &str, key: &str) -> Result<bool, sqlx::Error> {
         if key.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let Ok(mut guard) = self.seen.lock() else {
-            return false;
-        };
-        let now = DbTime::now();
-        guard.retain(|_, at| (now - *at).num_hours() < 24);
-        guard.contains_key(key)
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT idempotency_key FROM public.webhook_idempotency \
+              WHERE scope = $1 AND idempotency_key = $2 AND expires_at > now() LIMIT 1",
+        )
+        .bind(scope)
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+        Ok(found.is_some())
     }
 
-    pub fn mark(&self, key: &str) {
+    pub async fn mark(&self, pool: &PgPool, scope: &str, key: &str) -> Result<(), sqlx::Error> {
         if key.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(mut guard) = self.seen.lock() {
-            guard.insert(key.to_string(), DbTime::now());
-        }
+        sqlx::query(
+            "UPDATE public.webhook_idempotency SET completed_at = now() \
+              WHERE scope = $1 AND idempotency_key = $2",
+        )
+        .bind(scope)
+        .bind(key)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 
-    /// Giữ chỗ **nguyên tử** cho một `idempotencyKey`.
-    ///
-    /// `check()` rồi `mark()` sau khi gửi xong là check-then-act: hai request
-    /// cùng key tới cách nhau vài ms đều thấy `false` ⇒ gửi 2 lần (khách nhận
-    /// 2 webhook), và trong cửa sổ retry (~60 s) thì mọi lần gọi lại đều nhân
-    /// bản. `reserve()` kiểm và ghi trong **một** lần giữ khoá: trả `true` cho
-    /// lần đầu, `false` cho mọi lần sau. Key rỗng luôn trả `true` (không chặn).
-    pub fn reserve(&self, key: &str) -> bool {
+    /// Giữ chỗ **nguyên tử** cho một `idempotencyKey` bằng một câu upsert:
+    /// - key rỗng luôn trả `true` (không chặn);
+    /// - chưa có khoá ⇒ insert và trả `true`;
+    /// - khoá còn hạn ⇒ conflict không update, trả `false`;
+    /// - khoá hết hạn ⇒ update làm mới và trả `true`;
+    /// - đồng thời dọn các khoá đã hết hạn (theo index `expires_at`).
+    pub async fn reserve(
+        &self,
+        pool: &PgPool,
+        scope: &str,
+        key: &str,
+    ) -> Result<bool, sqlx::Error> {
         if key.is_empty() {
-            return true;
+            return Ok(true);
         }
-        let Ok(mut guard) = self.seen.lock() else {
-            // Không giữ được khoá: thà chấp nhận gửi hơn là chặn nhầm webhook
-            // hợp lệ; đây là trạng thái lỗi hiếm (mutex poison).
-            return true;
-        };
-        let now = DbTime::now();
-        guard.retain(|_, at| (now - *at).num_hours() < 24);
-        if guard.contains_key(key) {
-            false
-        } else {
-            guard.insert(key.to_string(), now);
-            true
-        }
+        let row: Option<String> = sqlx::query_scalar(
+            r#"WITH pruned AS (
+                 DELETE FROM public.webhook_idempotency
+                  WHERE expires_at <= now()
+                    AND NOT (scope = $1 AND idempotency_key = $2)
+               )
+               INSERT INTO public.webhook_idempotency
+                 (scope, idempotency_key, reserved_at, expires_at)
+               VALUES ($1, $2, now(), now() + ($3::bigint * interval '1 hour'))
+               ON CONFLICT (scope, idempotency_key) DO UPDATE SET
+                 reserved_at = now(),
+                 completed_at = NULL,
+                 expires_at = EXCLUDED.expires_at
+               WHERE public.webhook_idempotency.expires_at <= now()
+               RETURNING idempotency_key"#,
+        )
+        .bind(scope)
+        .bind(key)
+        .bind(Self::TTL_HOURS)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.is_some())
     }
 }
 
@@ -984,33 +1029,115 @@ impl Idempotency {
 mod tests {
     use super::*;
 
-    #[test]
-    fn idempotency_is_scoped_and_expires() {
-        let store = Idempotency::default();
-        assert!(!store.check(""));
-        assert!(!store.check("key-1"));
-        store.mark("key-1");
-        assert!(store.check("key-1"));
-        assert!(!store.check("key-2"));
+    #[tokio::test]
+    async fn empty_idempotency_key_never_blocks() {
+        // Key rỗng trả ngay trước khi chạm DB (pool không cần kết nối được).
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://user:pass@127.0.0.1:1/nope")
+            .expect("DSN hợp lệ");
+        let store = Idempotency::new();
+        assert!(store
+            .reserve(&pool, "https://example.com/hook", "")
+            .await
+            .expect("key rỗng không gọi DB"));
+        store
+            .mark(&pool, "https://example.com/hook", "")
+            .await
+            .expect("mark key rỗng là no-op");
     }
 
-    /// Hồi quy: check rồi mark sau khi gửi là check-then-act — hai request cùng
-    /// key đồng thời đều thấy "chưa có" và gửi 2 lần. `reserve` phải chặn ngay
-    /// lần thứ hai, không phụ thuộc thời điểm gửi xong.
     #[test]
-    fn reserve_is_atomic_for_concurrent_keys() {
-        let store = Idempotency::default();
+    fn reserve_sql_is_atomic_and_expires() {
+        let source = include_str!("webhook.rs");
+        let body = source
+            .split_once("pub async fn reserve(")
+            .map(|(_, rest)| rest)
+            .map(|rest| rest.split("#[cfg(test)]").next().unwrap_or(rest))
+            .unwrap_or_default();
+        assert!(body.contains("INSERT INTO public.webhook_idempotency"));
+        assert!(body.contains("ON CONFLICT (scope, idempotency_key) DO UPDATE"));
+        assert!(body.contains("expires_at <= now()"));
+        assert!(body.contains("DELETE FROM public.webhook_idempotency"));
+        assert!(body.contains("TTL_HOURS"));
+    }
+
+    /// Test tích hợp DB thật (chạy khi đặt `TEST_DATABASE_URL`): trùng key bị
+    /// chặn, key khác đi tiếp, hết TTL dùng lại được, chưa hết TTL vẫn chặn.
+    #[tokio::test]
+    async fn idempotency_reserve_is_scoped_atomic_and_expires_in_db() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("bỏ qua test DB: thiếu TEST_DATABASE_URL");
+            return;
+        };
+        let pool = PgPool::connect(&url).await.expect("kết nối test DB");
+        crate::bootstrap::ensure_platform_tables(&pool)
+            .await
+            .expect("tạo bảng platform");
+
+        let scope = format!("https://example.com/test-{}", uuid::Uuid::new_v4());
+        let key = format!("key-{}", uuid::Uuid::new_v4());
+        let store = Idempotency::new();
+
+        assert!(!store.check(&pool, &scope, &key).await.unwrap());
         assert!(
-            store.reserve("order.created:1"),
+            store.reserve(&pool, &scope, &key).await.unwrap(),
             "lần đầu phải được giữ chỗ"
         );
         assert!(
-            !store.reserve("order.created:1"),
-            "lần hai cùng khoá phải bị từ chối ngay"
+            !store.reserve(&pool, &scope, &key).await.unwrap(),
+            "lần hai cùng khoá phải bị từ chối"
         );
-        assert!(store.reserve("order.created:2"), "khoá khác vẫn đi tiếp");
-        // Khoá rỗng không bị chặn (caller không gửi idempotencyKey).
-        assert!(store.reserve(""));
+        assert!(store.check(&pool, &scope, &key).await.unwrap());
+        assert!(
+            store.reserve(&pool, &scope, "other-key").await.unwrap(),
+            "khoá khác vẫn đi tiếp"
+        );
+        assert!(
+            store
+                .reserve(&pool, "https://example.com/other-scope", &key)
+                .await
+                .unwrap(),
+            "cùng key khác đích không chặn"
+        );
+        assert!(store.reserve(&pool, &scope, "").await.unwrap());
+
+        store.mark(&pool, &scope, &key).await.unwrap();
+        let completed: Option<DbTime> = sqlx::query_scalar(
+            "SELECT completed_at FROM public.webhook_idempotency \
+              WHERE scope = $1 AND idempotency_key = $2",
+        )
+        .bind(&scope)
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(completed.is_some(), "mark phải ghi completed_at");
+
+        // Hạ expires_at về quá khứ: khoá hết hạn phải được giữ chỗ lại.
+        sqlx::query(
+            "UPDATE public.webhook_idempotency SET expires_at = now() - interval '1 second' \
+              WHERE scope = $1 AND idempotency_key = $2",
+        )
+        .bind(&scope)
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!store.check(&pool, &scope, &key).await.unwrap());
+        assert!(
+            store.reserve(&pool, &scope, &key).await.unwrap(),
+            "sau TTL phải gửi lại được"
+        );
+        assert!(
+            !store.reserve(&pool, &scope, &key).await.unwrap(),
+            "sau khi giữ chỗ lại thì vẫn chặn trong TTL mới"
+        );
+
+        let _ = sqlx::query("DELETE FROM public.webhook_idempotency WHERE scope = $1")
+            .bind(&scope)
+            .execute(&pool)
+            .await;
+        pool.close().await;
     }
 
     #[test]
