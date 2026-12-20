@@ -1,5 +1,5 @@
 <!--
-  Copyright 2026 SmartLogi contributors
+  Copyright 2026 Lê Ngọc Tân
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -503,6 +503,11 @@ test tích hợp DB của `api` (rate limit, idempotency webhook, cron, SSE) ch�
 ## Giấy phép
 
 Dự án được phát hành theo **Apache License 2.0** — xem [`LICENSE`](LICENSE).
+
+Bản quyền: **Copyright 2026 Lê Ngọc Tân** — ghi trong [`LICENSE`](LICENSE), [`NOTICE`](NOTICE)
+và header mọi tệp mã nguồn/tài liệu. Hai migration đã áp dụng
+(`20240621000000_rls_remaining_tenant_tables.sql`, `20240622000000_revoke_app_create.sql`) giữ
+nguyên header cũ để không phá checksum `sqlx`; bản quyền vẫn thuộc về tác giả theo `LICENSE`/`NOTICE`.
 
 Mọi tệp mã nguồn và tài liệu Markdown đều có header bản quyền/giấy phép Apache 2.0 ở đầu tệp.
 Các migration SQL đã áp dụng trong `backend/rust-api/migrations/*.sql` được giữ nguyên nội dung
